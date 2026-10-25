@@ -1,0 +1,48 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+/* shadcn-vue 的语义色与桌面视觉规范统一；深色主题仅覆盖变量。 */
+@custom-variant dark (&:is(.dark *));
+@theme inline {
+  --color-background: var(--background); --color-foreground: var(--foreground);
+  --color-card: var(--background); --color-card-foreground: var(--foreground);
+  --color-popover: var(--background); --color-popover-foreground: var(--foreground);
+  --color-primary: var(--primary); --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--muted); --color-secondary-foreground: var(--foreground);
+  --color-muted: var(--muted); --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent); --color-accent-foreground: var(--foreground);
+  --color-destructive: #dc2626; --color-border: var(--border); --color-input: var(--border); --color-ring: var(--primary);
+  --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px; --radius-xl: 12px;
+}
+:root { font-family: 'Segoe UI', 'Microsoft YaHei UI', sans-serif; font-size: 14px; --background:#fff; --foreground:#20242c; --muted:#f6f7f9; --muted-foreground:#667080; --primary:#2563eb; --primary-foreground:#fff; --accent:#edf4ff; --border:#e4e7ec; color-scheme:light; }
+.dark { --background:#111318; --foreground:#eef0f4; --muted:#191d25; --muted-foreground:#a4adbc; --primary:#3b82f6; --primary-foreground:#fff; --accent:#1c2d48; --border:#2c3442; color-scheme:dark; }
+* { box-sizing:border-box; border-color:var(--border); }
+body { margin:0; color:var(--foreground); background:var(--background); }
+button, input, select, textarea { font:inherit; }
+button:not(:disabled), select { cursor:pointer; }
+button:disabled { cursor:not-allowed; }
+:focus-visible { outline:2px solid var(--primary); outline-offset:2px; }
+input:not([type=checkbox]), select, textarea { background:var(--background); color:var(--foreground); border:1px solid var(--border); border-radius:6px; padding:8px 10px; min-width:0; }
+input[type=checkbox] { accent-color:var(--primary); width:15px; height:15px; }
+textarea { resize:vertical; }
+label.field { display:flex; flex-direction:column; gap:7px; font-weight:500; }
+.field small, .muted { color:var(--muted-foreground); font-weight:400; }
+svg { flex-shrink:0; }
+.icon { width:17px; height:17px; }
+.icon-button { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; border:0; border-radius:5px; background:transparent; color:var(--muted-foreground); }
+.icon-button:hover { background:var(--accent); color:var(--primary); }
+.panel { border:1px solid var(--border); border-radius:8px; background:var(--background); }
+.page-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; margin-bottom:24px; }
+.page-heading h1 { font-size:25px; line-height:1.2; font-weight:650; letter-spacing:-.5px; margin:0 0 7px; }
+.page-heading p { margin:0; color:var(--muted-foreground); }
+.section-title { font-size:16px; font-weight:600; margin:0 0 20px; }
+.form-grid { display:grid; grid-template-columns:1fr 1fr; gap:18px; }
+.full { grid-column:1 / -1; }
+.actions { display:flex; align-items:center; gap:8px; }
+.form-footer { display:flex; justify-content:flex-end; gap:8px; margin-top:24px; }
+.error { color:#dc2626; font-size:13px; white-space:pre-wrap; }
+.empty { padding:64px 24px; text-align:center; color:var(--muted-foreground); }
+.empty h2 { color:var(--foreground); font-size:19px; margin:16px 0 8px; }
+.empty p { margin-bottom:24px; }
+.tag { display:inline-flex; align-items:center; padding:3px 8px; border-radius:5px; background:var(--muted); font-size:12px; }
+@media (prefers-reduced-motion:reduce) { *, *::before, *::after { animation:none!important; transition:none!important; scroll-behavior:auto!important; } }

@@ -1,0 +1,6 @@
+<!-- 原生矢量应用图标：蓝色文件夹，构建工具据此生成 Windows 所需的图标格式。 -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="#2563eb"/>
+  <path d="M58 72h53l18 20h69v91a13 13 0 0 1-13 13H71a13 13 0 0 1-13-13z" fill="none" stroke="white" stroke-width="12" stroke-linejoin="round"/>
+  <path d="M60 113h136" stroke="white" stroke-width="12" stroke-linecap="round"/>
+</svg>

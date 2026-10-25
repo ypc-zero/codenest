@@ -1,0 +1,33 @@
+# 本机依赖、缓存及编译产物，不包含需求文档和设计源文件。
+node_modules/
+dist/
+tmp/
+src-tauri/target/
+src-tauri/gen/
+*.local
+*.log
+
+# 发布目录和本地分析结果仅供本机使用。程序及校验清单随 GitHub Releases 发布。
+/output/
+/.archify/
+/.ua/
+/.understand-anything/
+
+# 真实环境配置只在本地使用。允许提交不含凭据的模板。
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# 用户项目列表、导出配置、导入前备份和 SQLite 辅助文件可能含有本机路径。
+*.sqlite3
+*.sqlite3-*
+codenest-config.json
+fast-project-config.json
+backup-*.json
+
+# Windows 代码签名和更新签名的私钥材料。
+*.key
+*.pem
+*.pfx
+*.p12

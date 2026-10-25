@@ -1,0 +1,3 @@
+# 允许已知构建工具完成平台二进制准备，不开放其他依赖安装脚本。
+onlyBuiltDependencies:
+  - esbuild
