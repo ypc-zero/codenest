@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { Check, Code, Copy, FolderOpen, GitBranch, LayoutGrid, List, MoreHorizontal, PanelRight, Pencil, Plus, Search, Star, Terminal, Trash2, X } from '@lucide/vue'
+import { Check, Code, Copy, FolderDown, FolderOpen, GitBranch, LayoutGrid, List, MoreHorizontal, PanelRight, Pencil, Plus, Search, Star, Terminal, Trash2, X } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { act, addProject, clone, copyPath, data, defaultTool, launch, launching, pending, projectDraft, repairProject as repair, saveProjectField } from '@/composables/useWorkspace'
 import { ask } from '@/composables/useDialog'
@@ -12,7 +12,11 @@ import ProjectViewport from './ProjectViewport.vue'
 
 /** 父层管理分组、命令面板与仓库标签。切到 Git 时通过 v-show 保留筛选和滚动位置。 */
 const props = defineProps<{ view: string }>()
-const emit = defineEmits<{ showAll: []; openGit: [projectId: string]; openPalette: []; openAdd: [] }>()
+/** 添加已有目录与克隆新目录分别交给父组件，克隆操作不依赖当前项目。 */
+const emit = defineEmits<{
+  showAll: []; openGit: [projectId: string]; openPalette: []; openAdd: []
+  /** 从工具栏或空状态请求新建克隆弹窗。 */ openClone: []
+}>()
 /** 视图和检索条件按不同用途分开，调整排序时保留选集。 */
 const query = ref(''), source = ref(''), status = ref('all'), sort = ref('recent')
 const cards = ref(false), drawer = ref(false)
@@ -294,6 +298,7 @@ function opened(ms: number) {
           </div>
           <button class="btn xs icon" :class="{ ghost: !drawer }" title="右侧详情抽屉" aria-label="右侧详情抽屉"
             :aria-pressed="drawer" :disabled="!active" @click="drawer = !drawer"><PanelRight class="ic ic-sm" /></button>
+          <button class="btn xs" aria-label="克隆仓库" title="克隆仓库" @click="emit('openClone')"><FolderDown class="ic ic-xs" />克隆</button>
           <button class="btn primary xs" aria-label="添加项目" @click="emit('openAdd')"><Plus class="ic ic-xs" />添加</button>
         </div>
       </div>
@@ -309,8 +314,11 @@ function opened(ms: number) {
       </div>
       <div v-if="!data.projects.length" class="empty-state">
         <FolderOpen class="ic" /><h3>还没有项目</h3>
-        <p>添加单个项目，或在设置中加载整个项目目录。</p>
-        <button class="btn primary" @click="emit('openAdd')">添加项目</button>
+        <p>添加已有目录、克隆仓库，或在设置中批量加载项目。</p>
+        <div class="actions">
+          <button class="btn" aria-label="克隆仓库" @click="emit('openClone')">克隆仓库</button>
+          <button class="btn primary" @click="emit('openAdd')">添加项目</button>
+        </div>
       </div>
       <div v-else-if="!filtered.length" class="empty-state">
         <Search class="ic" /><h3>没有找到匹配的项目</h3><p>试试更短的关键词，或查看全部项目。</p>
@@ -528,15 +536,44 @@ function opened(ms: number) {
 .tile .group-cell .tag { padding-inline: 3px; }
 .tile .act-cell .ed { max-width: 90px; }
 @media (max-width: 1060px) {
-  .drawer { position: fixed; top: 42px; bottom: 6px; right: 6px; width: min(288px, 95vw); z-index: 25; box-shadow: var(--shadow-lg); }
+  /* 浮层只覆盖项目行，给上方的筛选、抽屉开关和目录操作留出完整一行。 */
+  .project-workspace { position: relative; container-type: inline-size; }
+  .drawer { position: absolute; top: calc(39px + var(--shell-gap)); bottom: 0; right: 0; width: min(288px, 95%); z-index: 25; box-shadow: var(--shadow-lg); }
   .record .act-cell .term-only { display: inline-flex; }
+  @container (max-width: 759px) {
+    .drawer { top: calc(70px + var(--shell-gap)); }
+  }
 }
 /* 以列表实际宽度决定收起列，展开详情或切换窄轨都不挤压快捷操作。 */
 @container (max-width: 790px) {
   .list-head, .record.row { grid-template-columns: 16px 24px minmax(0, 1.35fr) minmax(0, 1fr) 180px; }
   :is(.row, .list-head) :is(.group-cell, .time-cell), .foot-bar span + span { display: none; }
-  .toolbar-r { flex: 1; }
-  .search-box { width: 160px; flex: 1 0 145px; }
+}
+/* 优先收缩搜索框和长分组名。1024 宽的双栏仍让筛选、抽屉和两个目录入口保持同一行。 */
+@container (min-width: 760px) {
+  .toolbar, .toolbar-r { flex-wrap: nowrap; }
+  .toolbar-l { min-width: 0; }
+  .toolbar-l .cnt { white-space: nowrap; }
+  .toolbar-r { flex: 1; justify-content: flex-end; }
+  .toolbar-r > :not(.search-box) { flex-shrink: 0; }
+  .search-box { flex: 0 1 224px; min-width: 128px; }
+}
+@container (max-width: 920px) {
+  .toolbar-l h1 { max-width: 94px; }
+  .mini-select { max-width: 92px; padding-inline: 4px; }
+}
+/* 详情占用一列时，首行放标题与搜索，第二行保留全部操作，避免只把添加按钮挤到第三行。 */
+@container (min-width: 490px) and (max-width: 759px) {
+  .toolbar { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)) repeat(4, auto); gap: 5px; }
+  .toolbar-l { grid-column: 1 / 3; min-width: 0; }
+  .toolbar-l .cnt { white-space: nowrap; }
+  .toolbar-r { display: contents; }
+  .search-box { grid-column: 3 / -1; width: auto; }
+  .mini-select { max-width: none; }
+}
+@container (max-width: 489px) {
+  .toolbar-r { flex: 1 1 100%; }
+  .search-box { flex: 1 0 145px; }
 }
 @container (max-width: 525px) {
   .list-head, .record.row { grid-template-columns: 16px 24px minmax(0, 1fr) 143px; gap: 5px; }
