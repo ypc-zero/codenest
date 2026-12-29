@@ -166,6 +166,8 @@ impl Failure {
             "http basic: access denied",
             "could not read username",
             "could not read password",
+            // Git 2.56 在 credential.interactive=false 且凭据助手没有结果时使用此诊断。
+            "unable to get password from user",
             "terminal prompts disabled",
             "permission denied (",
             "host key verification failed",

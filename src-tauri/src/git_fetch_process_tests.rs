@@ -256,6 +256,10 @@ fn diagnostics_are_classified_without_disclosing_private_bytes() {
             "远端认证失败，请检查登录凭据或 SSH 密钥。",
         ),
         (
+            "fatal: unable to get password from user",
+            "远端认证失败，请检查登录凭据或 SSH 密钥。",
+        ),
+        (
             "Could not resolve host",
             "无法连接远端，请检查网络、代理和证书设置。",
         ),
