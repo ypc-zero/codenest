@@ -27,6 +27,10 @@ export function useGitWorkbench(isVisible?: () => boolean) {
   const contextKey = ref('')
   /** 每次刷新或离开仓库时使之前的状态请求失效。 */
   let repositoryRequest = 0
+  /** 已有状态查询时，短时间内多个激活事件只要求在它之后再核对一次。 */
+  let readAgain = false
+  /** 同一轮查询的调用者共享完成通知，便于在最后一个结果可见后恢复操作。 */
+  let reading: Promise<void> | undefined
   /** 选择其他文件、刷新或切仓时使之前的文件查询失效。 */
   let diffRequest = 0
   /** 仓库状态和当前改动。只有用户点选条目后才请求该文件的差异。 */
@@ -67,9 +71,20 @@ export function useGitWorkbench(isVisible?: () => boolean) {
     diffError.value = ''
   }
 
+  /** 窗口焦点、标签激活与写入完成可能连续到达。串行核对最新状态，避免同时启动多批 Git 子进程。 */
+  function reload(previous: GitChange | null, followPath = false, background = false) {
+    if (background && repositoryLoading.value && reading) {
+      readAgain = true
+      return reading
+    }
+    reading = readRepository(previous, followPath, background)
+    return reading
+  }
+
   /** 后台核对时保留输入焦点和列表，只有实际执行文件操作才允许跟随改动层。 */
-  async function reload(previous: GitChange | null, followPath = false, background = false) {
+  async function readRepository(previous: GitChange | null, followPath: boolean, background: boolean) {
     const request = ++repositoryRequest
+    let refreshHistory = background
     if (!background) clearRepository()
     repositoryError.value = ''
     repositoryLoading.value = true
@@ -79,15 +94,27 @@ export function useGitWorkbench(isVisible?: () => boolean) {
       if (pending) {
         try { await pending } catch { /* 已执行的写入可能失败，仍需读取磁盘现状。 */ }
         if (request !== repositoryRequest) return
-        historyRevision.value++
+        refreshHistory = true
       }
       const unread = unreadWriteErrors.get(key)
       if (unread !== undefined) {
         feedback.value = { text: unread, error: true }
         unreadWriteErrors.delete(key)
       }
-      const result = await loadGitRepository(projectId)
-      if (request !== repositoryRequest) return
+      let result: GitRepository
+      for (;;) {
+        // 若刚等完写入，接下来这次读取已经覆盖此时之前的通知，无需再重读一次。
+        readAgain = false
+        try {
+          result = await loadGitRepository(projectId)
+          if (request !== repositoryRequest) return
+          if (!readAgain) break
+        } catch (error) {
+          // 写入期间短暂失败且已收到新通知时，使用最新读回结果。不同项目仍由请求编号隔离。
+          if (request !== repositoryRequest || !readAgain) throw error
+        }
+        refreshHistory = true
+      }
       // 后台等待期间用户可能另选了文件。始终以最后一次选择为准，并作废旧补丁。
       const selection = background ? (repository.value?.root === result.root ? selected.value : null) : previous
       if (background) {
@@ -108,7 +135,7 @@ export function useGitWorkbench(isVisible?: () => boolean) {
     } finally {
       if (request === repositoryRequest) {
         repositoryLoading.value = false
-        if (background) historyRevision.value++
+        if (refreshHistory) historyRevision.value++
       }
     }
   }
