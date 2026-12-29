@@ -28,6 +28,27 @@ $large = & .\scripts\New-GitWorkbenchSamples.ps1 -AdditionalFiles 994
 @(git --no-optional-locks -C $large.RepositoryA status --porcelain=v1 --untracked-files=all).Count
 ```
 
+## 初始化与首次提交样本
+
+在 PowerShell 7 中执行 `$sample = ./scripts/New-GitWorkbenchSamples.ps1 -IncludeSetupCases -IncludeBranchCases`，用 `$sample | Format-List` 查看本轮临时目录。也可以只启用其中一组选项。所有操作限定在本轮样本，身份示例可用 `本地作者`、`local@example.invalid`。脚本不修改用户的全局 Git 配置。
+
+| 目录 | 操作和预期结果 |
+|---|---|
+| `Plain` | 输入 `新建/起始`，选择 Node.js 模板，检查预览后返回修改。此时目录仍无 `.git` 和 `.gitignore`。确认初始化后只有说明文件与忽略文件待暂存，测试用的 `.env` 和 `node_modules` 被排除。 |
+| `ExistingIgnore` | 初始化前记下 `.gitignore` 摘要。模板选择器不可用。完成后文件摘要相同，索引为空。 |
+| `MissingIdentity` | 空仓已将两项本地身份置空。暂存说明文件，填写提交说明。关闭身份表单时暂存和草稿保留。补充身份后再次确认提交，只有一个根提交，可从该提交新建分支。若另有作者或提交者配置覆盖，以工作台的覆盖提示为准。 |
+| `Bare`、`Broken` | 分别显示裸仓库和异常入口的提示。均无初始化操作，原始 `.git` 内容不变。 |
+| `Nested`、`Linked` | 分别打开父仓库和关联工作树，不得在子目录嵌套初始化。身份范围为整个仓库，工作树的分支和暂存区仍各自独立。 |
+
+在 `MissingIdentity` 样本完成上述操作后，可用以下只读命令核对本地配置、根提交和未提交文件。
+
+```powershell
+git -C $sample.MissingIdentity config --local --get-regexp '^user\.(name|email)$'
+git -C $sample.MissingIdentity rev-list --all --parents
+git -C $sample.MissingIdentity log -1 --format='%an <%ae> %s'
+git --no-optional-locks -C $sample.MissingIdentity status --short --branch
+```
+
 ## 本地分支与多标签同步样本
 
 使用 PowerShell 7 执行 `$sample = ./scripts/New-GitWorkbenchSamples.ps1 -IncludeBranchCases`。每次生成独立的临时目录，默认调用仍保留原来的两份仓库与提交图。把下面的目录分别添加到工作台。只在本次生成的临时仓库中做写入检查。

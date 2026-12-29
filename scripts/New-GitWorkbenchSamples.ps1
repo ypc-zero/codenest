@@ -8,12 +8,16 @@
 额外生成的未跟踪文本文件数。默认 0；设为 994 时，样本 A 共有 1,000 个不同的改动路径。
 .PARAMETER IncludeBranchCases
 额外建立子项目、关联工作树和无首次提交的仓库，准备可切换、被占用及会覆盖未跟踪文件的分支。
+.PARAMETER IncludeSetupCases
+另建普通目录、已有忽略文件的目录、身份缺失的空仓库、裸仓库和损坏的 Git 入口，便于重复验证首次使用流程。
 .OUTPUTS
-包含 Root、RepositoryA 和 RepositoryB 完整路径的对象；开启分支样本时另含 Nested、Linked 和 Unborn。
+基础样本包含 Root、RepositoryA 和 RepositoryB。分支样本另含 Nested、Linked、Unborn。
+初始化样本另含 Plain、ExistingIgnore、MissingIdentity、Bare、Broken，均为完整路径。
 #>
 param(
     [ValidateRange(0, 10000)][int]$AdditionalFiles = 0,
-    [switch]$IncludeBranchCases
+    [switch]$IncludeBranchCases,
+    [switch]$IncludeSetupCases
 )
 
 $ErrorActionPreference = 'Stop'
@@ -131,5 +135,31 @@ if ($IncludeBranchCases) {
     Invoke-SampleGit $result.Linked @('add', '--', '未跟踪.txt')
     Invoke-SampleGit $result.Linked @('commit', '-m', '建立未跟踪文件覆盖冲突样本')
     Invoke-SampleGit $result.Linked @('branch', 'qa/conflict', 'HEAD')
+}
+if ($IncludeSetupCases) {
+    # 禁止把普通目录误当成模板仓库。所有初始文件都是固定样本文本，不读取本机项目和凭据。
+    $result.Plain = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '普通 项目')).FullName
+    $dependencies = (New-Item -ItemType Directory -Path (Join-Path $result.Plain 'node_modules')).FullName
+    Set-Content -LiteralPath (Join-Path $dependencies 'demo.js') -Value '// 临时依赖' -Encoding utf8NoBOM
+    Set-Content -LiteralPath (Join-Path $result.Plain '说明.md') -Value '# 首次提交' -Encoding utf8NoBOM
+    Set-Content -LiteralPath (Join-Path $result.Plain '.env') -Value 'DEMO_ONLY=1' -Encoding utf8NoBOM
+    $result.ExistingIgnore = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '已有忽略文件')).FullName
+    Set-Content -LiteralPath (Join-Path $result.ExistingIgnore '.gitignore') -Value '手动忽略.txt' -Encoding utf8NoBOM
+
+    # 空值只写到本轮临时仓库，避免为测试修改用户的全局姓名和邮箱。
+    $result.MissingIdentity = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '待设置提交身份')).FullName
+    Invoke-SampleGit $result.MissingIdentity @('init', '--template=', '--initial-branch=main', '.')
+    Invoke-SampleGit $result.MissingIdentity @('config', '--local', 'user.name', '')
+    Invoke-SampleGit $result.MissingIdentity @('config', '--local', 'user.email', '')
+    Invoke-SampleGit $result.MissingIdentity @('config', '--local', 'user.useConfigOnly', 'true')
+    Invoke-SampleGit $result.MissingIdentity @('config', '--local', 'commit.gpgSign', 'false')
+    Invoke-SampleGit $result.MissingIdentity @('config', '--local', 'core.hooksPath', '.git/no-hooks')
+    Set-Content -LiteralPath (Join-Path $result.MissingIdentity '待暂存.md') -Value '仅用于本地验收。' -Encoding utf8NoBOM
+
+    # 裸仓库没有工作树，损坏的 .git 也不应被当作普通目录重新初始化。
+    $result.Bare = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '裸仓库')).FullName
+    Invoke-SampleGit $result.Bare @('init', '--bare', '--template=', '--initial-branch=main', '.')
+    $result.Broken = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '损坏的 Git 入口')).FullName
+    Set-Content -LiteralPath (Join-Path $result.Broken '.git') -Value '保留原始入口内容' -Encoding utf8NoBOM
 }
 [pscustomobject]$result
