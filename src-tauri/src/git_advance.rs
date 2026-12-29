@@ -23,23 +23,42 @@ static VERSIONS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 /// 不在错误中拼接 Git 诊断，避免显示配置中的地址或钩子输出的敏感数据。
 const CHANGED: &str = "工作树、分支或上游已变化，请刷新并重新预览。";
 /// 分叉、无共同历史或多条最佳共同祖先都不能预测合并结果。
-const NO_BASE: &str = "无法确定唯一的共同祖先，只能查看上游独有的提交。";
+const NO_BASE: &str = "无法确定唯一的共同祖先，只能查看单次提交。";
 
-/// 只读比较的固定范围。翻页和文件查询期间即使外部再次获取，也不能拼接不同快照的数据。
+/// 读取两个固定端点间的提交和文件。翻页和文件查询期间即使外部再次获取，也不能拼接不同快照的数据。
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
-    /// 打开预览时工作树的完整 HEAD。
+    /// 提交列表中排除的一侧。预览上游时为本地 HEAD，预览推送时为上游。
     pub head: String,
-    /// 本机保存的上游完整提交标识。
+    /// 待读取的一侧。预览上游时为上游，预览推送时为本地 HEAD。
     pub target: String,
-    /// 文件比较起点。可快进时即 HEAD，分叉时只接受唯一的共同祖先。
+    /// 文件比较起点。单向更新时为起始提交，分叉时只接受唯一的共同祖先。
     pub base: Option<String>,
     /// 将项目路径、工作树与三个固定端点绑定的只读版本，不用于放行写操作。
     pub version: String,
 }
 
 impl Comparison {
+    /// 两种预览共用同一份查询范围。交换端点时一并交换各自独有提交数，避免误用比较基点。
+    pub(super) fn between(
+        project: &Path,
+        root: &Path,
+        head: &str,
+        target: &str,
+        excluded: u64,
+        included: u64,
+    ) -> Self {
+        let base = comparison_base(root, head, target, excluded, included);
+        let version = Self::stamp(project, root, head, target, base.as_deref());
+        Self {
+            head: head.to_owned(),
+            target: target.to_owned(),
+            base,
+            version,
+        }
+    }
+
     /// 根据原始项目路径和 Git 定位的真实工作树生成一次只读版本，不接受任意版本表达式。
     fn stamp(project: &Path, root: &Path, head: &str, target: &str, base: Option<&str>) -> String {
         let version = VERSIONS.hash_one((project, root, head, target, base));
@@ -62,7 +81,7 @@ impl Comparison {
         Ok(root)
     }
 
-    /// 按上游独有提交分页，固定排除预览时本地分支的全部可达历史。
+    /// 按目标侧的独有提交分页，始终排除预览时另一侧的可达历史。
     pub fn page(&self, project: &Path, offset: u32, limit: u32) -> Result<HistoryPage, String> {
         incoming::page(
             &self.root(project)?,
@@ -129,12 +148,18 @@ fn common_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 /// 单向历史的共同祖先由可达性计数确定，分叉时必须明确只有一个最佳基点。
-fn comparison_base(root: &Path, pair: &Upstream, ahead: u64, behind: u64) -> Option<String> {
+fn comparison_base(
+    root: &Path,
+    head: &str,
+    target: &str,
+    ahead: u64,
+    behind: u64,
+) -> Option<String> {
     if ahead == 0 {
-        return Some(pair.head.clone());
+        return Some(head.to_owned());
     }
     if behind == 0 {
-        return Some(pair.target.clone());
+        return Some(target.to_owned());
     }
     let base = tracking::line(
         root,
@@ -143,8 +168,8 @@ fn comparison_base(root: &Path, pair: &Upstream, ahead: u64, behind: u64) -> Opt
             "core.warnAmbiguousRefs=false",
             "merge-base",
             "--all",
-            &pair.head,
-            &pair.target,
+            head,
+            target,
         ],
     )
     .ok()??;
@@ -313,13 +338,13 @@ impl Plan {
 pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String> {
     let plan = Plan::read(project, expected)?;
     let root = Path::new(&plan.snapshot.root);
-    let base = comparison_base(root, &plan.pair, plan.ahead, plan.behind);
-    let version = Comparison::stamp(
+    let comparison = Comparison::between(
         project,
         root,
         &plan.pair.head,
         &plan.pair.target,
-        base.as_deref(),
+        plan.ahead,
+        plan.behind,
     );
     let blocked_reason = plan.ready(project).err();
     let token = blocked_reason.is_none().then(|| plan.token(project));
@@ -329,12 +354,7 @@ pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String>
         upstream: plan.upstream,
         ahead: plan.ahead,
         behind: plan.behind,
-        comparison: Comparison {
-            head: plan.pair.head,
-            target: plan.pair.target,
-            base,
-            version,
-        },
+        comparison,
         blocked_reason,
         token,
     })

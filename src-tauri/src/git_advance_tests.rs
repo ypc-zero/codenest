@@ -81,6 +81,40 @@ fn read_only_comparison_stays_pinned_but_confirm_expires() {
     assert!(!root.join(".git/FETCH_HEAD").exists());
 }
 
+/// 交换比较方向后只保留本地独有历史，整体文件比较排除上游独有的文件。
+#[test]
+fn outgoing_comparison_uses_the_same_unique_base_without_inverting_files() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let base = head(&fixture);
+    fs::write(root.join("outgoing"), "local\n").unwrap();
+    fixture.git(&["add", "outgoing"]);
+    fixture.git(&["commit", "-m", "本地新文件"]);
+    let (_, incoming) = inspect(root);
+    assert_eq!((incoming.ahead, incoming.behind), (1, 2));
+    let range = advance::Comparison::between(
+        root,
+        Path::new(&incoming.root),
+        &incoming.comparison.target,
+        &incoming.comparison.head,
+        incoming.behind,
+        incoming.ahead,
+    );
+    assert_eq!(range.base.as_deref(), Some(base.as_str()));
+    assert_ne!(range.version, incoming.comparison.version);
+    let page = range.page(root, 0, 20).unwrap();
+    assert_eq!(page.commits.len(), 1);
+    assert_eq!(page.commits[0].subject, "本地新文件");
+    let files = range.files(root).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "outgoing");
+    assert!(range
+        .diff(root, "outgoing", None)
+        .unwrap()
+        .content
+        .contains("+local"));
+}
+
 /// 用户配置要求自动搁置、压缩或强制创建合并提交时仍只允许精确快进，保留无关未暂存和未跟踪内容。
 #[test]
 fn fast_forward_pins_oid_and_keeps_unrelated_edits_without_autostash() {
