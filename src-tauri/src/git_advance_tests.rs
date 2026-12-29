@@ -319,13 +319,13 @@ fn check_long_chinese_checkout(use_linked: bool) {
     let target = head(&main);
     main.git(&["switch", "main"]);
     // Git for Windows 将松散对象设为只读，TempDir 无法直接回收。仅解除这两次本地提交
-    // 在全新仓库中生成的对象的只读属性，断言失败时也能一并清理样本。
+    // 在全新仓库中生成的对象的只读属性，复用同一工作树新建的可写文档权限。
+    let writable = fs::metadata(&document).unwrap().permissions();
+    assert!(!writable.readonly());
     let objects = main.git(&["rev-list", "--objects", "--no-object-names", "next"]);
     for oid in objects.lines() {
         let file = main.0.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
-        let mut permissions = fs::metadata(&file).unwrap().permissions();
-        permissions.set_readonly(false);
-        fs::set_permissions(file, permissions).unwrap();
+        fs::set_permissions(file, writable.clone()).unwrap();
     }
     // Git for Windows 的 worktree add 自带检出也会传递过长的 GIT_DIR。
     // 从关联工作树自行定位仓库并填充索引，确保待验证的检出发生在快进事务中。
