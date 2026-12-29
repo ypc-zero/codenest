@@ -1,13 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
-import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
+import {
+  commitGitStaged, loadGitConflictDetail, loadGitDiff, loadGitRepository, setGitStaged,
+  type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
+} from '@/lib/git'
 import { useGitWorkbench } from './useGitWorkbench'
 import { linkGitUpstream } from '@/lib/gitLinkUpstream'
 import { addGitRemote } from '@/lib/gitAddRemote'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 
 // 这里控制桌面命令完成的顺序，复现切仓及连续选择文件时无法靠计时稳定复现的竞态。
-vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn() }))
+vi.mock('@/lib/git', () => ({
+  loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), loadGitConflictDetail: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn(),
+}))
 vi.mock('@/lib/gitBranches', () => ({ switchGitBranch: vi.fn() }))
 vi.mock('@/lib/gitLinkUpstream', () => ({ linkGitUpstream: vi.fn() }))
 vi.mock('@/lib/gitAddRemote', () => ({ addGitRemote: vi.fn() }))
@@ -28,6 +33,211 @@ function deferred<T>() {
   const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail })
   return { promise, resolve, reject }
 }
+
+describe('未解决文件与普通差异共用一次选择', () => {
+  /** 未解决记录保留工作区层，不需要在 GitChange 上添加阶段信息。 */
+  const first: GitChange = { ...unstaged, path: '冲突/甲.txt', status: 'U' }
+  /** 同一工作树中的另一冲突路径，用于检查迟到结果与最后一次选择的归属。 */
+  const second: GitChange = { ...first, path: '冲突/乙.txt' }
+  /** 同时保留部分暂存的普通文件，避免错误地锁定整个文件列表。 */
+  const tree = repository('冲突工作树', [first, second, staged, unstaged])
+
+  /** 内容由调用者标记，以区分同路径、同令牌下先后两次读回。 */
+  function detail(change: GitChange, content = '组合差异'): GitConflictDetail {
+    return {
+      path: change.path, code: 'UU', stages: [], working: { kind: 'patch', content }, renames: [], renameNote: null,
+    }
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.mocked(loadGitRepository).mockResolvedValue(tree)
+    vi.mocked(loadGitDiff).mockResolvedValue({ kind: 'patch', content: '普通文件' })
+  })
+
+  it.each(['成功', '失败'])('冲突只查一次详情，切到普通文件后忽略迟到的%s结果', async outcome => {
+    /** 未完成的详情可以晚于普通差异交付。 */
+    const slow = deferred<GitConflictDetail>()
+    vi.mocked(loadGitConflictDetail).mockReturnValueOnce(slow.promise)
+    /** 用实际工作台执行点选和守卫，不访问任何项目目录。 */
+    const view = useGitWorkbench()
+    await view.open('甲')
+    expect(loadGitConflictDetail).not.toHaveBeenCalled()
+    /** 连点同一冲突路径只启动一次读取。 */
+    const pending = view.select(first)
+    await view.select(first)
+    expect(view.diffLoading.value).toBe(true)
+    expect(loadGitConflictDetail).toHaveBeenCalledExactlyOnceWith('甲', first.path, tree.writeToken)
+    expect(loadGitDiff).not.toHaveBeenCalled()
+    await view.select(unstaged)
+    if (outcome === '成功') slow.resolve(detail(first))
+    else slow.reject(new Error('迟到的错误'))
+    await pending
+    expect(view.conflict.value).toBeNull()
+    expect(view.diffError.value).toBe('')
+    expect(view.diff.value?.content).toBe('普通文件')
+    expect(loadGitDiff).toHaveBeenCalledExactlyOnceWith('甲', unstaged, null)
+    view.dispose()
+  })
+
+  it('普通差异和上一条冲突均不能提前结束新查询，错误路径必须拒收', async () => {
+    /** 旧补丁、旧冲突和新冲突各有独立的完成次序。 */
+    const patch = deferred<GitDiff>()
+    /** 旧冲突返回时新文件还在读取。 */
+    const earlier = deferred<GitConflictDetail>()
+    /** 用当前请求返回错误路径，验证不能只依赖请求编号。 */
+    const current = deferred<GitConflictDetail>()
+    vi.mocked(loadGitDiff).mockReturnValueOnce(patch.promise)
+    vi.mocked(loadGitConflictDetail).mockReturnValueOnce(earlier.promise).mockReturnValueOnce(current.promise)
+    /** 只选最后一条记录。 */
+    const view = useGitWorkbench()
+    await view.open('甲')
+    /** 依次发起三次点选，先不等待任何一个请求。 */
+    const old = [view.select(staged), view.select(first)]
+    /** 末次查询必须独占加载和错误状态。 */
+    const pending = view.select(second)
+    earlier.resolve(detail(first))
+    patch.resolve({ kind: 'patch', content: '旧补丁' })
+    await Promise.all(old)
+    expect(view.diffLoading.value).toBe(true)
+    expect(view.diff.value).toBeNull()
+    expect(view.conflict.value).toBeNull()
+    current.resolve(detail(first))
+    await pending
+    expect(view.diffError.value).toContain('刷新')
+    expect(view.conflict.value).toBeNull()
+    expect(view.diffLoading.value).toBe(false)
+    view.dispose()
+  })
+
+  it('后台读回立刻清空冲突，排队期间只将最后选择交给最终仓库版本', async () => {
+    /** 第一轮读回仍显示旧版本，收到新激活事件后必须跳过它。 */
+    const intermediate = deferred<GitRepository>()
+    /** 最后一轮重新创建记录，防止沿用旧对象。 */
+    const latest = { ...tree, writeToken: '最新版本', changes: tree.changes.map(item => ({ ...item })) }
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(tree).mockReturnValueOnce(intermediate.promise).mockResolvedValueOnce(latest)
+    vi.mocked(loadGitConflictDetail).mockResolvedValueOnce(detail(first)).mockResolvedValueOnce(detail(second, '新版本'))
+    /** 后台同步保留列表，可以继续切换点选。 */
+    const view = useGitWorkbench()
+    await view.open('甲')
+    await view.select(first)
+    expect(view.conflict.value?.path).toBe(first.path)
+    /** 连续激活应共用同一轮队列，期间不向旧仓库查询文件。 */
+    const pending = [view.synchronize(), view.synchronize(), view.synchronize()]
+    expect(view.conflict.value).toBeNull()
+    await view.select(staged)
+    await view.select(second)
+    expect(loadGitConflictDetail).toHaveBeenCalledOnce()
+    expect(loadGitDiff).not.toHaveBeenCalled()
+    intermediate.resolve(tree)
+    await Promise.all(pending)
+    expect(loadGitConflictDetail).toHaveBeenCalledTimes(2)
+    expect(loadGitConflictDetail).toHaveBeenLastCalledWith('甲', second.path, '最新版本')
+    expect(view.selected.value).toBe(view.repository.value?.changes[1])
+    expect(view.conflict.value?.working.content).toBe('新版本')
+    await view.select(first)
+    expect(loadGitConflictDetail).toHaveBeenCalledTimes(2)
+    expect(view.conflict.value?.path).toBe(second.path)
+    view.dispose()
+  })
+
+  it.each(['仍有普通修改', '已移除'])('外部解决后%s，旧响应在后台读回期间和之后都不能恢复预览', async result => {
+    /** 冲突仍在查询时焦点恢复。 */
+    const slow = deferred<GitConflictDetail>()
+    /** 外部变更的改动列表暂时尚未返回。 */
+    const reload = deferred<GitRepository>()
+    vi.mocked(loadGitConflictDetail).mockReturnValueOnce(slow.promise)
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(tree).mockReturnValueOnce(reload.promise)
+    /** 模拟从编辑器回到工作台，原路径或已消失，或仍有同层修改。 */
+    const view = useGitWorkbench()
+    await view.open('甲')
+    /** 即使详情先于新列表到达，也不能短暂显示。 */
+    const pending = view.select(first)
+    /** 外部解决后的快照只保留普通修改或空列表。 */
+    const sync = view.synchronize()
+    slow.resolve(detail(first))
+    await pending
+    expect(view.conflict.value).toBeNull()
+    reload.resolve({ ...tree, changes: result === '已移除' ? [] : [{ ...first, status: 'M' }] })
+    await sync
+    expect(view.selected.value).toBeNull()
+    expect(view.conflicted.value).toBe(false)
+    expect(view.conflict.value).toBeNull()
+    expect(view.diffLoading.value).toBe(false)
+    expect(loadGitDiff).not.toHaveBeenCalled()
+    expect(loadGitConflictDetail).toHaveBeenCalledOnce()
+    view.dispose()
+  })
+
+  it('失败后通过同步队列使用新令牌重试，同令牌下手动刷新工作区也必须重新读取', async () => {
+    /** 令牌可能只反映索引，不能用作工作区文本缓存键。 */
+    const updated = { ...tree, writeToken: '新版本' }
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(tree).mockResolvedValue(updated)
+    vi.mocked(loadGitConflictDetail).mockRejectedValueOnce(new Error('冲突已变化，请刷新'))
+      .mockResolvedValueOnce(detail(first, '重试')).mockResolvedValueOnce(detail(first, '外部编辑'))
+    /** 普通文件预览、冲突详情和错误互斥。 */
+    const view = useGitWorkbench()
+    await view.open('甲')
+    await view.select(staged)
+    await view.select(first)
+    expect(view.diff.value).toBeNull()
+    expect(view.diffError.value).toBe('冲突已变化，请刷新')
+    await view.synchronize()
+    expect(loadGitConflictDetail).toHaveBeenLastCalledWith('甲', first.path, '新版本')
+    expect(view.diffError.value).toBe('')
+    expect(view.conflict.value?.working.content).toBe('重试')
+    await view.open('甲')
+    expect(view.conflict.value?.working.content).toBe('外部编辑')
+    expect(loadGitConflictDetail).toHaveBeenCalledTimes(3)
+    await view.select(unstaged)
+    expect(view.conflict.value).toBeNull()
+    view.dispose()
+  })
+
+  it('再次进入已读详情不重复查询，手动刷新发现项目所属工作树改变后不续查同名路径', async () => {
+    /** 子目录在外部成为独立仓库，仍有恰好同名的未解决路径。 */
+    const nested = { ...tree, root: '独立子目录', changes: [{ ...first }] }
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(tree).mockResolvedValueOnce(nested)
+    vi.mocked(loadGitConflictDetail).mockResolvedValue(detail(first))
+    /** 项目 ID 和记录路径均未变化，只靠工作树根识别切仓。 */
+    const view = useGitWorkbench()
+    await view.open('甲', '记录路径')
+    await view.select(first)
+    await view.select(first)
+    expect(view.conflict.value?.path).toBe(first.path)
+    await view.open('甲', '记录路径')
+    expect(view.repository.value?.root).toBe(nested.root)
+    expect(view.selected.value).toBeNull()
+    expect(view.conflict.value).toBeNull()
+    expect(loadGitConflictDetail).toHaveBeenCalledOnce()
+    view.dispose()
+  })
+
+  it.each(['切仓', '卸载', '隐藏'])('%s时旧冲突失效，即使仓库、路径和令牌相同也不接收', async action => {
+    /** 标签隐藏但没有卸载的场景同样需要撤下冲突。 */
+    const visible = ref(true)
+    /** 延后原项目详情返回。 */
+    const slow = deferred<GitConflictDetail>()
+    vi.mocked(loadGitConflictDetail).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(detail(first, '已重读'))
+    /** 新项目可以碰巧与旧项目共用一棵工作树。 */
+    const view = useGitWorkbench(() => visible.value)
+    await view.open('甲')
+    /** 旧查询最后才完成。 */
+    const pending = view.select(first)
+    if (action === '切仓') await view.open('乙')
+    else if (action === '卸载') view.dispose()
+    else { visible.value = false; await nextTick() }
+    slow.resolve(detail(first))
+    await pending
+    expect(view.diffLoading.value).toBe(false)
+    expect(view.conflict.value).toBeNull()
+    if (action === '隐藏') {
+      visible.value = true
+      await vi.waitFor(() => expect(view.conflict.value?.working.content).toBe('已重读'))
+    }
+    view.dispose()
+  })
+})
 
 describe('Git 工作台的异步选择', () => {
   beforeEach(() => { vi.resetAllMocks() })
