@@ -255,6 +255,27 @@ fn scan_state(fixture: &Fixture, sources: Vec<Source>) -> crate::AppState {
     }
 }
 
+/// 仅在样本库中记录成功提交的快照更新，事务回滚时计数同步回滚。
+/// 在 scan_state 写入初始行后安装，连重复提交相同 JSON 的情况也能识别。
+fn count_scan_writes(fixture: &Fixture) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE scan_writes (n INTEGER NOT NULL);
+         INSERT INTO scan_writes VALUES (0);
+         CREATE TRIGGER count_writes AFTER UPDATE ON application_state BEGIN
+             UPDATE scan_writes SET n = n + 1;
+         END;",
+    )
+    .unwrap();
+    db
+}
+
+/// 通过独立的 SQLite 连接读取累计写入次数，每个 Store::commit 只更新一次快照行。
+fn scan_writes(db: &rusqlite::Connection) -> usize {
+    db.query_row("SELECT n FROM scan_writes", [], |row| row.get(0))
+        .unwrap()
+}
+
 /// 在来源收尾前统计真实快照写入，区分批量合并、可用性复查和来源状态保存。
 #[test]
 fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
@@ -265,21 +286,8 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     inner.id = "inner".into();
     let shared = fixture.directory("来源/子目录/共享项目");
     let state = scan_state(&fixture, vec![outer.clone(), inner.clone()]);
-
-    // 快照行已存在。即使重复提交完全相同的 JSON，SQLite 的更新触发器也会计数。
-    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE scan_writes (n INTEGER NOT NULL);
-         INSERT INTO scan_writes VALUES (0);
-         CREATE TRIGGER count_writes AFTER UPDATE ON application_state BEGIN
-             UPDATE scan_writes SET n = n + 1;
-         END;",
-    )
-    .unwrap();
-    let writes = || {
-        db.query_row("SELECT n FROM scan_writes", [], |row| row.get::<_, i64>(0))
-            .unwrap()
-    };
+    let db = count_scan_writes(&fixture);
+    let writes = || scan_writes(&db);
     let scan = |rule: &Source| {
         let mut progress = Progress::default();
         scan_entries(&state, rule, &mut progress, |_| {}).unwrap();
@@ -328,6 +336,41 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     assert!(project.available);
     assert_eq!(project.alias, "保留别名");
     assert_eq!(project.source_ids, vec![outer.id, inner.id]);
+}
+
+/// 手动对照真实目录、真实 SQLite 上的首次导入与原样重扫。建目录、建库与读取计数均在计时外。
+/// 单独列出可用性复查，排除桌面事件和来源完成时间写入。耗时受机器负载影响，不设毫秒断言。
+#[test]
+#[ignore = "仅在独立临时目录中手动运行千到万目录的扫描耗时对照"]
+fn scan_directory_benchmark() {
+    for total in [100, 1_000, 10_000] {
+        let fixture = Fixture::new();
+        let rule = source(fixture.directory("来源"));
+        for i in 0..total {
+            fs::create_dir(fixture.root.join(format!("来源/项目{i:05}"))).unwrap();
+        }
+        let state = scan_state(&fixture, vec![rule.clone()]);
+        let db = count_scan_writes(&fixture);
+        for (phase, added) in [("首次", total), ("重扫", 0)] {
+            let mut progress = Progress::default();
+            let before = scan_writes(&db);
+            let start = Instant::now();
+            scan_entries(&state, &rule, &mut progress, |_| {}).unwrap();
+            let walk = start.elapsed();
+            crate::scanner::refresh_availability(&state, |p| p.source_ids.contains(&rule.id))
+                .unwrap();
+            let elapsed = start.elapsed();
+            let writes = scan_writes(&db) - before;
+            eprintln!(
+                "{total} 目录{phase}：合并遍历 {walk:?}，复查 {:?}，共 {elapsed:?}，写入 {writes} 次",
+                elapsed - walk
+            );
+            assert_eq!((progress.added, progress.existing), (added, total - added));
+            assert_eq!((progress.processed, progress.failed), (total, 0));
+            assert_eq!(state.store.lock().unwrap().data.projects.len(), total);
+            assert_eq!(writes > 0, added > 0);
+        }
+    }
 }
 
 /// 真实分批导入时，取消须保留已报告的批次。继续扫描时保留期间的用户编辑并导入尾批。
