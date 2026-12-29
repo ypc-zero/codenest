@@ -214,6 +214,123 @@ function Test-PushSample($Sample, [switch]$Pushed, [switch]$Published) {
 
 <#
 .SYNOPSIS
+只读核对 NoUpstream 从添加备用远端到向异名上游普通推送的一个阶段。
+.DESCRIPTION
+仅查询本轮的配置、引用、提交和工作树，不执行远端操作。成功时无输出，失败时只报告核对项。
+本流程与 Test-PushSample 的首次发布共用同一分支，请从新一轮样本开始，分开验收。
+.PARAMETER Sample
+点调用脚本返回的路径对象，NoUpstream 使用现有的 Backup 裸仓，Push 的备用缓存应始终不变。
+.PARAMETER Stage
+Initial 仅有 origin，Added 已添加 backup，Fetched 已获取 backup/main，Linked 已关联该上游，
+Pushed 已将本地 qa/first-push 的提交快进推送到 backup/main。每次操作后单独核对对应阶段。
+.EXAMPLE
+$s = . ./scripts/New-GitPushSamples.ps1 -Verify
+Test-RemoteSetupSample $s -Stage Initial
+#>
+function Test-RemoteSetupSample {
+    param(
+        [Parameter(Mandatory, Position = 0)]$Sample,
+        [Parameter(Mandatory)][ValidateSet('Initial', 'Added', 'Fetched', 'Linked', 'Pushed')][string]$Stage
+    )
+
+    $check = '远端、获取映射和分支配置的取值及唯一性'
+    try {
+        $repo = $Sample.NoUpstream
+        # 每步保留前一步的结果。添加不获取，获取不关联，关联不推送。
+        $added = $Stage -ne 'Initial'
+        $fetched = $Stage -in 'Fetched', 'Linked', 'Pushed'
+        $linked = $Stage -in 'Linked', 'Pushed'
+
+        # 按 Git 的「键 + 换行 + 值 + 空字符」逐项消去预期记录。顺序无关，重复项和空值都不能被覆盖。
+        $expected = [Collections.Generic.HashSet[string]]::new([string[]]@(
+            "remote.origin.url`n$($Sample.Bare)"
+            "remote.origin.fetch`n+refs/heads/*:refs/remotes/origin/*"
+            "branch.main.remote`norigin"
+            "branch.main.merge`nrefs/heads/main"
+            if ($added) {
+                "remote.backup.url`n$($Sample.Backup)"
+                "remote.backup.fetch`n+refs/heads/*:refs/remotes/backup/*"
+            }
+            if ($linked) {
+                "branch.qa/first-push.remote`nbackup"
+                "branch.qa/first-push.merge`nrefs/heads/main"
+            }
+        ), [StringComparer]::Ordinal)
+        # 不展开外部配置，拒绝额外的工作树配置、地址改写及可能触发过滤器或按需下载的设置。
+        $keys = '^(remote|branch|url|push|include|includeif|filter)\.|^extensions\.(worktreeconfig|partialclone)$'
+        $config = Invoke-PushGit $repo @('config', '--local', '--no-includes', '--null', '--get-regexp', $keys) -Read
+        foreach ($entry in $config.Split([char]0, [StringSplitOptions]::RemoveEmptyEntries)) {
+            if (-not $expected.Remove($entry)) { throw '存在重复、额外或错误的配置。' }
+        }
+        if ($expected.Count) { throw '缺少预期配置。' }
+        $remotes = if ($added) { "backup`norigin" } else { 'origin' }
+        Assert-PushGit $repo @('remote') $remotes
+
+        # Invoke-PushGit 已限定临时目录。只读取同一轮的原始标识，避免用误推或误取的引用反推预期值。
+        $check = '样本目录和基线'
+        foreach ($path in @($repo, $Sample.Bare, $Sample.Backup, $Sample.Push)) {
+            if ([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($path)) -cne $Sample.Root) {
+                throw '样本目录不属于同一轮。'
+            }
+        }
+        $ids = [IO.File]::ReadAllText((Join-Path $Sample.Root 'ids.json')) | ConvertFrom-Json -ErrorAction Stop
+        $base = $ids.Base
+        $tip = $ids.NoUpstream
+        $target = if ($Stage -eq 'Pushed') { $tip } else { $base }
+
+        # 同时比较引用名、对象和符号指向，防止同一提交上的错误分支或别名冒充目标。
+        $check = '本地分支及远端跟踪引用'
+        $refs = @('for-each-ref', '--format=%(refname) %(objectname)%(if)%(symref)%(then) -> %(symref)%(end)')
+        $localRefs = @(
+            "refs/heads/main $base"
+            "refs/heads/qa/first-push $tip"
+            if ($fetched) {
+                # 应用获取时关闭自动跟随 HEAD，命令行 Git 则可能附带创建指向 main 的符号引用。
+                if (Invoke-PushGit $repo ($refs + 'refs/remotes/backup/HEAD') -Read) {
+                    "refs/remotes/backup/HEAD $target -> refs/remotes/backup/main"
+                }
+                "refs/remotes/backup/main $target"
+            }
+            "refs/remotes/origin/HEAD $base -> refs/remotes/origin/main"
+            "refs/remotes/origin/main $base"
+            "refs/remotes/origin/qa/diverged $base"
+            "refs/remotes/origin/qa/stale $base"
+        ) -join "`n"
+        Assert-PushGit $repo $refs $localRefs
+
+        $check = '当前分支、提交和工作树'
+        Assert-PushGit $repo @('symbolic-ref', 'HEAD') 'refs/heads/qa/first-push'
+        Assert-PushGit $repo @('rev-parse', 'HEAD', 'HEAD^') "$tip`n$base"
+        Assert-PushGit $repo @('-c', 'core.fsmonitor=false', 'status', '--porcelain=v1', '--untracked-files=all') ''
+
+        # 获取不能自动关联上游。关联后比较 Git 实际解析的上游，推送前领先一次，推送后两端同步。
+        $check = '异名上游和领先落后数'
+        $upstream = if ($linked) { 'refs/remotes/backup/main' } else { '' }
+        Assert-PushGit $repo @('for-each-ref', '--format=%(upstream)', 'refs/heads/qa/first-push') $upstream
+        if ($fetched) {
+            $range = if ($linked) { 'HEAD...@{upstream}' } else { 'HEAD...refs/remotes/backup/main' }
+            $ahead = if ($Stage -eq 'Pushed') { 0 } else { 1 }
+            Assert-PushGit $repo @('rev-list', '--left-right', '--count', $range) "$ahead`t0"
+        }
+
+        # origin 裸仓的旁支已被同伴推进，本地缓存仍在基线。备用裸仓只允许 main 前进。
+        $check = '主裸仓的默认分支和完整引用'
+        Assert-PushGit $Sample.Bare @('symbolic-ref', 'HEAD') 'refs/heads/main'
+        Assert-PushGit $Sample.Bare $refs "refs/heads/main $base`nrefs/heads/qa/diverged $($ids.Peer)`nrefs/heads/qa/stale $($ids.Peer)"
+        $check = '备用裸仓的默认分支和完整引用'
+        Assert-PushGit $Sample.Backup @('symbolic-ref', 'HEAD') 'refs/heads/main'
+        Assert-PushGit $Sample.Backup $refs "refs/heads/main $target"
+        $check = '普通推送副本的备用远端缓存'
+        $pushRefs = $refs + 'refs/remotes/backup/main' + 'refs/remotes/backup/qa/first-push'
+        Assert-PushGit $Sample.Push $pushRefs "refs/remotes/backup/main $base"
+    } catch {
+        # 旧断言会附带 Git 原文、路径和实际值。本入口只输出受控的阶段与核对项。
+        throw "远端设置样本核对失败（$Stage，$check）。"
+    }
+}
+
+<#
+.SYNOPSIS
 从同一基线建立三个独立裸仓和各工作树。先分配独立目标，再让同伴只推进分叉和过期场景。
 .OUTPUTS
 全部目录的绝对路径。原始完整标识另存到本轮根目录，以便桌面操作后重复核对。
@@ -236,7 +353,7 @@ function New-PushSample {
         Push = '普通 推送'               # main 领先三次，保留分层修改、未跟踪文件和附注标签。
         Linked = '关联 工作树'           # 共享 Push 的引用和对象，独立检出 qa/linked。
         Peer = '同伴 副本'               # 创建基线和同伴提交，最后检出 main。
-        Backup = '备用 裸仓.git'         # 仅供 Push 的 backup 使用，始终停在基线。
+        Backup = '备用 裸仓.git'         # 普通推送样本保持基线，异名上游验收时接收 NoUpstream 的提交。
         Diverged = '双方 分叉'           # 已知本地和远端各有一次独有提交。
         Stale = '缓存 过期'              # 尚未获取同伴更新，只有实际推送才发现分叉。
         NoUpstream = '首次 发布'         # 已有本地提交和 origin，当前分支尚无上游。
