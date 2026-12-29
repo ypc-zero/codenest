@@ -27,7 +27,7 @@ export interface Source {
   /** 跳过隐藏项。 */ skipHidden: boolean
   /** 初次导入默认分组。 */ groupId: string | null
   /** 忽略项目路径。 */ ignored: string[]
-  /** 最近扫描时间。 */ lastScan: number
+  /** 最近一次完整成功的扫描时间，毫秒时间戳。0 表示没有完成记录。 */ lastScan: number
   /** 最近来源错误。 */ error: string
 }
 /** 单层分组，数组顺序决定导航顺序。 */

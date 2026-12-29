@@ -65,7 +65,7 @@ pub struct Source {
     pub group_id: Option<String>,
     /// 用户移除后不应自动重新导入的项目路径。
     pub ignored: Vec<String>,
-    /// 最近完成扫描的时间，Unix 毫秒。
+    /// 最近一次完整成功扫描的时间，Unix 毫秒。取消或本来源失败时保留旧值。
     pub last_scan: u64,
     /// 最近扫描错误，空字符串表示正常。
     pub error: String,

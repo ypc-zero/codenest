@@ -4,7 +4,7 @@ import { renderToString } from 'vue/server-renderer'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { appearance } from '@/composables/useAppearance'
-import { cancelScan, lastScan, initialize, notice, projectDraft, scan, startScan } from '@/composables/useWorkspace'
+import { cancelScan, data, lastScan, initialize, notice, projectDraft, scan, startScan } from '@/composables/useWorkspace'
 import { previewData } from '@/lib/preview'
 import type { ScanProgress, Snapshot } from '@/lib/types'
 import SettingsDialog from './SettingsDialog.vue'
@@ -74,6 +74,22 @@ describe('工作台与项目来源设置的扫描状态', () => {
     }
     expect(settings).toContain('全部刷新')
     expect(settings).not.toMatch(/最近一次扫描|取消扫描/)
+  })
+
+  it('来源深度、目录和上次完成时间分别展示，失败时仍保留上次完成时间', async () => {
+    const source = data.value.sources[0]
+    source.name = '中文目录'.repeat(12)
+    source.path = 'E:/本地工作区/' + '项目来源/'.repeat(12)
+    source.depth = 3
+    expect((await renderViews()).settings).toContain('暂无完成记录')
+    source.lastScan = 1787993988000
+    source.error = '来源不可用'
+    const { settings } = await renderViews()
+    expect(settings).toContain(source.name + ' 扫描深度')
+    expect(settings).toContain('title="' + source.path + '"')
+    expect(settings).toContain('class="scan-time"')
+    expect(settings).toContain(new Date(source.lastScan).toLocaleString('zh-CN'))
+    expect(settings).toContain(source.error)
   })
 
   it('两处都只能取消一次，窄轨只保留图标，清单更新时隐藏取消和旧结果', async () => {

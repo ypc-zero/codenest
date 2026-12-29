@@ -149,7 +149,11 @@ defineExpose({ title, back, dirty, save: saveSource })
                 <option v-for="depth in 5" :key="depth" :value="depth">{{ depth }} 层</option>
               </select>
             </div>
-            <span class="mono" :title="s.path">{{ s.path }} · {{ s.lastScan ? new Date(s.lastScan).toLocaleString('zh-CN') : '尚未扫描' }}</span>
+            <!-- 名称和路径可省略显示，扫描深度与上次成功时间要始终能读到。 -->
+            <div class="source-path">
+              <span class="mono" :title="s.path">{{ s.path }}</span>
+              <span class="scan-time" title="最近成功扫描时间">{{ s.lastScan ? new Date(s.lastScan).toLocaleString('zh-CN') : '暂无完成记录' }}</span>
+            </div>
             <span v-if="s.error" class="source-error" :title="s.error">{{ s.error }}</span>
           </div>
           <div class="s-actions">
@@ -178,6 +182,16 @@ defineExpose({ title, back, dirty, save: saveSource })
 .scan-settings:not(.scan-summary) ~ * :is(button, input, select) { scroll-margin-top:68px; }
 .source-name { display:flex; align-items:center; gap:6px; }
 .source-name button { min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:550; font-size:12.2px; }
+/* 长中文名称曾把深度值压缩到只剩箭头，优先为操作控件和完成时间留出空间。 */
+.source-name :is(.tag, .mini-select), .source-path .scan-time { flex:none; }
 .source-name .mini-select { padding:0 5px; height:20px; font-size:11px; }
+.source-path { display:flex; align-items:baseline; gap:8px; white-space:nowrap; }
+.source-path .mono { min-width:0; }
+.source-path .scan-time { font-variant-numeric:tabular-nums; }
+.source-path .scan-time::before { content:'·'; margin-right:8px; }
 .set-meta .source-error { color:var(--danger-ink); }
+@media (max-width:840px) {
+  .source-path { flex-wrap:wrap; gap:0 8px; }
+  .source-path .scan-time::before { content:none; }
+}
 </style>

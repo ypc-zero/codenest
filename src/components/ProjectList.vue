@@ -552,11 +552,12 @@ function opened(ms: number) {
 /* 优先收缩搜索框和长分组名。1024 宽的双栏仍让筛选、抽屉和两个目录入口保持同一行。 */
 @container (min-width: 760px) {
   .toolbar, .toolbar-r { flex-wrap: nowrap; }
-  .toolbar-l { min-width: 0; }
+  /* 长来源名称会增大筛选器的固有宽度。为标题和计数保留空间，多出的宽度由搜索框让出。 */
+  .toolbar-l { min-width: 0; max-width: 20%; }
   .toolbar-l .cnt { white-space: nowrap; }
-  .toolbar-r { flex: 1; justify-content: flex-end; }
+  .toolbar-r { flex: 1; min-width: 0; justify-content: flex-end; }
   .toolbar-r > :not(.search-box) { flex-shrink: 0; }
-  .search-box { flex: 0 1 224px; min-width: 128px; }
+  .search-box { flex: 0 1 224px; min-width: min(128px, 14cqi); }
 }
 @container (max-width: 920px) {
   .toolbar-l h1 { max-width: 94px; }
