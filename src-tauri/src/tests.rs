@@ -1,12 +1,15 @@
 use crate::{
     launcher,
     model::*,
-    scanner::{scan_entries, walk_source, BatchCounts, Progress, SCAN_BATCH_SIZE},
+    scanner::{
+        merge_scan_batch, scan_entries, scan_source, walk_source, BatchCounts, Progress,
+        MAX_SCAN_BATCH_SIZE, SCAN_BATCH_SIZE,
+    },
     store::{self, Action, Store},
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -255,6 +258,39 @@ fn scan_state(fixture: &Fixture, sources: Vec<Source>) -> crate::AppState {
     }
 }
 
+/// 仅在样本库中记录成功提交的快照更新，事务回滚时计数同步回滚。
+/// 在 scan_state 写入初始行后安装，连重复提交相同 JSON 的情况也能识别。
+fn count_scan_writes(fixture: &Fixture) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE scan_writes (n INTEGER NOT NULL);
+         INSERT INTO scan_writes VALUES (0);
+         CREATE TRIGGER count_writes AFTER UPDATE ON application_state BEGIN
+             UPDATE scan_writes SET n = n + 1;
+         END;",
+    )
+    .unwrap();
+    db
+}
+
+/// 通过独立的 SQLite 连接读取累计写入次数，每个 Store::commit 只更新一次快照行。
+fn scan_writes(db: &rusqlite::Connection) -> usize {
+    db.query_row("SELECT n FROM scan_writes", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// 从独立连接读取提交后的原始快照，避免 Store::open 重新探测目录而掩盖可用性写入错误。
+fn saved_scan_snapshot(db: &rusqlite::Connection) -> Snapshot {
+    let json: String = db
+        .query_row(
+            "SELECT payload FROM application_state WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
 /// 在来源收尾前统计真实快照写入，区分批量合并、可用性复查和来源状态保存。
 #[test]
 fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
@@ -265,21 +301,8 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     inner.id = "inner".into();
     let shared = fixture.directory("来源/子目录/共享项目");
     let state = scan_state(&fixture, vec![outer.clone(), inner.clone()]);
-
-    // 快照行已存在。即使重复提交完全相同的 JSON，SQLite 的更新触发器也会计数。
-    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
-    db.execute_batch(
-        "CREATE TABLE scan_writes (n INTEGER NOT NULL);
-         INSERT INTO scan_writes VALUES (0);
-         CREATE TRIGGER count_writes AFTER UPDATE ON application_state BEGIN
-             UPDATE scan_writes SET n = n + 1;
-         END;",
-    )
-    .unwrap();
-    let writes = || {
-        db.query_row("SELECT n FROM scan_writes", [], |row| row.get::<_, i64>(0))
-            .unwrap()
-    };
+    let db = count_scan_writes(&fixture);
+    let writes = || scan_writes(&db);
     let scan = |rule: &Source| {
         let mut progress = Progress::default();
         scan_entries(&state, rule, &mut progress, |_| {}).unwrap();
@@ -303,17 +326,8 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     assert_eq!(scan(&outer), (0, 2));
     assert_eq!(writes(), before + 1);
     // 先单独确认恢复已落盘，防止补关联时顺带恢复可用性而误报通过。
-    // 直接读取快照，避免 Store::open 根据目录是否存在重算可用性。
     let saved_project = || {
-        let json: String = db
-            .query_row(
-                "SELECT payload FROM application_state WHERE id=1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let saved: Snapshot = serde_json::from_str(&json).unwrap();
-        saved
+        saved_scan_snapshot(&db)
             .projects
             .into_iter()
             .find(|p| p.path == shared)
@@ -330,11 +344,217 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     assert_eq!(project.source_ids, vec![outer.id, inner.id]);
 }
 
+/// 手动对照真实目录、真实 SQLite 上的首次导入与原样重扫。建目录、建库与读取计数均在计时外。
+/// 单独列出可用性复查，排除桌面事件和来源完成时间写入。耗时受机器负载影响，不设毫秒断言。
+#[test]
+#[ignore = "仅在独立临时目录中手动运行千到万目录的扫描耗时对照"]
+fn scan_directory_benchmark() {
+    for total in [100, 1_000, 10_000] {
+        let fixture = Fixture::new();
+        let rule = source(fixture.directory("来源"));
+        for i in 0..total {
+            fs::create_dir(fixture.root.join(format!("来源/项目{i:05}"))).unwrap();
+        }
+        let state = scan_state(&fixture, vec![rule.clone()]);
+        let db = count_scan_writes(&fixture);
+        for (phase, added) in [("首次", total), ("重扫", 0)] {
+            let mut progress = Progress::default();
+            let before = scan_writes(&db);
+            let mut longest = Duration::ZERO;
+            let start = Instant::now();
+            // 使用与 scan_entries 相同的遍历和合并，额外记录单批最长耗时。
+            // 计时包含锁前建索引和等待锁的开销，不能将其解释为纯持锁时间或固定时限。
+            walk_source(
+                &rule,
+                &mut progress,
+                || state.cancel.load(Ordering::Relaxed),
+                |paths| {
+                    let batch_start = Instant::now();
+                    let result = merge_scan_batch(&state, &rule, paths);
+                    longest = longest.max(batch_start.elapsed());
+                    result
+                },
+                |_| {},
+            )
+            .unwrap();
+            let walk = start.elapsed();
+            crate::scanner::refresh_availability(
+                &state,
+                |p| p.source_ids.contains(&rule.id),
+                Path::is_dir,
+            )
+            .unwrap();
+            let elapsed = start.elapsed();
+            let writes = scan_writes(&db) - before;
+            eprintln!(
+                "{total} 目录{phase}：合并遍历 {walk:?}，复查 {:?}，共 {elapsed:?}，写入 {writes} 次，最长单批 {longest:?}",
+                elapsed - walk
+            );
+            assert_eq!((progress.added, progress.existing), (added, total - added));
+            assert_eq!((progress.processed, progress.failed), (total, 0));
+            assert_eq!(state.store.lock().unwrap().data.projects.len(), total);
+            assert_eq!(writes > 0, added > 0);
+        }
+    }
+}
+
+/// 第一个目录探测期间发出取消，第二个目录不得再访问，已提交的尾批和来源旧诊断都应保留。
+#[test]
+fn scan_cancel_during_refresh_preserves_source_status() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    rule.error = "保留上次诊断".into();
+    fixture.directory("来源/甲");
+    fixture.directory("来源/乙");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    let probes = AtomicUsize::new(0);
+    let mut progress = Progress::default();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |_| {},
+        |path| {
+            assert!(state.store.try_lock().is_ok(), "目录探测应在锁外进行");
+            probes.fetch_add(1, Ordering::Relaxed);
+            state.cancel.store(true, Ordering::Relaxed);
+            path.is_dir()
+        },
+    );
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    assert!(progress.cancelled);
+    assert_eq!((progress.added, progress.failed), (2, 0));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), 2);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, rule.error);
+    assert_eq!(scan_writes(&db), 1);
+}
+
+/// 离线来源只更新诊断，保留既有项目可用性。恢复后即使累计进度已有错误，也能正常完成。
+#[test]
+fn scan_failure_preserves_completion_time_and_success_clears_error() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    let project = fixture.directory("来源/项目");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+    let db = count_scan_writes(&fixture);
+    fs::remove_dir(&project).unwrap();
+    fs::remove_dir(&rule.path).unwrap();
+
+    let mut progress = Progress::default();
+    scan_source(&state, &rule, &mut progress, |_| {}, Path::is_dir);
+    assert_eq!(progress.failed, 1);
+    assert!(progress.error.contains("来源不可用"));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, progress.error);
+    assert!(saved.projects[0].available);
+
+    fixture.directory("来源/项目");
+    scan_source(&state, &rule, &mut progress, |_| {}, Path::is_dir);
+    assert_eq!((progress.failed, progress.existing), (1, 1));
+    let saved = saved_scan_snapshot(&db);
+    assert!(saved.sources[0].last_scan > rule.last_scan);
+    assert!(saved.sources[0].error.is_empty());
+    assert_eq!(scan_writes(&db), 2);
+}
+
+/// 复查期间修复路径时，旧路径的失效结果不能覆盖当前记录，也不能引起一次无效提交。
+#[test]
+fn scan_refresh_respects_concurrent_path_repair() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    let old = fixture.directory("来源/旧目录");
+    let repaired = fixture.directory("修复目录");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+    let db = count_scan_writes(&fixture);
+    fs::remove_dir(&old).unwrap();
+    crate::scanner::refresh_availability(
+        &state,
+        |_| true,
+        |path| {
+            let mut store = state.store.try_lock().unwrap();
+            let id = store.data.projects[0].id.clone();
+            store
+                .commit_action(Action::RepairProject {
+                    id,
+                    path: repaired.clone(),
+                })
+                .unwrap();
+            path.is_dir()
+        },
+    )
+    .unwrap();
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects[0].path, repaired);
+    assert!(saved.projects[0].available);
+    assert_eq!(scan_writes(&db), 1);
+}
+
+/// 首批成功后让尾批事务回滚，来源诊断单独落盘，重扫只补未提交的目录。
+#[test]
+fn scan_failed_tail_reports_only_committed_projects_and_can_resume() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    let total = SCAN_BATCH_SIZE + 1;
+    for i in 0..total {
+        fixture.directory(&format!("来源/项目{i}"));
+    }
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_tail BEFORE UPDATE ON application_state
+         WHEN json_array_length(NEW.payload, '$.projects') > {SCAN_BATCH_SIZE} BEGIN
+             SELECT RAISE(ABORT, '尾批写入失败');
+         END;"
+    ))
+    .unwrap();
+    let mut progress = Progress::default();
+    let mut reports = Vec::new();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |event| reports.push(event.added),
+        Path::is_dir,
+    );
+    assert_eq!(reports, [SCAN_BATCH_SIZE]);
+    assert_eq!((progress.added, progress.failed), (SCAN_BATCH_SIZE, 1));
+    assert!(progress.error.contains("尾批写入失败"));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), SCAN_BATCH_SIZE);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, progress.error);
+    assert_eq!(scan_writes(&db), 2);
+
+    db.execute_batch("DROP TRIGGER fail_tail").unwrap();
+    let mut resumed = Progress::default();
+    scan_source(&state, &rule, &mut resumed, |_| {}, Path::is_dir);
+    assert_eq!(
+        (resumed.added, resumed.existing, resumed.failed),
+        (1, SCAN_BATCH_SIZE, 0)
+    );
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), total);
+    assert!(saved.sources[0].last_scan > rule.last_scan);
+    assert!(saved.sources[0].error.is_empty());
+    assert_eq!(scan_writes(&db), 4);
+}
+
 /// 真实分批导入时，取消须保留已报告的批次。继续扫描时保留期间的用户编辑并导入尾批。
 #[test]
 fn scan_batches_resume_after_cancel_and_preserve_edits() {
     let fixture = Fixture::new();
-    let rule = source(fixture.directory("来源"));
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    rule.error = "保留旧诊断".into();
     let total = SCAN_BATCH_SIZE * 2 + 3;
     for i in 0..total {
         fixture.directory(&format!("来源/项目{i}"));
@@ -349,14 +569,22 @@ fn scan_batches_resume_after_cancel_and_preserve_edits() {
     )
     .unwrap();
     let mut progress = Progress::default();
-    scan_entries(&state, &rule, &mut progress, |event| {
-        let store = state.store.try_lock().expect("报告进度时不应占用写锁");
-        assert_eq!(event.added, store.data.projects.len());
-        state.cancel.store(true, Ordering::Relaxed);
-    })
-    .unwrap();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |event| {
+            let store = state.store.try_lock().expect("报告进度时不应占用写锁");
+            assert_eq!(event.added, store.data.projects.len());
+            state.cancel.store(true, Ordering::Relaxed);
+        },
+        |_| panic!("取消后不应复查目录"),
+    );
     assert!(progress.cancelled);
     assert_eq!(progress.added, SCAN_BATCH_SIZE);
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, rule.error);
     {
         let mut store = state.store.lock().unwrap();
         let mut next = store.data.clone();
@@ -384,6 +612,174 @@ fn scan_batches_resume_after_cancel_and_preserve_edits() {
         state.store.lock().unwrap().data.projects[0].alias,
         "批次间编辑"
     );
+}
+
+/// 在上限批次之后逐项触发取消，验证进度台阶、尾批落盘、无变化重扫与写入次数上界。
+#[test]
+fn scan_grows_batches_with_a_hard_limit_and_saves_cancelled_tail() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    let total = MAX_SCAN_BATCH_SIZE * 3 + 3;
+    for i in 0..total {
+        fs::create_dir(fixture.root.join(format!("来源/项目{i}"))).unwrap();
+    }
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    let mut progress = Progress::default();
+    let mut reports = Vec::new();
+    let mut sizes = Vec::new();
+    let visits = AtomicUsize::new(0);
+    let stop = MAX_SCAN_BATCH_SIZE * 2 + 3;
+    walk_source(
+        &rule,
+        &mut progress,
+        // 第一次检查发生在打开根目录之前，此后每个直接子目录各检查一次。
+        || visits.fetch_add(1, Ordering::Relaxed) > stop,
+        |paths| {
+            sizes.push(paths.len());
+            merge_scan_batch(&state, &rule, paths)
+        },
+        |event| {
+            assert_eq!(event.added, saved_scan_snapshot(&db).projects.len());
+            reports.push(event.added);
+        },
+    )
+    .unwrap();
+    assert!(progress.cancelled);
+    assert_eq!((progress.processed, progress.added), (stop, stop));
+    assert_eq!(reports, [16, 32, 64, 128, 256]);
+    assert_eq!(sizes, [16, 16, 32, 64, 128, 3]);
+    assert_eq!(scan_writes(&db), sizes.len());
+    assert_eq!(saved_scan_snapshot(&db).projects.len(), stop);
+
+    let mut resumed = Progress::default();
+    scan_entries(&state, &rule, &mut resumed, |event| {
+        if event.processed == SCAN_BATCH_SIZE {
+            let mut store = state.store.try_lock().unwrap();
+            let mut project = store.data.projects[0].clone();
+            project.description = "本轮扫描期间保存的说明".into();
+            store
+                .commit_action(Action::SaveProject { project })
+                .unwrap();
+        }
+    })
+    .unwrap();
+    assert_eq!((resumed.existing, resumed.added), (stop, total - stop));
+    assert_eq!(
+        saved_scan_snapshot(&db).projects[0].description,
+        "本轮扫描期间保存的说明"
+    );
+    let before = scan_writes(&db);
+    let mut unchanged = Progress::default();
+    scan_entries(&state, &rule, &mut unchanged, |_| {}).unwrap();
+    assert_eq!(unchanged.existing, total);
+    assert_eq!(scan_writes(&db), before);
+}
+
+/// 最后一项恰好跨过进度边界时，回调发出的取消也必须可见，已公布的项目仍然在库中。
+#[test]
+fn scan_entries_detects_cancel_on_final_report() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    fixture.directory("来源/最后一项");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    let mut progress = Progress {
+        processed: SCAN_BATCH_SIZE - 1,
+        ..Default::default()
+    };
+    scan_entries(&state, &rule, &mut progress, |event| {
+        assert_eq!(event.added, 1);
+        state.cancel.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert!(progress.cancelled);
+    assert_eq!(progress.added, saved_scan_snapshot(&db).projects.len());
+    assert_eq!(scan_writes(&db), 1);
+}
+
+/// 同批重复路径只创建一次，大小写不同的路径键不折叠，已有手动项目只补可用性和来源。
+#[test]
+fn scan_batch_deduplicates_exact_paths_and_keeps_project_details() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    let manual = fixture.directory("来源/手动");
+    let project = fixture.directory("来源/Alpha");
+    let ignored = fixture.directory("来源/忽略");
+    // 用扫描器接收的路径字符串验证大小写，不要求文件系统允许创建仅大小写不同的两个目录。
+    rule.ignored = vec![ignored.clone(), project.replace("Alpha", "alpha")];
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    {
+        let mut store = state.store.lock().unwrap();
+        let mut data = store.data.clone();
+        store::add_manual_project(&mut data, &manual).unwrap();
+        let saved = &mut data.projects[0];
+        saved.alias = "自定义名称".into();
+        saved.description = "保留说明".into();
+        saved.favorite = true;
+        saved.available = false;
+        saved.last_opened = 321;
+        store.commit(data).unwrap();
+    }
+    let db = count_scan_writes(&fixture);
+    let paths = [
+        manual.clone(),
+        project.clone(),
+        ignored.clone(),
+        manual,
+        project.clone(),
+        ignored,
+    ];
+    let counts = merge_scan_batch(&state, &rule, &paths).unwrap();
+    assert_eq!((counts.added, counts.existing, counts.skipped), (1, 3, 2));
+    let counts = merge_scan_batch(&state, &rule, &paths).unwrap();
+    assert_eq!((counts.added, counts.existing, counts.skipped), (0, 4, 2));
+    assert_eq!(scan_writes(&db), 1);
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), 2);
+    assert_eq!(saved.projects[1].path, project);
+    let first = &saved.projects[0];
+    assert_eq!(first.alias, "自定义名称");
+    assert_eq!(first.description, "保留说明");
+    assert!(first.favorite && first.manual && first.available);
+    assert_eq!(first.last_opened, 321);
+    assert_eq!(first.source_ids, [rule.id]);
+}
+
+/// 初始来源已忽略两项，首批后撤销移除。后续目录必须按恢复后的项目和忽略列表重新识别。
+#[test]
+fn scan_entries_respects_undo_after_starting_with_ignored_paths() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    fixture.directory("来源/甲");
+    fixture.directory("来源/乙");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+    let stale = {
+        let mut store = state.store.lock().unwrap();
+        let ids = store.data.projects.iter().map(|p| p.id.clone()).collect();
+        store.commit_action(Action::RemoveProjects { ids }).unwrap();
+        store.data.sources[0].clone()
+    };
+    assert_eq!(stale.ignored.len(), 2);
+    let db = count_scan_writes(&fixture);
+    let mut progress = Progress {
+        processed: SCAN_BATCH_SIZE - 1,
+        ..Default::default()
+    };
+    scan_entries(&state, &stale, &mut progress, |event| {
+        assert_eq!(event.skipped, 1);
+        state.store.try_lock().unwrap().undo_removal().unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        (progress.added, progress.existing, progress.skipped),
+        (0, 1, 1)
+    );
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), 2);
+    assert!(saved.sources[0].ignored.is_empty());
+    assert_eq!(scan_writes(&db), 1);
 }
 
 /// 扫描在进度回调中穿插用户移除，后续命中必须遵循最新忽略项，不得重新导入。
@@ -527,15 +923,53 @@ fn clone_record_requires_review_when_final_settings_cannot_be_verified() {
         .is_empty());
 }
 
+/// Windows 目录枚举返回的元数据必须保留隐藏和重解析点属性，避免把联接目标引入来源。
+#[cfg(windows)]
+#[test]
+fn scan_windows_keeps_hidden_attributes_and_rejects_junctions() {
+    use std::os::windows::process::CommandExt;
+
+    /// CREATE_NO_WINDOW 使两个只操作固定样本名称的系统命令不弹出控制台。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("root"));
+    rule.depth = 2;
+    fixture.directory("root/hidden/child");
+    fixture.directory("target/child");
+    let visible = fixture.directory("root/visible");
+    let junction = std::process::Command::new("cmd.exe")
+        .current_dir(&rule.path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/d", "/c", "mklink", "/J", "junction", r"..\target"])
+        .output()
+        .unwrap();
+    assert!(junction.status.success(), "{junction:?}");
+    let hidden = std::process::Command::new("attrib.exe")
+        .current_dir(&rule.path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["+h", "hidden"])
+        .output()
+        .unwrap();
+    assert!(hidden.status.success(), "{hidden:?}");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let mut progress = Progress::default();
+    scan_entries(&state, &rule, &mut progress, |_| {}).unwrap();
+    assert_eq!(
+        (progress.added, progress.skipped, progress.failed),
+        (1, 2, 0)
+    );
+    assert_eq!(state.store.lock().unwrap().data.projects[0].path, visible);
+}
+
 /// 真正遍历磁盘以验证深度、隐藏目录、排除名、忽略项和取消。
 #[test]
 fn scanner_respects_depth_exclusions_and_cancellation() {
     let fixture = Fixture::new();
-    fixture.directory("alpha/nested");
-    fixture.directory("beta");
-    fixture.directory("node_modules/package");
-    fixture.directory(".hidden");
-    let mut source = source(store::normalize(&fixture.root.to_string_lossy()).unwrap());
+    fixture.directory("来源/alpha/nested");
+    let beta = fixture.directory("来源/beta");
+    fixture.directory("来源/Node_Modules/package");
+    fixture.directory("来源/.hidden");
+    let mut source = source(fixture.directory("来源"));
     let mut found = vec![];
     let mut progress = Progress::default();
     walk_source(
@@ -555,24 +989,19 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
     assert_eq!(found.len(), 2);
     assert_eq!(progress.skipped, 2);
     source.depth = 2;
-    source.ignored.push(fixture.directory("beta"));
-    found.clear();
-    walk_source(
-        &source,
-        &mut Progress::default(),
-        || false,
-        |paths| {
-            found.extend_from_slice(paths);
-            Ok(BatchCounts {
-                added: paths.len(),
-                ..Default::default()
-            })
-        },
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(found.len(), 2);
-    assert!(found.iter().any(|p| p.ends_with("nested")));
+    source.ignored.push(beta);
+    let state = scan_state(&fixture, vec![source.clone()]);
+    let mut progress = Progress::default();
+    scan_entries(&state, &source, &mut progress, |_| {}).unwrap();
+    assert_eq!((progress.added, progress.skipped), (2, 3));
+    assert!(state
+        .store
+        .lock()
+        .unwrap()
+        .data
+        .projects
+        .iter()
+        .any(|p| p.path.ends_with("nested")));
     // 直接在目录边界触发取消，验证不足一批时也不必等到下一次进度通知。
     let visited = AtomicUsize::new(0);
     let mut progress = Progress::default();
@@ -652,28 +1081,17 @@ fn launcher_starts_process_in_project_directory() {
 #[test]
 fn ignored_project_does_not_hide_children() {
     let fixture = Fixture::new();
-    let mut origin = source(store::normalize(&fixture.root.to_string_lossy()).unwrap());
+    let mut origin = source(fixture.directory("来源"));
     origin.depth = 2;
-    origin.ignored.push(fixture.directory("parent"));
-    let child = fixture.directory("parent/child");
-    fixture.directory("target/child");
-    let mut found = Vec::new();
+    origin.ignored.push(fixture.directory("来源/parent"));
+    let child = fixture.directory("来源/parent/child");
+    fixture.directory("来源/target/child");
+    let state = scan_state(&fixture, vec![origin.clone()]);
     let mut progress = Progress::default();
-    walk_source(
-        &origin,
-        &mut progress,
-        || false,
-        |paths| {
-            found.extend_from_slice(paths);
-            Ok(BatchCounts {
-                added: paths.len(),
-                ..Default::default()
-            })
-        },
-        |_| {},
-    )
-    .unwrap();
-    assert_eq!(found, vec![child]);
+    scan_entries(&state, &origin, &mut progress, |_| {}).unwrap();
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.data.projects.len(), 1);
+    assert_eq!(store.data.projects[0].path, child);
     assert_eq!((progress.added, progress.skipped), (1, 2));
 }
 
@@ -729,7 +1147,8 @@ fn missing_manual_project_recovers_on_refresh() {
         .contains("目录不可用"));
     assert!(!state.store.lock().unwrap().data.projects[0].available);
     fixture.directory("manual");
-    crate::scanner::refresh_availability(&state, |p| p.source_ids.is_empty()).unwrap();
+    crate::scanner::refresh_availability(&state, |p| p.source_ids.is_empty(), Path::is_dir)
+        .unwrap();
     let store = state.store.lock().unwrap();
     let project = &store.data.projects[0];
     assert!(project.available);
