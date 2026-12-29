@@ -30,7 +30,7 @@ const PUBLISHED: &str = "发布已成功，但本地跟踪设置未能核实。�
 /// 上游配置和本机引用必须都处于可首次发布的状态。
 const NOT_NEW: &str = "已有上游配置或同名跟踪分支。请先获取并核对跟踪设置，不能按新分支发布。若仍无上游，可选择「关联已有上游」。";
 
-/// 浏览和确认共用的脱敏模型。反向比较排除已知上游，目标是实际检出的完整本地提交。
+/// 浏览和确认共用的脱敏模型。普通推送默认排除已知上游，目标是实际检出的完整本地提交。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PushPreview {
@@ -52,6 +52,9 @@ pub struct PushPreview {
     pub behind: u64,
     /// 与工作树、项目和两个提交绑定的只读查询。
     pub comparison: Comparison,
+    /// 仅分叉时提供同一快照的上游独有历史，不作为推送来源、目标或确认依据。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverse: Option<Comparison>,
     /// 即使推送条件不成立，仍尽量允许查看本地提交及文件。
     pub blocked_reason: Option<String>,
     /// 仅所有本机条件通过时发放，不授权任何其他操作。
@@ -180,8 +183,8 @@ impl Plan {
         let common = common_dir(root)?;
         let ahead = tracking.ahead.ok_or(CHANGED)?;
         let behind = tracking.behind.ok_or(CHANGED)?;
-        let comparison =
-            Comparison::between(project, root, &pair.target, &pair.head, behind, ahead);
+        let (comparison, reverse) =
+            Comparison::for_branches(project, root, &pair.target, &pair.head, behind, ahead);
         let selected = if pair.remote == "." {
             Err("上游是本地分支，无法推送到远端。".to_owned())
         } else {
@@ -225,6 +228,7 @@ impl Plan {
             ahead,
             behind,
             comparison,
+            reverse,
             blocked_reason,
             token,
         };
@@ -295,6 +299,7 @@ impl Plan {
             ahead,
             behind: 0,
             comparison,
+            reverse: None,
             blocked_reason,
             token,
         };

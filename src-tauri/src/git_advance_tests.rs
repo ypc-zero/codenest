@@ -51,6 +51,11 @@ fn read_only_comparison_stays_pinned_but_confirm_expires() {
     assert_eq!(view.branch, "main");
     assert_eq!(view.upstream, "east/next");
     assert_eq!((view.ahead, view.behind), (0, 2));
+    assert!(view.reverse.is_none());
+    assert!(serde_json::to_value(&view)
+        .unwrap()
+        .get("reverse")
+        .is_none());
     assert_eq!(view.comparison.head, original);
     assert_eq!(view.comparison.base.as_ref(), Some(&original));
     assert!(view.blocked_reason.is_none(), "{:?}", view.blocked_reason);
@@ -81,38 +86,80 @@ fn read_only_comparison_stays_pinned_but_confirm_expires() {
     assert!(!root.join(".git/FETCH_HEAD").exists());
 }
 
-/// 交换比较方向后只保留本地独有历史，整体文件比较排除上游独有的文件。
+/// 无远端的本地上游也提供双向只读快照。引用移动后继续按原端点翻页、识别改名和读取补丁。
 #[test]
 fn outgoing_comparison_uses_the_same_unique_base_without_inverting_files() {
     let fixture = sample();
     let root = &fixture.0;
     let base = head(&fixture);
+    fixture.git(&["remote", "remove", "east"]);
+    fixture.git(&["branch", "--set-upstream-to=next"]);
+    assert!(fixture.git(&["remote"]).is_empty());
     fs::write(root.join("outgoing"), "local\n").unwrap();
     fixture.git(&["add", "outgoing"]);
     fixture.git(&["commit", "-m", "本地新文件"]);
-    let (_, incoming) = inspect(root);
-    assert_eq!((incoming.ahead, incoming.behind), (1, 2));
-    let range = advance::Comparison::between(
-        root,
-        Path::new(&incoming.root),
-        &incoming.comparison.target,
-        &incoming.comparison.head,
-        incoming.behind,
-        incoming.ahead,
-    );
+    fixture.git(&["mv", "local", "本地改名.txt"]);
+    fixture.git(&["commit", "-m", "本地改名"]);
+    let local = head(&fixture);
+    let upstream = fixture.git(&["rev-parse", "next"]).trim().to_owned();
+    let refs = fixture.git(&["show-ref"]);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let (expected, incoming) = inspect(root);
+    assert_eq!(incoming.upstream, "next");
+    assert_eq!((incoming.ahead, incoming.behind), (2, 2));
+    assert!(incoming.token.is_none());
+    let mut range = incoming.reverse.unwrap();
+    assert_eq!(range.head, upstream);
+    assert_eq!(range.target, local);
+    assert_eq!(incoming.comparison.target, range.head);
+    assert_eq!(incoming.comparison.head, range.target);
+    assert_eq!(incoming.comparison.base, range.base);
     assert_eq!(range.base.as_deref(), Some(base.as_str()));
     assert_ne!(range.version, incoming.comparison.version);
-    let page = range.page(root, 0, 20).unwrap();
-    assert_eq!(page.commits.len(), 1);
-    assert_eq!(page.commits[0].subject, "本地新文件");
+    assert!(advance::apply(root, &expected, &range.version).is_err());
+    assert!(advance::apply(root, &expected, &incoming.comparison.version).is_err());
+    let first = range.page(root, 0, 1).unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.commits[0].oid, local);
+    assert_eq!(fixture.git(&["show-ref"]), refs);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+
+    // 外部移动两条本地引用，旧范围仍须排除对端原本可达的所有提交。
+    fixture.git(&["branch", "-f", "next", &base]);
+    fixture.git(&["commit", "--allow-empty", "-m", "后来的本地提交"]);
+    let second = range.page(root, 1, 1).unwrap();
+    assert!(!second.has_more);
+    assert_eq!(second.commits[0].subject, "本地新文件");
+    assert_eq!(
+        incoming.comparison.page(root, 0, 1).unwrap().commits[0].oid,
+        upstream
+    );
+    assert_eq!(incoming.comparison.files(root).unwrap()[0].path, "tracked");
     let files = range.files(root).unwrap();
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].path, "outgoing");
+    assert_eq!(files.len(), 2);
+    let rename = files
+        .iter()
+        .find(|file| file.path == "本地改名.txt")
+        .unwrap();
+    assert_eq!(rename.original_path.as_deref(), Some("local"));
+    assert!(range
+        .diff(root, &rename.path, rename.original_path.as_deref())
+        .unwrap()
+        .content
+        .contains("rename from local"));
     assert!(range
         .diff(root, "outgoing", None)
         .unwrap()
         .content
         .contains("+local"));
+    // 方向不同的只读版本不能互换，也不能将反向范围重放到另一个项目。
+    let sub = root.join("子项目");
+    fs::create_dir(&sub).unwrap();
+    assert!(range.page(&sub, 0, 1).is_err());
+    range.version = incoming.comparison.version;
+    assert!(range.page(root, 0, 1).is_err());
+    assert!(range.files(root).is_err());
+    assert!(range.diff(root, "outgoing", None).is_err());
 }
 
 /// 用户配置要求自动搁置、压缩或强制创建合并提交时仍只允许精确快进，保留无关未暂存和未跟踪内容。
@@ -146,7 +193,23 @@ fn fast_forward_pins_oid_and_keeps_unrelated_edits_without_autostash() {
     assert!(synced.token.is_none() && synced.blocked_reason.unwrap().contains("一致"));
 }
 
-/// 分叉仅展示共同祖先到上游的文件，不能把本地独有文件误列成上游删除。
+/// 没有唯一基点时两个方向都只能查看独有提交及其详情，拒绝两棵树的文件和补丁请求。
+fn assert_history_only(root: &Path, range: &advance::Comparison, count: usize) {
+    assert!(range.base.is_none());
+    assert!(range.files(root).unwrap_err().contains("唯一"));
+    assert!(range
+        .diff(root, "tracked", None)
+        .unwrap_err()
+        .contains("唯一"));
+    let page = range.page(root, 0, 10).unwrap();
+    assert_eq!(page.commits.len(), count);
+    assert_eq!(page.commits[0].oid, range.target);
+    assert!(!page.has_more);
+    let detail = history::detail(root, &range.target, None).unwrap();
+    assert_eq!(detail.oid, range.target);
+}
+
+/// 上游方向不能把本地独有文件误列成删除。无共同历史时仍须展示两侧各自的提交。
 #[test]
 fn diverged_branches_are_preview_only_and_unrelated_history_has_no_base() {
     let fixture = sample();
@@ -167,23 +230,81 @@ fn diverged_branches_are_preview_only_and_unrelated_history_has_no_base() {
     let other = fixture.git(&["commit-tree", "HEAD^{tree}", "-m", "另一段历史"]);
     fixture.git(&["update-ref", UPSTREAM, other.trim()]);
     let (_, unrelated) = inspect(root);
-    assert!(unrelated.token.is_none() && unrelated.comparison.base.is_none());
-    assert!(unrelated.comparison.files(root).is_err());
+    assert!(unrelated.token.is_none());
+    assert_history_only(root, &unrelated.comparison, 1);
+    let reverse = unrelated.reverse.unwrap();
+    assert_eq!(reverse.target, local);
+    assert_history_only(root, &reverse, 2);
+    let pushed = push::preview(root, &expected).unwrap();
+    assert!(pushed.token.is_none());
+    assert_eq!(pushed.comparison.version, reverse.version);
     assert_eq!(
-        unrelated
-            .comparison
-            .page(root, 0, 10)
-            .unwrap()
-            .commits
-            .len(),
-        1
+        pushed.reverse.unwrap().version,
+        unrelated.comparison.version
     );
     fixture.git(&["update-ref", UPSTREAM, "HEAD~1"]);
     let (_, ahead) = inspect(root);
     assert_eq!((ahead.ahead, ahead.behind), (1, 0));
+    assert!(ahead.reverse.is_none());
     assert!(ahead.token.is_none() && ahead.blocked_reason.unwrap().contains("领先"));
     assert_eq!(head(&fixture), local);
     assert_eq!(fs::read(root.join("private")).unwrap(), b"only here");
+}
+
+/// 两个交叉合并有两个同等最佳的基点。两端整批比较都应关闭，合并提交仍可按任意父节点核对。
+#[test]
+fn diverged_criss_cross_merges_have_no_tree_comparison_on_either_side() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["commit", "--allow-empty", "-m", "本地父节点"]);
+    let local = fixture.git(&[
+        "commit-tree",
+        "main^{tree}",
+        "-p",
+        "main",
+        "-p",
+        "next",
+        "-m",
+        "本地合并",
+    ]);
+    let upstream = fixture.git(&[
+        "commit-tree",
+        "next^{tree}",
+        "-p",
+        "next",
+        "-p",
+        "main",
+        "-m",
+        "上游合并",
+    ]);
+    fixture.git(&["update-ref", "refs/heads/main", local.trim()]);
+    fixture.git(&["update-ref", UPSTREAM, upstream.trim()]);
+    assert_eq!(
+        fixture
+            .git(&["merge-base", "--all", "HEAD", UPSTREAM])
+            .lines()
+            .count(),
+        2
+    );
+    let (expected, view) = inspect(root);
+    assert_eq!((view.ahead, view.behind), (1, 1));
+    assert!(view.token.is_none());
+    let reverse = view.reverse.unwrap();
+    for range in [&view.comparison, &reverse] {
+        assert_history_only(root, range, 1);
+        let detail = history::detail(root, &range.target, None).unwrap();
+        assert_eq!(detail.parents.len(), 2);
+        let parent = &detail.parents[1];
+        let other = history::detail(root, &range.target, Some(parent)).unwrap();
+        assert_eq!(other.files[0].path, "tracked");
+        let patch =
+            history::commit_diff(root, &range.target, Some(parent), "tracked", None).unwrap();
+        assert!(patch.content.contains("incoming"));
+    }
+    let pushed = push::preview(root, &expected).unwrap();
+    assert!(pushed.token.is_none());
+    assert_eq!(pushed.comparison.version, reverse.version);
+    assert_eq!(pushed.reverse.unwrap().version, view.comparison.version);
 }
 
 /// 相同目标对象也不能跨跟踪配置、分支或项目重放。不存在、间接指向及多重上游不得写入。
