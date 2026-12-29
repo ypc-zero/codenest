@@ -4,7 +4,7 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ## 下载与使用
 
-**[下载 CodeNest 0.1.0（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.0/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.0/SHA256.txt) · [从源码构建](docs/开发与构建.md)
+**[下载 CodeNest 0.1.1（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/SHA256.txt) · [版本与验收记录](docs/releases/0.1.1.md) · [从源码构建](docs/开发与构建.md)
 
 运行需要 Microsoft Edge WebView2 Runtime。CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛选，按 `Ctrl+K` 搜索项目或输入 `>` 运行命令，按 `Ctrl+,` 打开设置。
 
@@ -16,13 +16,17 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ### 试用 Git 工作台
 
-安装 Git for Windows 后，在 CodeNest 中点击项目行的 **Git** 按钮可以查看当前分支和改动文件。在“已暂存”或“未暂存”下点开同一文件，可以分别查看两次比较的结果。未跟踪的文本文件可直接预览，在编辑器中继续修改后点击“刷新”即可重读。
+安装 Git for Windows 后，在 CodeNest 中点击项目行的 **Git** 按钮可以查看当前分支和改动文件。在“已暂存”或“未暂存”下点开同一文件，可以分别查看两次比较的结果。未跟踪的文本文件可直接预览。从编辑器或终端返回、重新选中仓库标签时，工作台自动核对当前状态。也可以点击“刷新”手动重读。
+
+**创建或切换本地分支。** 点击仓库顶栏的分支名，选择已有分支，或点“新建分支”从当前提交创建。确认前核对工作树路径和改动概况。即使从子目录打开，切换也作用于整棵工作树。其他工作树占用的分支会显示路径。尚未产生首次提交、存在未解决的冲突或正在合并、变基时，请先处理对应状态。
+
+可携带的本地改动会保留。遇到覆盖风险时，按提示先处理文件再重试。工作台不会强制切换或自动搁置。若提示已经切换但钩子失败，请先核对顶栏、文件和钩子输出。提交草稿按项目和路径在应用会话中保留，切换分支后请再核对说明。
 
 **创建本地提交。** 在“改动”页点击文件旁的“暂存”，把这个文件当前的完整版本加入暂存区。点击“取消暂存”会保留磁盘上的修改。如果同一文件已出现在两个分组，而你想提交先前暂存的版本，直接核对“已暂存”分组、填写说明并提交即可。成功后可在“历史”中查看新提交。
 
 提交沿用本机 Git 的配置、钩子和签名设置。工作台会清除从启动终端继承的 `GIT_*` 环境变量，包括临时指定的作者和提交者身份。需要为某个仓库指定身份时，可在该项目的终端用 `git config --local user.name "你的名字"` 和 `git config --local user.email "你的邮箱"` 设置，再回到工作台使用保留的草稿提交。
 
-点击 **历史** 查看分支和合并线，选择“全部分支”或指定分支可调整显示范围。“显示远端跟踪分支”读取上次获取后保存在本机的引用。选中一次合并，在右侧切换“比较父提交”，再点文件即可看到这次合并相对该父提交引入了哪些改动。浏览期间仍停留在原工作分支。
+点击 **历史** 查看分支和合并线。“历史范围”可选择当前检出、全部分支或指定分支，筛选不会切换工作树。“显示远端跟踪分支”读取上次获取后保存在本机的引用。选中一次合并，在右侧切换“比较父提交”，再点文件即可看到这次合并相对该父提交引入了哪些改动。
 
 ## 目录与配置
 
@@ -32,6 +36,8 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 - **备份和恢复配置。** 在“设置 → 通用与外观”打开数据目录或导入、导出 JSON。SQLite 数据库位于 `%LOCALAPPDATA%\local.codenest.desktop\projects.sqlite3`。默认导出为 `codenest-config.json`。导入会先预览，确认后整体替换，并把原配置保存为同目录下的 `backup-时间-标识.json`。
 
 ## 历史版本
+
+上一版 [CodeNest 0.1.0 及 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 可从正式发布页下载。切换版本前建议导出配置并退出正在运行的实例。
 
 以下程序保留 Fast Project 发布时的界面和文件名，二者共用旧版项目清单。
 
