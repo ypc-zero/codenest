@@ -15,6 +15,8 @@ fn job() -> Job {
 fn worktree() -> Fixture {
     let source = Fixture::new();
     source.init();
+    // 显式规则应优先于系统和用户对 Windows 行尾的偏好。这份样本在不同机器上都应逐字节检出 LF。
+    fs::write(source.0.join(".gitattributes"), "*.md text eol=lf\n").unwrap();
     fs::write(source.0.join("中文 文件.md"), "已提交内容\n").unwrap();
     source.git(&["add", "."]);
     source.git(&["commit", "-m", "首次提交"]);

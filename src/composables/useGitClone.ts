@@ -31,7 +31,9 @@ function cloneProblem(error: unknown, checking: boolean): string {
   // 先识别具体问题。认证和权限提示自身也会提到“凭据”或“地址”，不能误报为输入格式错误。
   if (/认证|身份验证|授权/.test(reason)) return '仓库认证失败，请检查访问权限和本机 Git 凭据。'
   if (/无法连接远端/.test(reason)) return '无法连接远端，请检查网络、代理和证书设置。'
-  if (/已变化|已变动|已更改|过期/.test(reason)) return '克隆条件已变化，请核对输入并重新预览。'
+  if (/已变化|已变动|已更改|过期/.test(reason)) return '克隆条件已变化，请核对输入和 Git 设置后重新预览。'
+  // 只显示固定键名，避免把意外输入的换行值或本机配置文件路径带到对话框。
+  if (/core\.(autocrlf|eol) 换行设置/.test(reason)) return '请核对本机 Git 的 core.autocrlf 和 core.eol 换行设置。'
   if (/占用|目标(?:路径|目录)?已存在|覆盖|非空/.test(reason)) return '目标目录已存在，请更换父目录或文件夹名。'
   if (/已经登记/.test(reason)) return '目标目录已在项目清单中，请核对原项目或选择其他名称。'
   if (/管理目录|来源仓库之外/.test(reason)) return '请在来源仓库和 Git 管理目录之外选择父目录。'

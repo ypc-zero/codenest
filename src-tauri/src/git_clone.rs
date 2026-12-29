@@ -18,12 +18,12 @@ use std::{
     sync::LazyLock,
 };
 
-/// 确认只在本进程内有效。令牌包含用户原始输入、实际目标、来源目录身份和有效连接设置。
+/// 确认只在本进程内有效。令牌包含用户原始输入、实际目标、来源目录身份、连接和换行设置。
 static VERSIONS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 /// 克隆开始前还没有项目编号，使用独立任务类型和每次确认生成的 UUID。
 const NEW_PROJECT: &str = "";
 /// 可恢复的过期状态，不回显原始地址或 Git 配置内容。
-const CHANGED: &str = "克隆来源、目标目录或连接设置已变化，请重新预览。";
+const CHANGED: &str = "克隆来源、目标目录、连接或换行设置已变化，请重新预览。";
 /// 拒绝父仓库回退、错误类型及不完整的本机 Git 来源。
 const LOCAL: &str = "请选择本机 Git 工作树的根目录或裸仓库目录。";
 /// 只在检出目录内检查 Git 的真实落盘结果，绝不将原始错误流传给页面。
@@ -53,8 +53,55 @@ pub struct Preview {
     pub folder: String,
     /// 成功后实际提交给工作台的目录。
     pub target: String,
-    /// 与真实地址、连接设置及本次目录身份绑定的短期确认值。
+    /// 与真实地址、连接和换行设置及本次目录身份绑定的短期确认值。
     pub token: String,
+}
+
+/// 目标目录生效的连接与换行选项。只传递固定的配置键及已识别的换行值，不导入钩子、过滤器或用户模板。
+#[derive(Default, Hash)]
+struct CloneSettings {
+    /// 传输阶段所需的有限配置。凭据相关内容不得传入检出后的本机状态检查。
+    connection: Vec<(String, String)>,
+    /// 用户或系统配置的 core.autocrlf，保留 Git 默认值与显式关闭的区别。
+    autocrlf: Option<&'static str>,
+    /// core.eol 只应用于受文本属性控制的文件，具体优先级仍由 Git 判断。
+    eol: Option<&'static str>,
+}
+
+impl CloneSettings {
+    /// Git 按读取顺序用最后出现的标量配置。只接受常见布尔值和标准换行模式，未知值不替用户猜测。
+    fn read_line_ending(&mut self, key: &str, value: &str) -> Result<(), String> {
+        match key {
+            "core.autocrlf" => {
+                self.autocrlf = Some(match value.to_ascii_lowercase().as_str() {
+                    "true" | "yes" | "on" | "1" => "true",
+                    "false" | "no" | "off" | "0" | "" => "false",
+                    "input" => "input",
+                    _ => return Err("请先核对本机 Git 的 core.autocrlf 换行设置。".into()),
+                })
+            }
+            "core.eol" => {
+                self.eol = Some(match value.to_ascii_lowercase().as_str() {
+                    "crlf" => "crlf",
+                    "lf" => "lf",
+                    "native" => "native",
+                    _ => return Err("请先核对本机 Git 的 core.eol 换行设置。".into()),
+                })
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// 参数位于 Git 子命令之前。首次检出与干净状态核对采用同一策略，不将其写入新项目的配置。
+    fn apply_line_endings(&self, command: &mut Command) {
+        if let Some(value) = self.autocrlf {
+            command.arg("-c").arg(format!("core.autocrlf={value}"));
+        }
+        if let Some(value) = self.eol {
+            command.arg("-c").arg(format!("core.eol={value}"));
+        }
+    }
 }
 
 /// 一次原生端预检结果。除预览外均不允许序列化。
@@ -63,8 +110,8 @@ struct Plan {
     view: Preview,
     /// 已分离协议、用途和敏感字段的原生地址。
     source: Source,
-    /// 按系统和用户配置顺序保存的一次性传输参数。
-    settings: Vec<(String, String)>,
+    /// 连接和检出的有效配置均属于本次预览，确认前或传输中变化都要停止。
+    settings: CloneSettings,
     /// 创建暂存和最终同卷改名使用的同一份父目录身份。
     destination: Destination,
 }
@@ -153,23 +200,25 @@ pub(super) fn local_identity(root: &Path) -> Result<LocalRepository, String> {
 
 /// 在尚不存在的目标 .git 位置读取系统和用户配置，不继承父仓库的密码、地址或本地钩子。
 /// Git 的地址替换若会将已输入地址指向别处，必须改用最终地址重新确认。
-fn connection(
-    parent: &Path,
-    output: &Path,
-    source: &Source,
-) -> Result<Vec<(String, String)>, String> {
+fn connection(parent: &Path, output: &Path, source: &Source) -> Result<CloneSettings, String> {
     let mut command = git_command(parent);
     command.env("GIT_DIR", output.join(".git")).args([
         "config","--null","--includes","--get-regexp",
-        r"^(credential|http)\..+|^core\.(sshcommand|fsmonitor)$|^ssh\.variant$|^protocol(\..+)?\.allow$|^url\..+\.(insteadof|pushinsteadof)$|^remote\.origin\.(url|pushurl|fetch|mirror|push|vcs|receivepack|uploadpack|promisor|proxy|proxyauthmethod)$|^remotes\.origin$",
+        r"^(credential|http)\..+|^core\.(sshcommand|fsmonitor|autocrlf|eol)$|^ssh\.variant$|^protocol(\..+)?\.allow$|^url\..+\.(insteadof|pushinsteadof)$|^remote\.origin\.(url|pushurl|fetch|mirror|push|vcs|receivepack|uploadpack|promisor|proxy|proxyauthmethod)$|^remotes\.origin$",
     ]);
     // 统一命令总是设置 core.fsmonitor=false，因此缺少结果也是无法核实的异常。
     let values = read(command, CONFIG)?;
+    let mut options = CloneSettings::default();
     for item in std::str::from_utf8(&values)
         .map_err(|_| CONFIG)?
         .split_terminator('\0')
     {
+        // Git 把无等号的布尔键视为 true，显式空值则是 false。正文带换行不能成为另一条配置。
         let (key, value) = item.split_once('\n').unwrap_or((item, ""));
+        if matches!(key, "core.autocrlf" | "core.eol") {
+            options.read_line_ending(key, if item == key { "true" } else { value })?;
+            continue;
+        }
         // Git for Windows 会将本机 origin 的分隔符保存为正斜线，同时检查保存前后的两种拼写。
         if key.starts_with("url.")
             && (source.address.starts_with(value)
@@ -197,7 +246,8 @@ fn connection(
     if matches!(source.protocol, "http" | "https") {
         transport::pin_endpoint(&mut settings);
     }
-    Ok(settings)
+    options.connection = settings;
+    Ok(options)
 }
 
 impl Input {
@@ -268,7 +318,7 @@ impl Input {
 }
 
 /// 核对独立检出、origin 及默认分支。服务端有引用但 HEAD 无法检出时，Git 可能仍以成功状态退出。
-fn verify(root: &Path, source: &Source) -> Result<(), String> {
+fn verify(root: &Path, source: &Source, settings: &CloneSettings) -> Result<(), String> {
     for entry in [root.to_owned(), root.join(".git")] {
         let meta = fs::symlink_metadata(entry).map_err(|_| INVALID)?;
         if !meta.is_dir() || is_link(&meta) {
@@ -330,12 +380,10 @@ fn verify(root: &Path, source: &Source) -> Result<(), String> {
             return Err(INVALID.into());
         }
     }
-    let changes = inspect_git(
-        root,
-        &["status", "--porcelain=v2", "-z", "--ignore-submodules=all"],
-        INVALID,
-    )?;
-    if !changes.is_empty() {
+    let mut status = transport::isolated(root);
+    settings.apply_line_endings(&mut status);
+    status.args(["status", "--porcelain=v2", "-z", "--ignore-submodules=all"]);
+    if !read(status, INVALID)?.is_empty() {
         return Err(INVALID.into());
     }
     Ok(())
@@ -366,9 +414,10 @@ impl Job {
         let working = output.parent().ok_or(CHANGED)?;
         let mut cmd = transport::connect(
             transport::isolated(working),
-            &plan.settings,
+            &plan.settings.connection,
             plan.source.protocol,
         );
+        plan.settings.apply_line_endings(&mut cmd);
         cmd.env("GIT_CEILING_DIRECTORIES", working.parent().ok_or(CHANGED)?)
             .args([
                 "-c",
@@ -386,7 +435,7 @@ impl Job {
         self.0.clone_into(cmd)?;
         self.0.local(|| {
             // 检出后重新取得目录，让暂存事务登记刚刚创建的工作树身份，落盘时逐项核对。
-            verify(stage.checkout(), &plan.source)?;
+            verify(stage.checkout(), &plan.source, &plan.settings)?;
             if token != input.plan(registered)?.view.token {
                 return Err(CHANGED.into());
             }
@@ -400,4 +449,79 @@ impl Job {
 /// 不依赖尚未创建的项目编号。取消只作用于本次克隆。
 pub fn cancel(operation_id: &str) -> Result<bool, String> {
     transfer::cancel(Kind::Clone, NEW_PROJECT, operation_id)
+}
+
+#[cfg(test)]
+mod line_ending_tests {
+    use super::*;
+
+    /// 配置来源可以重复覆盖同名选项，检出时只采用最后一个已知值，不传递外部过滤器或不合法配置。
+    #[test]
+    fn clone_line_endings_use_only_fixed_validated_values() {
+        let mut options = CloneSettings::default();
+        options.read_line_ending("core.autocrlf", "ON").unwrap();
+        assert_eq!(options.autocrlf, Some("true"));
+        options.read_line_ending("core.autocrlf", "input").unwrap();
+        options.read_line_ending("core.eol", "CRLF").unwrap();
+        options
+            .read_line_ending("filter.demo.smudge", "custom")
+            .unwrap();
+        assert_eq!(options.autocrlf, Some("input"));
+        assert_eq!(options.eol, Some("crlf"));
+        assert!(options.connection.is_empty());
+        for key in ["core.autocrlf", "core.eol"] {
+            let error = options
+                .read_line_ending(key, "bad\ncore.hooksPath=hidden")
+                .unwrap_err();
+            assert!(error.contains(key) && !error.contains("hidden"));
+        }
+        options.read_line_ending("core.autocrlf", "").unwrap();
+        assert_eq!(options.autocrlf, Some("false"));
+    }
+
+    /// 真实 Git 以两种换行偏好从相同的索引生成全新文件。项目指定的 LF 规则和二进制字节不能被覆盖。
+    #[test]
+    fn clone_checkout_respects_attributes_and_does_not_persist_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        // 所有命令均以空模板和隔离配置运行。只向测试刚创建的目录检出索引内容。
+        let invoke = |args: &[&str], options: &CloneSettings| {
+            let mut cmd = transport::isolated(root);
+            options.apply_line_endings(&mut cmd);
+            cmd.args(args);
+            read(cmd, "样本 Git 操作失败").unwrap();
+        };
+        let defaults = CloneSettings::default();
+        invoke(&["init", "--quiet", "--template=", "-b", "main"], &defaults);
+        fs::write(
+            root.join(".gitattributes"),
+            "*.txt text\n*.md text eol=lf\n*.bin -text\n",
+        )
+        .unwrap();
+        fs::write(root.join("说明.txt"), b"a\nb\n").unwrap();
+        fs::write(root.join("readme.md"), b"doc\n").unwrap();
+        fs::write(root.join("raw.bin"), b"\0a\nb\n").unwrap();
+        // 准备索引时显式保留样本的 LF，避免 Windows 原生行尾对尚未检出的测试文件发出警告。
+        invoke(&["-c", "core.eol=lf", "add", "."], &defaults);
+        let config = fs::read(root.join(".git/config")).unwrap();
+        for (mode, eol, directory, text) in [
+            ("true", "lf", "auto", "a\r\nb\r\n"),
+            ("false", "crlf", "win", "a\r\nb\r\n"),
+            ("false", "lf", "unix", "a\nb\n"),
+            ("input", "native", "in", "a\nb\n"),
+        ] {
+            let mut options = CloneSettings::default();
+            options.read_line_ending("core.autocrlf", mode).unwrap();
+            options.read_line_ending("core.eol", eol).unwrap();
+            invoke(
+                &["checkout-index", "--all", &format!("--prefix={directory}/")],
+                &options,
+            );
+            let dir = root.join(directory);
+            assert_eq!(fs::read(dir.join("说明.txt")).unwrap(), text.as_bytes());
+            assert_eq!(fs::read(dir.join("readme.md")).unwrap(), b"doc\n");
+            assert_eq!(fs::read(dir.join("raw.bin")).unwrap(), b"\0a\nb\n");
+        }
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+    }
 }
