@@ -1,0 +1,22 @@
+[
+  {
+    "id": "node",
+    "label": "Node.js",
+    "content": "# 本地环境变量，保留不含凭据的示例文件\n.env\n.env.*\n!.env.example\n!.env.*.example\n\n# 依赖、构建缓存和输出\nnode_modules/\n.vite/\n.next/\n.nuxt/\n*.tsbuildinfo\n/dist/\n/build/\n/coverage/\n\n# 包管理器日志\nnpm-debug.log*\nyarn-error.log*\npnpm-debug.log*\n"
+  },
+  {
+    "id": "python",
+    "label": "Python",
+    "content": "# 本地环境变量，保留不含凭据的示例文件\n.env\n.env.*\n!.env.example\n!.env.*.example\n\n# 虚拟环境、字节码和打包输出\n.venv/\nvenv/\n__pycache__/\n*.pyc\n*.pyo\n*.egg-info/\n/build/\n/dist/\n\n# 测试和静态检查缓存\n.pytest_cache/\n.mypy_cache/\n.ruff_cache/\n.coverage\n"
+  },
+  {
+    "id": "rust",
+    "label": "Rust",
+    "content": "# 本地环境变量，保留不含凭据的示例文件\n.env\n.env.*\n!.env.example\n!.env.*.example\n\n# Cargo 本地凭据和依赖缓存\n.cargo/credentials\n.cargo/credentials.toml\n.cargo/registry/\n.cargo/git/\n\n# 工作空间编译产物和格式化备份\n/target/\n**/*.rs.bk\n"
+  },
+  {
+    "id": "java",
+    "label": "Java",
+    "content": "# 本地环境变量，保留不含凭据的示例文件\n.env\n.env.*\n!.env.example\n!.env.*.example\n\n# 本地密钥库\n*.jks\n*.keystore\n*.p12\n\n# Maven、Gradle 缓存和编译输出\n.gradle/\n/target/\n/build/\n/out/\n*.class\n\n# JVM 崩溃日志\nhs_err_pid*.log\n"
+  }
+]
