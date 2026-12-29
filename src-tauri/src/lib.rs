@@ -103,6 +103,35 @@ async fn git_commit_staged(
     .await
 }
 
+/// 只读获取保存项目所属工作树的本地分支、占用路径与禁止切换原因，版本须匹配当前仓库快照。
+#[tauri::command]
+async fn git_local_branches(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::branches::LocalBranches, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::branches::list(&dir, &expected)
+    })
+    .await
+}
+
+/// 切换已核对的本地分支，或从当前 HEAD 新建并切换。已切换但钩子异常时返回可展示的警告。
+#[tauri::command]
+async fn git_switch_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    create: bool,
+    target_oid: Option<String>,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::branches::switch(&dir, &expected, &name, create, target_oid.as_deref())
+    })
+    .await
+}
+
 /// 在后台读取所选工作树，首页和其他项目不会触发查询。
 #[tauri::command]
 async fn git_repository(
@@ -490,6 +519,8 @@ pub fn run() {
             git_open_file,
             git_set_staged,
             git_commit_staged,
+            git_local_branches,
+            git_switch_branch,
             git_history_refs,
             git_history_page,
             git_commit_detail,

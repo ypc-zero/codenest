@@ -1,4 +1,4 @@
-//! Git 工作台。状态、历史与差异按需读取，单文件暂存与本地提交使用独立的写入入口。
+//! Git 工作台。状态、历史与差异按需读取，暂存、提交和分支切换按真实工作树协调写入。
 
 use serde::{Deserialize, Serialize};
 use std::{
@@ -11,6 +11,8 @@ use std::{
     thread,
 };
 
+#[path = "git_branches.rs"]
+pub mod branches;
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_write.rs"]
@@ -22,6 +24,8 @@ const PREVIEW_LIMIT: usize = 256 * 1024;
 const STATUS_LIMIT: usize = 32 * 1024 * 1024;
 /// Git 诊断最多保留的字节数，避免错误输出占满内存。
 const ERROR_LIMIT: usize = 8192;
+/// 单页提交元数据及引用快照各自允许的最大输出，不随整个提交历史的大小增长。
+const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 
 /// 文件的比较层，决定比较 HEAD 与暂存区、暂存区与磁盘，还是预览未跟踪内容。
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -59,6 +63,9 @@ pub struct GitRepository {
     pub branch: String,
     /// branch 表示普通分支，unborn 表示尚无提交，detached 表示分离 HEAD。
     pub head_state: &'static str,
+    /// 与写入令牌同次读取的完整 HEAD 标识，仅供后端固定新分支的起点，尚未提交时为空。
+    #[serde(skip)]
+    head_oid: Option<String>,
     /// 绑定工作树、分支、HEAD 和各暂存文件内容，读取暂存补丁后及写入前核对。
     pub write_token: String,
     /// 各比较层的文件记录，不携带文件内容。
@@ -118,7 +125,7 @@ impl GitOutput {
     }
 }
 
-/// 创建固定的只读命令环境。屏蔽继承自父进程的仓库定位变量，避免打开其他项目时读错仓库。
+/// 创建统一的本地命令环境。清除继承的仓库定位变量，禁止 Git 联网或按需下载缺失对象。
 fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
     for (key, _) in std::env::vars_os() {
@@ -165,6 +172,28 @@ fn git_command(dir: &Path) -> Command {
 /// 有界并行读取 stdout 和 stderr，避免巨大差异滞留内存或任一管道阻塞子进程。
 fn run(mut cmd: Command, limit: usize) -> Result<GitOutput, String> {
     run_with_input(&mut cmd, limit, None)
+}
+
+/// 读取一次固定大小的结构化输出，拒绝将截断的引用列表或文件清单当作完整快照。
+fn bounded(cmd: Command, limit: usize, context: &str) -> Result<Vec<u8>, String> {
+    let output = run(cmd, limit)?;
+    if output.stdout.len() > limit {
+        return Err(format!("{context}超过读取上限。"));
+    }
+    output.checked()
+}
+
+/// 仅接受完整的小写 SHA-1 或 SHA-256 标识，禁止以选项、短哈希或动态引用代替提交。
+fn validate_oid(oid: &str) -> Result<(), String> {
+    if matches!(oid.len(), 40 | 64)
+        && oid
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        Ok(())
+    } else {
+        Err("提交标识无效，请刷新后重试。".into())
+    }
 }
 
 /// 长引用列表走 stdin，避免 Windows 命令行长度限制。独立写入线程与输出读取并行，
@@ -434,6 +463,7 @@ fn parse_status(root: &Path, bytes: &[u8]) -> Result<GitRepository, String> {
         root: root.display().to_string(),
         branch,
         head_state,
+        head_oid: (oid != "(initial)").then(|| oid.to_owned()),
         write_token: format!("{:016x}", version.finish()),
         changes,
     })

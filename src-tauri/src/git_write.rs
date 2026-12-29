@@ -1,16 +1,87 @@
-//! 按工作树串行修改暂存区。Git 的索引锁保护最后一次核对与写入，用户的钩子、签名和过滤器按本机配置运行。
+//! 暂存、提交和分支切换共用进程内写入互斥。只有索引事务自行持有 Git 的索引锁。
 
 use super::{
-    git_command, is_link, repository, run, validate_path, GitChange, GitLayer, GitRepository,
-    Worktree, ERROR_LIMIT, STATUS_LIMIT,
+    bounded, git_command, is_link, repository, run, validate_path, GitChange, GitLayer,
+    GitRepository, Worktree, ERROR_LIMIT, STATUS_LIMIT,
 };
 use std::{
+    collections::BTreeSet,
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
 };
+
+/// 需要独占的 Git 写入目标。工作树各有索引，指向同一仓库的关联工作树则共享分支。
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
+enum WriteTarget {
+    /// 真实 Git 管理目录，主工作树和各关联工作树互不混淆。
+    Worktree(PathBuf),
+    /// 公共管理目录及目标短名，防止两棵工作树同时抢先检出同一空闲分支。
+    Branch(PathBuf, String),
+}
+
+/// 仅在登记、释放写入目标时短暂加锁；运行 Git 或用户钩子时其他仓库仍可写入。
+static ACTIVE_WRITES: Mutex<BTreeSet<WriteTarget>> = Mutex::new(BTreeSet::new());
+
+/// 一次进程内独占登记，离开作用域时连同错误返回路径一起释放。
+pub(super) struct WriteGuard(WriteTarget);
+
+impl WriteGuard {
+    /// 以实际目录为键，项目根、子目录及通过目录联接访问的同一工作树共享互斥。
+    pub(super) fn worktree(git_dir: &Path) -> Result<Self, String> {
+        let path = git_dir
+            .canonicalize()
+            .map_err(|e| format!("无法定位工作树管理目录：{e}"))?;
+        Self::acquire(WriteTarget::Worktree(path))
+    }
+
+    /// 所有工作树以相同的公共目录识别分支。Windows 下也防止大小写变体绕过占用检查。
+    pub(super) fn branch(root: &Path, name: &str) -> Result<Self, String> {
+        let path = git_directory(root, "--git-common-dir")?
+            .canonicalize()
+            .map_err(|e| format!("无法定位 Git 公共目录：{e}"))?;
+        let name = if cfg!(windows) {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        };
+        Self::acquire(WriteTarget::Branch(path, name))
+    }
+
+    /// 并发请求直接提示刷新，不让已经过期的用户意图在前一次操作完成后排队执行。
+    fn acquire(target: WriteTarget) -> Result<Self, String> {
+        let mut active = ACTIVE_WRITES.lock().map_err(|_| "Git 写入锁异常。")?;
+        if !active.insert(target.clone()) {
+            return Err("此工作树或目标分支正在执行其他 Git 写入，请稍后刷新再试。".into());
+        }
+        Ok(Self(target))
+    }
+}
+
+impl Drop for WriteGuard {
+    /// 只撤销当前登记，不接触 Git 在磁盘上的任何锁文件。
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_WRITES.lock() {
+            active.remove(&self.0);
+        }
+    }
+}
+
+/// 让 Git 解析工作树专属或公共管理目录，避免手动解析 .git 文件及其中的相对路径。
+pub(super) fn git_directory(root: &Path, option: &str) -> Result<PathBuf, String> {
+    let mut cmd = git_command(root);
+    cmd.args(["rev-parse", "--path-format=absolute", option]);
+    let bytes = bounded(cmd, ERROR_LIMIT, "Git 管理目录路径")?;
+    let dir = std::str::from_utf8(&bytes).map_err(|_| "无法识别 Git 管理目录编码")?;
+    let path = PathBuf::from(dir.trim_end_matches(['\r', '\n']));
+    if !path.is_absolute() {
+        return Err("Git 未返回有效的管理目录。".into());
+    }
+    Ok(path)
+}
 
 /// 正常提交不能代替用户结束这些多步骤操作，关联工作树各自检查自己的管理目录。
 const ACTIVE_OPERATIONS: &[(&str, &str)] = &[
@@ -22,8 +93,24 @@ const ACTIVE_OPERATIONS: &[(&str, &str)] = &[
     ("sequencer", "提交序列"),
 ];
 
+/// 暂存区提交与分支切换共用的操作检查。读取失败时不能将未知状态当作空闲。
+pub(super) fn active_operation(git_dir: &Path) -> Result<Option<&'static str>, String> {
+    for &(marker, operation) in ACTIVE_OPERATIONS {
+        if git_dir
+            .join(marker)
+            .try_exists()
+            .map_err(|e| format!("无法核对 Git 操作状态：{e}"))?
+        {
+            return Ok(Some(operation));
+        }
+    }
+    Ok(None)
+}
+
 /// 一个真实工作树的一次索引事务。占用 Git 本身识别的 index.lock，让其他 Git 写入者也能看见。
 struct IndexEdit {
+    /// 覆盖索引锁创建、安装及清理全过程，分支切换只能在事务完全结束后开始。
+    _guard: WriteGuard,
     /// 当前关联工作树自己的 Git 管理目录。
     git_dir: PathBuf,
     /// 用户正在使用的实际索引。
@@ -39,11 +126,8 @@ struct IndexEdit {
 impl IndexEdit {
     /// Git 自己解析关联工作树目录，读不到原索引时仅允许尚未创建索引的正常场景。
     fn begin(root: &Path) -> Result<Self, String> {
-        let mut cmd = git_command(root);
-        cmd.args(["rev-parse", "--absolute-git-dir"]);
-        let bytes = run(cmd, ERROR_LIMIT)?.checked()?;
-        let dir = std::str::from_utf8(&bytes).map_err(|_| "无法识别 Git 管理目录编码")?;
-        let git_dir = PathBuf::from(dir.trim_end_matches(['\r', '\n']));
+        let git_dir = git_directory(root, "--absolute-git-dir")?;
+        let guard = WriteGuard::worktree(&git_dir)?;
         let index = git_dir.join("index");
         let lock = git_dir.join("index.lock");
         fs::OpenOptions::new()
@@ -59,6 +143,7 @@ impl IndexEdit {
             })?;
         let draft = git_dir.join(format!("codenest-index-{}", uuid::Uuid::new_v4()));
         let transaction = Self {
+            _guard: guard,
             git_dir,
             index,
             lock,
@@ -106,8 +191,8 @@ impl Drop for IndexEdit {
     }
 }
 
-/// 在真实索引已锁定时重读状态，避免另一客户端的暂存更新或分支切换误入当前操作。
-fn checked_snapshot(root: &Path, expected: &str) -> Result<GitRepository, String> {
+/// 重读界面已核对的分支、HEAD 和暂存内容；索引事务与分支命令各自在写入前调用。
+pub(super) fn checked_snapshot(root: &Path, expected: &str) -> Result<GitRepository, String> {
     let snapshot = repository(root)?;
     if snapshot.write_token != expected {
         return Err("当前分支、HEAD 或暂存内容已变化，请刷新并核对后重试。".into());
@@ -125,8 +210,8 @@ fn diagnostic(mut reader: impl Read) -> String {
     String::from_utf8_lossy(&head).trim().to_owned()
 }
 
-/// 运行一个用户明确触发的写命令，提交说明通过 stdin 原样传入，不拼接命令行。
-fn execute(mut cmd: Command, input: Option<&str>) -> Result<(), String> {
+/// 运行用户明确触发的写命令，提交说明通过 stdin 原样传入。成功时保留有界诊断供分支切换展示。
+pub(super) fn execute(mut cmd: Command, input: Option<&str>) -> Result<String, String> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     if input.is_some() {
         cmd.stdin(Stdio::piped());
@@ -151,7 +236,7 @@ fn execute(mut cmd: Command, input: Option<&str>) -> Result<(), String> {
         let stderr = err.join().unwrap_or_default();
         let stdout = out.join().unwrap_or_default();
         if status.success() {
-            return Ok(());
+            return Ok(stderr);
         }
         let explanation = [stderr.as_str(), stdout.as_str()]
             .into_iter()
@@ -300,17 +385,10 @@ pub fn commit(project: &Path, expected: &str, message: &str) -> Result<Option<St
     let root = Worktree::find_root(project)?;
     let mut edit = IndexEdit::begin(&root)?;
     let snapshot = checked_snapshot(&root, expected)?;
-    for (marker, operation) in ACTIVE_OPERATIONS {
-        if edit
-            .git_dir
-            .join(marker)
-            .try_exists()
-            .map_err(|e| format!("无法核对 Git 操作状态：{e}"))?
-        {
-            return Err(format!(
-                "正在进行{operation}，请先完成或中止该操作再创建普通提交。"
-            ));
-        }
+    if let Some(operation) = active_operation(&edit.git_dir)? {
+        return Err(format!(
+            "正在进行{operation}，请先完成或中止该操作再创建普通提交。"
+        ));
     }
     if snapshot.changes.iter().any(|item| item.status == 'U') {
         return Err("暂存区有未解决的冲突，请先处理冲突。".into());
