@@ -235,6 +235,67 @@ fn verify_target(root: &Path, name: &str, target_oid: Option<&str>) -> Result<()
     Ok(())
 }
 
+/// 从子项目切分支时，Git 可能删除该项目的最后一个受跟踪文件并一同移除目录。
+/// 只拦截目标不再保留该目录、且本次检出确实涉及该路径的情况。纯本地空目录仍可正常切换。
+fn protect_project(project: &Path, root: &Path, head: &str, target: &str) -> Result<(), String> {
+    if project == root || head == target {
+        return Ok(());
+    }
+    // 由 Git 解析相对目录，避免工作树通过目录联接、不同盘符大小写或反斜杠访问时误判。
+    let mut prefix = git_command(project);
+    prefix.args(["rev-parse", "--show-prefix"]);
+    let bytes = bounded(prefix, ERROR_LIMIT, "项目相对目录")?;
+    let relative = std::str::from_utf8(&bytes)
+        .map_err(|_| "无法识别项目相对目录的编码。")?
+        .trim_end_matches(['\n', '\r', '/']);
+    if relative.is_empty() {
+        return Ok(());
+    }
+    let reason = || {
+        format!(
+            "切换后项目子目录“{relative}”可能消失或变为文件。请先在工作台中打开仓库根目录再切换：{}",
+            root.display()
+        )
+    };
+    // 文件树中仍有该目录时，通常只是内部文件增删；文件、符号链接或子模块不能作为原项目入口。
+    let mut tree = git_command(root);
+    tree.args(["ls-tree", "-z", "--full-tree", target, "--", relative]);
+    let entry = bounded(tree, ERROR_LIMIT, "目标分支项目目录")?;
+    if entry.starts_with(b"040000 tree ") {
+        return Ok(());
+    }
+    if !entry.is_empty() {
+        return Err(reason());
+    }
+    // 目标没有这个目录，检查是否会移除其内容，或将任意一级上级目录替换为文件。
+    // 比较两棵提交树，不因子目录里本次要保留的未跟踪或新增暂存文件而禁止无关切换。
+    let mut diff = git_command(root);
+    diff.args([
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        "--no-relative",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--diff-filter=ADT",
+        head,
+        target,
+        "--",
+    ]);
+    let bytes = bounded(diff, STATUS_LIMIT, "分支间的目录变化")?;
+    let paths = std::str::from_utf8(&bytes).map_err(|_| "无法识别目标分支的改动路径。")?;
+    if paths.split_terminator('\0').any(|path| {
+        let path = Path::new(path);
+        let subdir = Path::new(relative);
+        path.starts_with(subdir) || subdir.starts_with(path)
+    }) {
+        return Err(reason());
+    }
+    Ok(())
+}
+
 /// 原生 switch 在目标修改了同一文件时可能直接重建用户尚未暂存的删除。
 /// 仅在出现这类删除时比较索引与目标，拒绝会被改写的路径，允许无关改动及双方都删除的路径。
 fn protect_deletions(root: &Path, snapshot: &GitRepository, target: &str) -> Result<(), String> {
@@ -383,15 +444,24 @@ pub fn switch(
     if !create && snapshot.head_state == "branch" && snapshot.branch == name {
         return Err("当前已在该分支，无需切换。".into());
     }
-    verify_target(&root, name, target_oid)?;
-    if let Some(target) = target_oid {
-        protect_deletions(&root, &snapshot, target)?;
-    }
-    verify_resolution(&root, name, target_oid)?;
     let head = snapshot
         .head_oid
         .as_deref()
         .ok_or("当前分支尚无首次提交。")?;
+    verify_target(&root, name, target_oid)?;
+    if let Some(target) = target_oid {
+        protect_project(project, &root, head, target)?;
+    }
+    verify_resolution(&root, name, target_oid)?;
+    // 枚举分支、解析占用和检查项目目录期间，外部 Git 客户端仍然可以写入。
+    // 重新从原项目定位工作树。未暂存删除不在令牌内，必须用最后一份状态做覆盖保护。
+    let latest = checked_snapshot(project, expected)?;
+    if let Some(reason) = blocked_reason(&git_dir, &latest)? {
+        return Err(reason);
+    }
+    if let Some(target) = target_oid {
+        protect_deletions(&root, &latest, target)?;
+    }
     let oid = target_oid.unwrap_or(head);
     let leaving_detached = !create && snapshot.head_state == "detached";
     let mut cmd = git_command(&root);

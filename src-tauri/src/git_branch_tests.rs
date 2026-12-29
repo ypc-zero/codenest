@@ -193,6 +193,63 @@ fn preserves_unstaged_deletion_when_target_changes_the_same_file() {
     assert!(!root.join("tracked").exists());
 }
 
+/// 若检出会移除项目的最后一个受跟踪文件，用户仍须能从当前工作台返回，不能静默丢失入口。
+#[test]
+fn nested_switch_protects_project_path_and_allows_untracked_subdirectories() {
+    let fixture = branch_fixture();
+    let root = &fixture.0;
+    let sub = root.join("目录/我的 项目");
+    fixture.git(&["branch", "without-project"]);
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("readme"), "初始内容\n").unwrap();
+    fixture.git(&["add", "--", "."]);
+    fixture.git(&["commit", "-m", "加入子项目"]);
+    fixture.git(&["switch", "-c", "rename-file"]);
+    fixture.git(&["mv", "--", "目录/我的 项目/readme", "目录/我的 项目/new"]);
+    fixture.git(&["commit", "-m", "仅替换项目内的文件"]);
+    fixture.git(&["switch", "main"]);
+    let original = token(&sub);
+    let error = select(&sub, "without-project").unwrap_err();
+    assert!(
+        error.contains("仓库根目录") && error.contains("我的 项目"),
+        "{error}"
+    );
+    assert_eq!(token(&sub), original);
+    assert_eq!(
+        fs::read_to_string(sub.join("readme")).unwrap(),
+        "初始内容\n"
+    );
+    assert_eq!(select(&sub, "rename-file").unwrap(), None);
+    assert!(sub.join("new").is_file());
+    // 无受跟踪内容的本地目录不会因检出其他路径而消失。
+    let local = root.join("本地空目录");
+    fs::create_dir(&local).unwrap();
+    assert_eq!(select(&local, "without-project").unwrap(), None);
+    assert!(local.is_dir());
+    assert!(!sub.exists());
+    assert_eq!(select(root, "main").unwrap(), None);
+    assert!(sub.join("readme").is_file());
+}
+
+/// 当目标以普通文件取代本地目录或它的上级目录时，即使目录为空也应拒绝。
+#[test]
+fn nested_switch_rejects_blobs_replacing_a_project_or_parent() {
+    let fixture = branch_fixture();
+    let root = &fixture.0;
+    fixture.git(&["switch", "-c", "blob"]);
+    fs::write(root.join("project"), "file\n").unwrap();
+    fixture.git(&["add", "--", "project"]);
+    fixture.git(&["commit", "-m", "创建与目录同名的文件"]);
+    fixture.git(&["switch", "main"]);
+    let sub = root.join("project/child");
+    fs::create_dir_all(&sub).unwrap();
+    for path in [sub.parent().unwrap(), &sub] {
+        assert!(select(path, "blob").unwrap_err().contains("仓库根目录"));
+        assert!(sub.is_dir());
+        assert_eq!(repository(path).unwrap().branch, "main");
+    }
+}
+
 /// 页面打开后其他客户端可以修改分支、HEAD 或索引；清单版本和目标提交必须分别核对。
 #[test]
 fn rejects_stale_source_index_and_target_without_creating_refs() {
