@@ -1,0 +1,323 @@
+<script setup lang="ts">
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { useStorage } from '@vueuse/core'
+import {
+  ArrowLeft, CheckCircle2, CodeXml, Copy, FileText, FolderOpen, GitBranch,
+  GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert,
+} from '@lucide/vue'
+import { projectName } from '@/lib/projects'
+import { copyPath, defaultTool, launch, launching, notify } from '@/composables/useWorkspace'
+import GitDiffPreview from './GitDiffPreview.vue'
+import GitHistory from './GitHistory.vue'
+import { useGitWorkbench } from '@/composables/useGitWorkbench'
+import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
+import type { Project } from '@/lib/types'
+
+/** 每个打开的项目独立保活。只有当前可见的工作台允许键盘提交。 */
+const props = defineProps<{ project: Project; active: boolean }>()
+const emit = defineEmits<{ back: []; draft: [changed: boolean] }>()
+/** 项目覆盖设置优先，缺少可用工具时隐藏相应入口。 */
+const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind => {
+  const tool = defaultTool(props.project, kind)
+  return tool ? [tool] : []
+}))
+const {
+  repository, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
+  writing, feedback, message, stagedCount, conflicted, historyRevision, open, select, toggleStaged, commit, dispose,
+} = useGitWorkbench()
+/** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
+const currentView = ref<'changes' | 'history'>('changes')
+const historyVisited = ref(false)
+const historyView = ref<InstanceType<typeof GitHistory> | null>(null)
+const busy = computed(() => currentView.value === 'changes' ? repositoryLoading.value : historyView.value?.busy)
+
+/** 历史分支筛选不会切换工作树，分支按钮仅跳转到历史页。 */
+function showHistory() {
+  historyVisited.value = true
+  currentView.value = 'history'
+}
+
+/** 只刷新当前可见页。 */
+function refresh() {
+  if (currentView.value === 'history') void historyView.value?.reload()
+  else void open(props.project.id, props.project.path)
+}
+
+/** 新提交或外部变化使历史快照失效，隐藏时等再次打开再查询。 */
+watch(historyRevision, () => {
+  if (currentView.value === 'history') void historyView.value?.reload()
+  else historyVisited.value = false
+})
+
+/** 名称直接说明比较两端，避免将两层同路径改动当成重复文件。 */
+const layers: Record<GitLayer, string> = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' }
+/** Git porcelain 单字符状态对照。 */
+const statuses: Record<string, string> = {
+  M: '修改', A: '新增', D: '删除', R: '重命名', C: '复制', T: '类型变更', U: '冲突', '?': '未跟踪',
+}
+/** 合并文件的改动层与状态名称；两者相同时只显示一次。 */
+const fileState = computed(() => {
+  const change = selected.value
+  if (!change) return ''
+  const layer = layers[change.layer]
+  const status = statuses[change.status] || change.status
+  return layer === status ? layer : `${layer} · ${status}`
+})
+/** 每组独立限量加载；选中或切换差异不再重新分组。 */
+const batchSize = 100
+const limits = ref<Record<GitLayer, number>>({ staged: batchSize, unstaged: batchSize, untracked: batchSize })
+const groups = computed(() => (Object.keys(layers) as GitLayer[]).map(layer => ({
+  layer, title: layers[layer], changes: repository.value?.changes.filter(change => change.layer === layer) ?? [],
+})))
+/** 同一文件位于暂存区与工作区时，暂存将覆盖原暂存版本，需显式标识。 */
+const partial = computed(() => {
+  const changes = repository.value?.changes ?? []
+  const staged = new Set(changes.filter(c => c.layer === 'staged').map(c => c.path))
+  return new Set(changes.filter(c => c.layer === 'unstaged' && staged.has(c.path)).map(c => c.path))
+})
+/** 分离 HEAD 和初始仓库需要不同的分支说明。 */
+const branchLabel = computed(() => {
+  const repo = repository.value
+  if (!repo) return ''
+  if (repo.headState === 'detached') return `分离 HEAD · ${repo.branch}`
+  if (repo.headState === 'unborn') return `${repo.branch} · 尚无提交`
+  return repo.branch
+})
+/** 首行 50 字是写作提示，不强制截断说明。 */
+const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).length)
+const commitHint = computed(() => conflicted.value ? '请先处理仓库中的冲突。'
+  : !stagedCount.value ? '先暂存要提交的文件。' : '提交全部已暂存改动，使用本机 Git 的钩子和签名设置。')
+const canCommit = computed(() => !previewGit && !writing.value && !conflicted.value && !!stagedCount.value && !!message.value.trim())
+
+/** 只响应提交框内的快捷键，忽略中文输入法确认、长按和后台标签。 */
+function submit(event: Event) {
+  if (event instanceof KeyboardEvent && (event.isComposing || event.repeat)) return
+  if (props.active && currentView.value === 'changes' && canCommit.value) void commit()
+}
+
+/** 分栏偏好独立于业务快照，默认 272px，窄窗保留至少一半空间展示差异。 */
+const preferredWidth = useStorage('fast-project-git-split-v1', 272)
+const dragging = ref(false)
+const splitWidth = computed(() => Math.max(190, Math.min(480, preferredWidth.value || 272)))
+
+/** 按下时捕获指针；拖出细分隔条后仍可连续缩放，释放或取消时浏览器自动解除捕获。 */
+function startResize(event: PointerEvent) {
+  if (event.button !== 0) return
+  const handle = event.currentTarget as HTMLElement
+  handle.setPointerCapture(event.pointerId)
+  dragging.value = true
+}
+
+/** 使用工作台自身左边界计算宽度，避免侧栏状态和屏幕缩放影响结果。 */
+function resize(event: PointerEvent) {
+  const handle = event.currentTarget as HTMLElement
+  if (!handle.hasPointerCapture(event.pointerId) || !handle.parentElement) return
+  const box = handle.parentElement.getBoundingClientRect()
+  preferredWidth.value = Math.round(Math.max(190, Math.min(480, box.width / 2, event.clientX - box.left)))
+}
+
+/** 菜单始终绑定触发操作的层和文件，不依赖右侧正查看的文件。 */
+const context = ref<{ change: GitChange; x: number; y: number; trigger: HTMLElement } | null>(null)
+const menu = ref<HTMLElement | null>(null)
+
+/** 同时兼容鼠标和键盘菜单键，按实际尺寸收进视口内。 */
+async function showMenu(event: MouseEvent, change: GitChange) {
+  const trigger = (event.currentTarget as HTMLElement).querySelector('button')!
+  const bounds = trigger.getBoundingClientRect()
+  const x = event.clientX || bounds.left
+  const y = event.clientY || bounds.bottom
+  context.value = { change, x, y, trigger }
+  await nextTick()
+  if (!menu.value || !context.value) return
+  context.value.x = Math.max(4, Math.min(x, window.innerWidth - menu.value.offsetWidth - 4))
+  context.value.y = Math.max(4, Math.min(y, window.innerHeight - menu.value.offsetHeight - 4))
+  menu.value.querySelector<HTMLButtonElement>('button:enabled')?.focus()
+}
+
+/** 点击其他控件或切页时关闭菜单，Esc 则把焦点交回原文件。 */
+function dismiss(restore = false) {
+  if (restore) context.value?.trigger.focus({ preventScroll: true })
+  context.value = null
+}
+
+/** 内容和磁盘版本可能不同，文件启动入口明确使用当前磁盘文件。 */
+async function fileAction(action: 'copy' | 'stage' | 'reveal' | 'open') {
+  const change = context.value?.change
+  dismiss(true)
+  if (!change || !props.active || !repository.value?.changes.includes(change)) return
+  if (action === 'copy') return copyPath(change.path)
+  if (action === 'stage') return toggleStaged(change)
+  try {
+    await openGitFile(props.project.id, repository.value.root, change.path, action === 'reveal')
+  } catch (error) {
+    notify(String(error), true)
+  }
+}
+
+watch([() => props.active, repository, currentView], () => dismiss())
+watch(() => !!message.value.trim(), changed => emit('draft', changed), { immediate: true })
+/** 修正路径或切换项目时重新识别仓库；文件内容仍只在用户选中后按需读取。 */
+watch([() => props.project.id, () => props.project.path], () => {
+  currentView.value = 'changes'
+  historyVisited.value = false
+  limits.value = { staged: batchSize, unstaged: batchSize, untracked: batchSize }
+  void open(props.project.id, props.project.path)
+}, { immediate: true })
+onUnmounted(dispose)
+</script>
+
+<template>
+  <section class="island git-workbench" :aria-label="projectName(project) + ' Git 工作台'">
+    <header class="git-bar">
+      <div class="git-bar-l">
+        <button type="button" class="btn ghost xs" @click="emit('back')"><ArrowLeft class="ic ic-sm" />返回</button>
+        <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
+        <button v-if="repository" class="btn xs branch" type="button" title="查看历史与分支筛选" @click="showHistory">
+          <GitBranch class="ic ic-xs" /><span class="mono">{{ branchLabel }}</span>
+        </button>
+        <span v-if="previewGit" class="tag warn">只读演示</span>
+      </div>
+      <div class="git-bar-r">
+        <button v-for="tool in shortcuts" :key="tool.id" type="button" class="btn ghost xs icon"
+          :disabled="!project.available || !!launching" :title="'使用 ' + tool.name + ' 打开项目'"
+          :aria-label="'使用 ' + tool.name + ' 打开项目'" @click="launch(project, tool)">
+          <component :is="tool.kind === 'editor' ? CodeXml : Terminal" class="ic ic-sm" />
+        </button>
+        <div class="seg" role="group" aria-label="Git 视图">
+          <button type="button" :class="{ active: currentView === 'changes' }" :aria-pressed="currentView === 'changes'" @click="currentView = 'changes'">
+            改动 {{ repository?.changes.length ?? '' }}
+          </button>
+          <button type="button" :class="{ active: currentView === 'history' }" :aria-pressed="currentView === 'history'" @click="showHistory">历史</button>
+        </div>
+        <button type="button" class="btn ghost xs icon" title="刷新" aria-label="刷新仓库" :disabled="!!writing || busy" @click="refresh">
+          <RefreshCw class="ic ic-sm" :class="{ 'animate-spin': busy }" />
+        </button>
+      </div>
+    </header>
+
+    <div v-show="currentView === 'changes'" class="changes-view">
+      <p v-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}</p>
+      <p v-else-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
+        {{ writing === 'stage' ? '正在暂存文件…' : '正在取消暂存…' }}
+      </p>
+      <div v-if="repositoryLoading" class="empty-state" role="status">正在读取 Git 仓库…</div>
+      <div v-else-if="repositoryError" class="empty-state" role="alert">
+        <TriangleAlert class="ic" /><h3>无法读取 Git 仓库</h3><p>{{ repositoryError }}</p>
+        <button type="button" class="btn primary" @click="refresh">重新读取</button>
+      </div>
+      <div v-else-if="repository && !repository.changes.length" class="empty-state" role="status">
+        <CheckCircle2 class="ic" /><h3>工作区干净</h3><p>当前没有暂存或未暂存改动。</p>
+      </div>
+      <div v-else-if="repository" class="git-split" :style="{ '--git-left': splitWidth + 'px' }">
+        <section class="git-files" aria-label="改动文件">
+          <div class="git-files-scroll">
+            <template v-for="group in groups" :key="group.layer">
+              <section v-if="group.changes.length" :aria-label="group.title">
+                <h3 class="layer-hd">{{ group.title }}<span class="tab-num">{{ group.changes.length }}</span></h3>
+                <div v-for="change in group.changes.slice(0, limits[group.layer])" :key="change.path" class="g-file"
+                  :class="{ active: selected === change }" @contextmenu.prevent="showMenu($event, change)">
+                  <button type="button" class="g-file-btn" :aria-pressed="selected === change"
+                    :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="select(change)">
+                    <span :class="['st-chip', change.status === '?' ? 'Q' : change.status]" :aria-label="statuses[change.status] || change.status">{{ change.status }}</span>
+                    <span class="g-file-name">{{ change.path }}</span>
+                    <span v-if="partial.has(change.path)" class="partial-chip" title="该文件另有一层改动，暂存将使用完整的工作区版本">部分</span>
+                  </button>
+                  <button type="button" class="stage-btn" :disabled="previewGit || !!writing || change.status === 'U'"
+                    :aria-label="(change.layer === 'staged' ? '取消暂存 ' : '暂存 ') + change.path"
+                    @click="toggleStaged(change)">{{ change.layer === 'staged' ? '取消' : '暂存' }}</button>
+                </div>
+                <button v-if="group.changes.length > limits[group.layer]" type="button" class="btn xs ghost"
+                  @click="limits[group.layer] += batchSize">再显示 {{ Math.min(batchSize, group.changes.length - limits[group.layer]) }} 个文件</button>
+              </section>
+            </template>
+          </div>
+        </section>
+        <div class="split-handle" :class="{ dragging }" role="separator" aria-label="改动文件栏宽度" title="拖动调整栏宽，双击复原"
+          tabindex="0" aria-orientation="vertical" aria-valuemin="190" aria-valuemax="480" :aria-valuenow="splitWidth"
+          @pointerdown.prevent="startResize" @pointermove="resize" @lostpointercapture="dragging = false"
+          @dblclick="preferredWidth = 272" @keydown.left.prevent="preferredWidth = Math.max(190, splitWidth - 12)"
+          @keydown.right.prevent="preferredWidth = Math.min(480, splitWidth + 12)" />
+        <section class="git-diff-col" aria-label="文件差异">
+          <div v-if="!selected" class="empty-state">
+            <FileText class="ic" /><p>选择一个改动文件，查看具体内容。</p>
+          </div>
+          <template v-else>
+            <header class="diff-hd">
+              <span class="mono" :title="selected.path">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
+              <span v-if="partial.has(selected.path)" class="tag warn">部分暂存</span>
+              <span class="tag">{{ fileState }}</span>
+              <button type="button" class="btn xs" :disabled="previewGit || !!writing || selected.status === 'U'"
+                @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
+            </header>
+            <div v-if="diffLoading" class="empty-state" role="status">正在读取文件…</div>
+            <div v-else-if="diffError" class="empty-state" role="alert">
+              <p>{{ diffError }}</p><button class="btn xs" type="button" @click="select(selected)">重新读取</button>
+            </div>
+            <GitDiffPreview v-else-if="diff" :diff="diff" />
+          </template>
+        </section>
+      </div>
+      <form v-if="repository?.changes.length" class="commit-bar" @submit.prevent="submit">
+        <div class="commit-wrap">
+          <textarea v-model="message" rows="1" aria-label="提交说明" :title="commitHint"
+            placeholder="提交标题（Ctrl+Enter 直接提交），换行可补充说明…" :disabled="writing === 'commit'"
+            @keydown.ctrl.enter.prevent="submit" />
+          <span class="commit-len" :class="{ over: titleLength > 50 }">{{ titleLength }}/50</span>
+        </div>
+        <span v-if="conflicted" class="tag warn">请先处理冲突</span>
+        <button type="submit" class="btn primary" :title="commitHint" :disabled="!canCommit">
+          <GitCommitHorizontal class="ic ic-sm" />{{ writing === 'commit' ? '正在提交…' : '提交 ' + stagedCount + ' 项' }}
+        </button>
+      </form>
+    </div>
+    <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
+    <Teleport to="body">
+      <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
+        <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"
+          aria-label="改动文件操作" @focusout="!menu?.contains($event.relatedTarget as Node | null) && dismiss()">
+          <button type="button" class="ctx-item" :disabled="previewGit || !!writing || context.change.status === 'U'" @click="fileAction('stage')">
+            <span class="ctx-l"><GitBranch class="ic ic-xs" />{{ context.change.layer === 'staged' ? '取消暂存' : '暂存此文件' }}</span>
+          </button>
+          <button type="button" class="ctx-item" :disabled="previewGit || context.change.status === 'D'" @click="fileAction('open')">
+            <span class="ctx-l"><CodeXml class="ic ic-xs" />在编辑器中打开</span>
+          </button>
+          <button type="button" class="ctx-item" :disabled="previewGit || context.change.status === 'D'" @click="fileAction('reveal')">
+            <span class="ctx-l"><FolderOpen class="ic ic-xs" />在资源管理器中定位</span>
+          </button>
+          <button type="button" class="ctx-item" @click="fileAction('copy')"><span class="ctx-l"><Copy class="ic ic-xs" />复制相对路径</span></button>
+        </div>
+      </div>
+    </Teleport>
+  </section>
+</template>
+
+<style scoped>
+/* Git 工作台在保留左侧项目导航的情况下，按自身宽度调整分栏。 */
+.git-workbench { container-type: inline-size; min-width: 0; }
+.git-bar-l { flex: 1; min-width: 0; }
+.git-bar-l strong, .branch span, .diff-hd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.branch { min-width: 0; max-width: 50%; }
+.changes-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.git-split { grid-template-columns: min(var(--git-left), 50%) 5px minmax(0, 1fr); }
+.split-handle { touch-action: none; }
+.split-handle:focus-visible { outline: 1px solid var(--focus); }
+.git-files-scroll h3 { margin: 0; }
+.g-file-btn { height: 100%; }
+.st-chip { font-family: "Cascadia Code", Consolas, monospace; background: var(--soft); }
+.st-chip.U { background: var(--danger-bg); color: var(--danger-ink); }
+.stage-btn { flex-shrink: 0; }
+.diff-hd .mono { min-width: 0; flex: 1; font-size: 11.6px; }
+.empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
+.write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.write-result[role='alert'] { color: var(--danger-ink); background: var(--danger-bg); }
+.git-menu-shield { position: fixed; inset: 0; z-index: 95; }
+.commit-bar { align-items: center; }
+@container (max-width: 580px) {
+  .git-bar-l { flex-basis: 100%; }
+  .git-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: 38% minmax(0, 1fr); }
+  .split-handle { display: none; }
+  .git-files { border-bottom: 1px solid var(--line); }
+  .commit-bar { flex-wrap: wrap; gap: 5px; }
+  .commit-wrap { flex-basis: 100%; }
+}
+</style>
