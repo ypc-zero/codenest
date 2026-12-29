@@ -6,7 +6,7 @@ import {
 import { useGitWorkbench } from './useGitWorkbench'
 
 /** 控制原生命令返回顺序，验证切仓和写入边界，无需真实磁盘。 */
-vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), setGitStaged: vi.fn() }))
+vi.mock('@/lib/git', () => ({ previewGit: false, loadGitRepository: vi.fn(), setGitStaged: vi.fn() }))
 vi.mock('@/lib/gitSetup', () => ({ initializeGit: vi.fn(), inspectGitDirectory: vi.fn(), saveGitIdentity: vi.fn() }))
 
 /** 带有一份暂存文件的空仓库，初次提交前不允许自动调整索引。 */

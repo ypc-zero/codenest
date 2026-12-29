@@ -42,13 +42,13 @@ describe('已有上游的离线命令边界', () => {
   })
 
   it('拒绝空版本、缺失令牌、本地占位符、地址和选项，不发送桌面命令', async () => {
-    for (const remote of ['', '.', '-v', 'refs/remotes/甲', '../甲', 'https://example.invalid', 'a b', 'a//b']) {
+    for (const remote of ['', '.', '-v', 'refs/remotes/甲', '../甲', 'https://example.invalid', 'a b', 'a//b', 'ori\u200bgin']) {
       await expect(loadGitUpstreamChoices('甲', request.expected, remote)).rejects.toThrow('远端')
     }
     for (const field of ['expected', 'remoteBranch', 'token']) {
       await expect(linkGitUpstream('甲', { ...request, [field]: ' ' })).rejects.toThrow()
     }
-    for (const remoteBranch of ['', 'HEAD', '--all', 'refs/remotes/团队/分支', 'feature/../测试', 'main\n参数']) {
+    for (const remoteBranch of ['', 'HEAD', '--all', 'refs/remotes/团队/分支', 'feature/../测试', 'main\n参数', 'main\u202eabc']) {
       await expect(previewGitUpstream('甲', request.expected, request.remote, remoteBranch)).rejects.toThrow('分支')
       await expect(linkGitUpstream('甲', { ...request, remoteBranch })).rejects.toThrow('分支')
     }

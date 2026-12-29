@@ -4,6 +4,7 @@ import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { publishGitBranch, pushGitCurrent, type PublishRequest, type PushRequest } from '@/lib/gitPush'
+import { linkGitUpstream, type LinkRequest } from '@/lib/gitLinkUpstream'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 import {
   initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
@@ -24,7 +25,10 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance' | 'push' | 'publish'
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance' | 'push' | 'publish' | 'link'
+
+/** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
+const previewLabels = { advance: '快进', push: '推送', publish: '发布', link: '关联上游' } as const
 
 /** 工作台写入结果。推送已成功但跟踪未同步时显示警告，避免将其误解为需要重试的失败。 */
 interface WriteFeedback {
@@ -238,7 +242,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     const pending = Promise.resolve().then(run)
     pendingWrites.set(key, pending)
     let attention = false
-    /** 推送成功时才可能有跟踪警告。拒绝或取消不能被标成成功。 */
+    /** 这些操作即使已生效也可能需要人工核对跟踪状态，不能将后续警告标成失败。 */
+    const updatesTracking = kind === 'push' || kind === 'publish' || kind === 'link'
     let trackingWarning = false
     let result = success
     try {
@@ -246,14 +251,14 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        trackingWarning = kind === 'push' || kind === 'publish'
+        trackingWarning = updatesTracking
         // 首次发布的原生警告已说明成功，原样呈现即可，避免让用户误以为发生了第二次推送。
         result = kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
       }
       if (kind === 'commit' && drafts.get(key) === submitted) drafts.delete(key)
     } catch (error) {
       attention = true
-      result = kind === 'publish' && error instanceof Error ? error.message : String(error)
+      result = (kind === 'publish' || kind === 'link') && error instanceof Error ? error.message : String(error)
     } finally {
       pendingWrites.delete(key)
       writingRoots.delete(root)
@@ -261,8 +266,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     /** 先保存提示及其状态，再通知可能已重新打开的同一项目，不能把跟踪警告改成失败。 */
     const outcome: WriteFeedback = trackingWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
     if (version !== contextVersion && attention) unreadWriteFeedback.set(key, outcome)
-    /** 网络操作可能已经更新跟踪引用，即使返回失败或取消也只重新读取本机状态。 */
-    const trackingOnly = kind === 'fetch' || kind === 'push' || kind === 'publish'
+    /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
+    const trackingOnly = kind === 'fetch' || updatesTracking
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly || kind === 'advance' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
@@ -320,8 +325,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (!done) throw new Error(feedback.value?.text || '未完成获取，请刷新后核对。')
   }
 
-  /** 三种预览共用写入互斥和项目归属核对。原生端成功附带的警告留在工作台，不能提示再次提交同一操作。 */
-  async function applyPreview(kind: 'advance' | 'push' | 'publish', request: AdvanceRequest | PushRequest,
+  /** 预览写入共用互斥和项目归属核对。只在本次确认内使用令牌，成功附带的警告留在工作台。 */
+  async function applyPreview(kind: keyof typeof previewLabels, request: Pick<AdvanceRequest, 'expected' | 'token'>,
     run: (id: string) => Promise<string | null>, success: string) {
     /** 核验确认时仍处于前台普通分支，拒绝替换为刷新的工作树版本。 */
     const repo = repository.value
@@ -336,7 +341,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(contextKey.value)) {
       throw new Error('工作树正在更新，请稍后重试。')
     }
-    /** 已成功的推送或快进遇到后续警告时仍应退出确认，不能自动重试。 */
+    /** 写入已经生效时，即使随后读回出现警告也应退出确认，不能自动重试。 */
     let completed = false
     await write(kind, async () => {
       /** 只有命令正常返回才视为成功，拒绝时原样保留远端结果不明等提示。 */
@@ -344,8 +349,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       completed = true
       return warning
     }, success)
-    /** 回到原项目核对结果时，明确区分本地快进和已经发出的远端推送。 */
-    const label = kind === 'publish' ? '发布' : kind === 'push' ? '推送' : '快进'
+    /** 文案只取决于提交时确定的操作，不引用其他项目的状态。 */
+    const label = previewLabels[kind]
     if (version !== contextVersion) throw new Error('项目已变化，请在原项目核对' + label + '结果。')
     if (!completed) throw new Error(feedback.value?.text || label + '未完成，请刷新后重新预览。')
   }
@@ -370,6 +375,15 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (!request.remote?.trim() || request.remote === '.') throw new Error('发布远端无效，请重新选择。')
     await applyPreview('publish', request, id => publishGitBranch(id, request),
       '已发布当前分支并设置上游为“' + request.remote + '/' + repository.value?.branch + '”。')
+  }
+
+  /** 只给当前分支设置本机已有的上游，保留两端的原始名称，不接收地址或执行网络传输。 */
+  async function linkUpstream(request: LinkRequest) {
+    if (!request.remote?.trim() || request.remote === '.' || !request.remoteBranch?.trim()) {
+      throw new Error('请选择远端和已有的跟踪分支。')
+    }
+    await applyPreview('link', request, id => linkGitUpstream(id, request),
+      '已将“' + repository.value?.branch + '”关联到“' + request.remote + '/' + request.remoteBranch + '”，未同步提交。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -430,6 +444,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, switchBranch, select, toggleStaged, commit, dispose,
+    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
+    switchBranch, select, toggleStaged, commit, dispose,
   }
 }

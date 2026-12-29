@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ArrowDownToLine, Cloud, GitCompare, RefreshCw, Upload, X } from '@lucide/vue'
+import { ArrowDownToLine, Cloud, GitCompare, Link2, RefreshCw, Upload, X } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { previewGit, type GitRepository } from '@/lib/git'
 import type { useGitRemote } from '@/composables/useGitRemote'
@@ -10,6 +10,7 @@ const props = defineProps<{
   /** 当前检出的分支和工作树，展示真实的作用范围。 */ repository: GitRepository
   /** 工作台当前允许接收操作。 */ active: boolean
   /** 其他写操作或读回时阻止新请求，已开始的获取仍可取消。 */ busy: boolean
+  /** 当前分支、远端清单和环境均适合打开关联候选。 */ canLink: boolean
   /** 与当前项目绑定的跟踪查询、预检和取消控制器。 */ state: ReturnType<typeof useGitRemote>
 }>()
 /** 外层负责刷新工作树和显示独立的上游比较，获取远端选择不影响当前分支的实际上游。 */
@@ -18,6 +19,7 @@ const emit = defineEmits<{
   /** 打开上游独有提交的本机比较。 */ advance: []
   /** 打开本地独有提交的比较，不携带面板中所选的获取目标。 */ push: []
   /** 打开首次发布预览，传递唯一候选或用户明确选择的发布远端。 */ publish: [remote: string]
+  /** 可从空选择进入已有上游的候选清单，实际关联前必须另行指定分支。 */ link: [remote?: string]
 }>()
 const {
   opened, tracking, selected, preview, checking, loading, error, problem, summary, label, fetching,
@@ -67,16 +69,20 @@ function refresh() {
 const hasRemoteUpstream = computed(() => !!tracking.value?.upstream && !!tracking.value.upstreamRemote
   && tracking.value.upstreamRemote !== '.')
 
-/** 关闭获取面板后在同一工作台打开离线比较。只有首次发布传递独立选择的远端。 */
-function compare(direction: 'advance' | 'push' | 'publish') {
+/** 在工作台内打开独立的离线预览。未设置上游时可以选择创建远端分支或关联已有分支。 */
+function compare(direction: 'advance' | 'push' | 'publish' | 'link') {
   if (!opened.value || !props.active || props.busy || fetching.value || loading.value) return
   /** 收起时会清空手选项，须先固定本次请求的发布目标。 */
   const remote = publishRemote.value
-  if (direction === 'publish' ? !remote : tracking.value?.state !== 'tracking') return
+  if (direction === 'publish' || direction === 'link') {
+    if (direction === 'link' && !props.canLink) return
+    if (!publishRemotes.value.length || (direction === 'publish' && !remote)) return
+  } else if (tracking.value?.state !== 'tracking') return
   if (direction === 'push' && !hasRemoteUpstream.value) return
   openingComparison = true
   close()
   if (direction === 'publish') emit('publish', remote)
+  else if (direction === 'link') emit('link', remote || undefined)
   else if (direction === 'push') emit('push')
   else emit('advance')
 }
@@ -138,7 +144,14 @@ function compare(direction: 'advance' | 'push' | 'publish') {
                 <button class="btn xs compare-publish" type="button" :disabled="busy || loading || fetching || !publishRemote"
                   @click="compare('publish')"><Upload class="ic ic-xs" />预览发布</button>
               </div>
-              <p v-if="publishRemotes.length" class="quiet">仅新建同名分支，预览不会连接远端。</p>
+              <template v-if="publishRemotes.length">
+                <p class="quiet">发布会新建同名分支，预览不会连接远端。</p>
+                <div class="compare-actions">
+                  <button class="btn xs link-upstream" type="button" :disabled="!canLink || busy || loading || fetching"
+                    @click="compare('link')"><Link2 class="ic ic-xs" />关联已有上游…</button>
+                  <span class="quiet">{{ canLink || busy ? '从本机跟踪分支中选择' : '当前分支或环境不支持关联' }}</span>
+                </div>
+              </template>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>在终端中添加远端后，可在这里重新读取。</p>
@@ -198,7 +211,7 @@ function compare(direction: 'advance' | 'push' | 'publish') {
 .remote-panel footer { justify-content: flex-end; background: var(--island-alt); border-top: 1px solid var(--line); }
 .remote-status, .remote-target, .remote-message { display: grid; gap: 6px; padding: 10px 11px; border-top: 1px solid var(--line); }
 .remote-message { justify-items: start; }
-.compare-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.compare-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .publish-target { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px; }
 .remote-panel p, .remote-panel dl, .remote-panel dd { margin: 0; }
 .remote-panel dl, .remote-panel label { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 7px; }

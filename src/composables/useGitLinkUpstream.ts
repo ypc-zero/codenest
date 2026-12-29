@@ -76,6 +76,8 @@ export function useGitLinkUpstream(ctx: LinkContext) {
   const confirming = ref(false)
   /** 等待工作台完成配置写入及读回，独立于外部正在更新的标记。 */
   const applying = ref(false)
+  /** 不支持的分支名、无可选远端及非桌面环境均应在入口禁用，避免关闭菜单后没有反馈。 */
+  const canOpen = computed(() => !opened.value && !applying.value && ctx.active() && !!current.value)
   /** 失败后仅保留原因，必须手动重新读取并选择分支。 */
   const problem = ref('')
   /** 在内存中搜索整份清单，界面分批显示不影响未展开分支的可检索性。 */
@@ -160,7 +162,7 @@ export function useGitLinkUpstream(ctx: LinkContext) {
 
   /** 入口连续点击只打开一次，不覆盖已经开始的用户选择。 */
   function open(preselected?: string) {
-    if (!opened.value) start(preselected)
+    if (canOpen.value) start(preselected)
   }
 
   /** 仅手动恢复读取，不自动复用原来的分支、令牌或确认步骤。 */
@@ -279,7 +281,7 @@ export function useGitLinkUpstream(ctx: LinkContext) {
   }, { flush: 'sync' })
 
   return {
-    opened, open, close, restoreFocus, source, remote, choices, search, filtered, remoteBranch, loading, preview,
+    opened, canOpen, open, close, restoreFocus, source, remote, choices, search, filtered, remoteBranch, loading, preview,
     confirming, applying, problem, canReload, canReview, canConfirm, chooseRemote, chooseBranch, reload, review, back, confirm,
   }
 }

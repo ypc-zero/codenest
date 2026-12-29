@@ -25,6 +25,7 @@ export function branchNameError(name: string, branches: LocalBranch[] = []) {
   if (/^refs\//i.test(name)) return '请输入本地分支短名，例如 feature/menu。'
   if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(name)) return '分支名与完整的 Git 对象标识难以区分，请换一个名称。'
   if (name.startsWith('-')) return '分支名不能以短横线开头。'
+  if (/[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(name)) return '分支名不能包含零宽字符或方向控制符。'
   if (/[\x00-\x20\x7f~^:?*\[\\]/.test(name)) return '分支名不能包含空格、控制字符或 ~ ^ : ? * [ \\。'
   if (name.includes('..') || name.includes('@{') || name.endsWith('.')) return '分支名不能包含 .. 或 @{，也不能以点结尾。'
   if (name.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) {

@@ -3,6 +3,7 @@ import { computed, effectScope, h, nextTick, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { useGitAdvance } from '@/composables/useGitAdvance'
 import { useGitRemote } from '@/composables/useGitRemote'
+import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import type { GitRepository } from '@/lib/git'
 import type { PushPreview } from '@/lib/gitPush'
@@ -129,7 +130,12 @@ async function mount(id: string) {
       ...context, synchronize: work.synchronize, fastForward: work.fastForward, pushCurrent: work.pushCurrent,
       publishRemotes: menu.publishRemotes, waitForTracking: menu.waitForTracking, publishBranch: work.publishBranch,
     })
-    return { work, project, active, menu, dialog }
+    /** 已有分支关联从未设置上游的清单中选择。写入与读回沿用真实工作台。 */
+    const link = useGitLinkUpstream({
+      ...context, projectId: () => project.value.id, remotes: menu.publishRemotes,
+      linkUpstream: work.linkUpstream, restoreFocus: vi.fn(),
+    })
+    return { work, project, active, menu, dialog, link }
   })!
   cleanups.push(() => { tab.work.dispose(); scope.stop() })
   await tab.work.open(id, repo.root)
@@ -146,6 +152,79 @@ describe('工作台推送、首次发布与跟踪读回', () => {
   })
   afterEach(() => {
     for (const cleanup of cleanups.splice(0)) cleanup()
+  })
+
+  it.each(['正常', '警告', '拒绝'])('关联已有分支返回%s时只提交一次配置，保留同树草稿且读取真实上游', async result => {
+    /** 在 IPC 上模拟分支在获得配置之前没有上游，写入完成后通过工作台的重读发现新关系。 */
+    const request = { expected: repo.writeToken, remote: 'team', remoteBranch: 'release', token: '关联版本' }
+    /** 通过手动结束调用检查等待期间的同树互斥和重复点击。 */
+    let finish!: () => void
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_tracking') return synchronized ? tracking
+        : { ...tracking, state: 'none', upstream: null, upstreamRemote: null, ahead: null, behind: null }
+      if (name === 'git_upstream_choices') return ['main', 'release']
+      if (name === 'git_upstream_preview') return {
+        ...tracking, remote: request.remote, remoteBranch: request.remoteBranch, token: request.token,
+        head: preview.comparison.target, target: preview.comparison.base,
+      }
+      if (name === 'git_link_upstream') {
+        await new Promise<void>(resolve => { finish = resolve })
+        if (result === '拒绝') throw new Error('配置有外部锁')
+        synchronized = true
+        return result === '警告' ? '已写入，请核对设置。' : null
+      }
+      return respond(name, fields)
+    })
+    /** 关联时主项目和子目录都应保留自己的草稿。 */
+    const { menu, work, link } = await mount('关联项目')
+    /** 同树标签由工作台完成事件触发读回。 */
+    const peer = await mount('关联子项目')
+    work.message.value = '主项目草稿'
+    peer.work.message.value = '子项目草稿'
+    await work.select(repo.changes[1])
+    menu.open()
+    await settle()
+    /** 即使还没有手动选择发布远端，也可以进入已有上游的远端选择器。 */
+    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false, canLink: link.canOpen.value }))
+    expect(await panel()).toContain('关联已有上游…')
+    expect(await panel()).not.toMatch(/link-upstream"[^>]*disabled/)
+    menu.close()
+    link.open()
+    expect(link.remote.value).toBe('')
+    await link.chooseRemote(request.remote)
+    await link.chooseBranch(request.remoteBranch)
+    link.review()
+    expect(link.canConfirm.value).toBe(true)
+    /** 两次同步点击仍只启动一次原生写入。 */
+    const pending = link.confirm()
+    await link.confirm()
+    await settle()
+    expect(work.writing.value).toBe('link')
+    expect(peer.work.peerWriting.value).toBe(true)
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_link_upstream')).toEqual([
+      ['git_link_upstream', { projectId: '关联项目', ...request }],
+    ])
+    finish()
+    await pending
+    await settle()
+    expect(link.opened.value).toBe(result === '拒绝')
+    expect(link.canConfirm.value).toBe(false)
+    expect(work.feedback.value?.error).toBe(result === '拒绝')
+    if (result === '拒绝') expect(link.problem.value).toBe('配置有外部锁')
+    else if (result === '警告') expect(work.feedback.value).toMatchObject({ warning: true, text: '已写入，请核对设置。' })
+    else expect(work.feedback.value?.text).toContain('team/release')
+    expect(work.selected.value?.layer).toBe('unstaged')
+    expect(work.message.value).toBe('主项目草稿')
+    expect(peer.work.message.value).toBe('子项目草稿')
+    for (const state of [menu, peer.menu]) expect(state.tracking.value?.upstream).toBe(result === '拒绝' ? null : 'team/release')
+    expect(ipc.mock.calls.map(([name]) => name)).not.toContain('git_fetch_remote')
+    expect(ipc.mock.calls.some(([name]) => /git_(publish|push)_/.test(name))).toBe(false)
+    if (result !== '拒绝') {
+      menu.open()
+      await settle()
+      expect(await panel()).not.toContain('关联已有上游…')
+      expect(await panel()).toContain('预览推送')
+    }
   })
 
   it('发布预览与确认分别展示完整同名目标和可达范围，取消后等结果再读回同树和关联标签', async () => {
@@ -166,9 +245,11 @@ describe('工作台推送、首次发布与跟踪读回', () => {
     await settle()
     await menu.choose('team')
     /** 两个远端的发布选择不能被获取选择填入，且两个选择器分别命名。 */
-    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false }))
+    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false, canLink: false }))
     /** 确认没有提前开放普通推送或快进上游。 */
     const first = await panel()
+    expect(first).toMatch(/link-upstream"[^>]*disabled/)
+    expect(first).toContain('当前分支或环境不支持关联')
     expect(first).toContain('选择发布远端')
     expect(first).toContain('选择获取远端')
     expect(first).toMatch(/compare-publish"[^>]*disabled/)
@@ -277,7 +358,7 @@ describe('工作台推送、首次发布与跟踪读回', () => {
     await settle()
     await menu.choose('backup')
     /** 仅在有效的远端上游下提供推送入口。 */
-    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false }))
+    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false, canLink: false }))
     /** 保留云图标面板既有的上游预览与获取选择器。 */
     const actions = await panel()
     for (const text of ['预览推送', '预览上游', '选择获取远端', '确认获取']) expect(actions).toContain(text)

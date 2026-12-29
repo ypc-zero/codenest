@@ -29,6 +29,7 @@ export const previewLink = previewGit && new URLSearchParams(window.location.sea
 /** 远端和分支短名均可带层级，但不能是本地占位符、地址、选项或完整引用。原生端仍须核对真实映射。 */
 export function isLinkName(name: unknown): name is string {
   return typeof name === 'string' && !/^(?:-|refs\/)/i.test(name) && !/[\s\p{Cc}~^:?*\[\\]/u.test(name)
+    && !/[\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/u.test(name)
     && !name.includes('..') && !name.includes('@{') && !name.endsWith('.')
     && name.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock'))
 }

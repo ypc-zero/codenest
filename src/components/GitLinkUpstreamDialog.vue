@@ -46,6 +46,14 @@ function escape(event: KeyboardEvent) {
   if (!event.isComposing && confirming.value && !applying.value) back()
 }
 
+/** 预览切换到确认时按钮位置会变化，阻止双击的第二下误写配置。双击选取提交编号仍然可用。 */
+function guardRepeatedButton(event: MouseEvent) {
+  if (event.detail < 2 || !(event.target instanceof Element) || !event.target.closest('button')) return
+  event.preventDefault()
+  event.stopPropagation()
+  void focusPanel()
+}
+
 watch([choices, search], () => { limit.value = batch })
 watch([confirming, applying, problem], focusPanel)
 </script>
@@ -54,6 +62,7 @@ watch([confirming, applying, problem], focusPanel)
   <Dialog :open="opened" @update:open="!$event && close()">
     <DialogContent class="link-upstream-dialog" :class="{ compact: confirming || !!problem }" :show-close-button="false"
       @open-auto-focus.prevent="focusPanel" @close-auto-focus.prevent="restoreFocus" @escape-key-down="escape"
+      @click.capture="guardRepeatedButton" @keydown.enter.capture="$event.repeat && $event.preventDefault()"
       @interact-outside="(confirming || applying) && $event.preventDefault()">
       <header class="link-header">
         <Link2 class="ic" />

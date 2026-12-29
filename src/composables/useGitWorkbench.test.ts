@@ -2,11 +2,13 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { useGitWorkbench } from './useGitWorkbench'
+import { linkGitUpstream } from '@/lib/gitLinkUpstream'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 
 // 这里控制桌面命令完成的顺序，复现切仓及连续选择文件时无法靠计时稳定复现的竞态。
 vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn() }))
 vi.mock('@/lib/gitBranches', () => ({ switchGitBranch: vi.fn() }))
+vi.mock('@/lib/gitLinkUpstream', () => ({ linkGitUpstream: vi.fn() }))
 
 /** 一份文件同时有暂存和未暂存改动，二者必须通过层和路径一起区分。 */
 const staged: GitChange = { path: 'src/入口.ts', originalPath: null, layer: 'staged', status: 'M' }
@@ -27,6 +29,39 @@ function deferred<T>() {
 
 describe('Git 工作台的异步选择', () => {
   beforeEach(() => { vi.resetAllMocks() })
+
+  it('旧的上游确认、空目标和非前台操作都不能写入，原项目迟到警告不污染新项目', async () => {
+    /** 旧分支与新分支由两个不同的项目标签表示。 */
+    const active = ref(true)
+    /** 项目标识随工作台打开切换，提交请求只在当前项目中生效。 */
+    const view = useGitWorkbench(() => active.value)
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id))
+    await view.open('关联甲')
+    /** 后台停留时的旧确认不能在另一个标签执行。 */
+    const request = { expected: 'snapshot-关联甲', remote: 'origin', remoteBranch: 'main', token: 'token' }
+    for (const change of [{ remote: '.' }, { remoteBranch: '' }, { expected: 'stale' }, { token: ' ' }]) {
+      await expect(view.linkUpstream({ ...request, ...change })).rejects.toThrow()
+    }
+    active.value = false
+    await expect(view.linkUpstream(request)).rejects.toThrow()
+    expect(linkGitUpstream).not.toHaveBeenCalled()
+    active.value = true
+    /** 直到切换项目后才收到原项目的配置核对提示。 */
+    const slow = deferred<string | null>()
+    vi.mocked(linkGitUpstream).mockReturnValueOnce(slow.promise)
+    /** 工作台先获得互斥，再异步转交关联请求。 */
+    const pending = view.linkUpstream(request)
+    await expect(view.linkUpstream(request)).rejects.toThrow('正在更新')
+    await view.open('关联乙')
+    slow.resolve('已写入，请核对设置。')
+    await expect(pending).rejects.toThrow('原项目核对关联上游')
+    expect(linkGitUpstream).toHaveBeenCalledTimes(1)
+    expect(linkGitUpstream).toHaveBeenCalledWith('关联甲', request)
+    expect(view.feedback.value).toBeNull()
+    await view.open('关联甲')
+    expect(view.feedback.value).toEqual({ text: '已写入，请核对设置。', warning: true, error: false })
+    view.dispose()
+  })
 
   it.each(['成功', '失败'])('快速切仓时忽略旧仓库迟到的%s结果', async outcome => {
     const slow = deferred<GitRepository>()
