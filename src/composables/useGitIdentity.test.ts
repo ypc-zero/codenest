@@ -110,6 +110,9 @@ describe('仓库身份编辑与首次提交提示', () => {
     await view.save()
     expect(view.editing.value).toBe(true)
     expect(view.error.value).toBe('工作树配置覆盖')
+    expect(view.canSave.value).toBe(false)
+    await view.save()
+    expect(saveIdentity).toHaveBeenCalledTimes(1)
   })
 
   it('路径修正后立即撤销旧编辑，迟到的查询不能泄漏另一仓库的身份', async () => {

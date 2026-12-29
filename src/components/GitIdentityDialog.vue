@@ -23,20 +23,20 @@ const { editing, loading, saving, identity, name, email, error, invalid, canSave
           <label>
             <span>姓名 <small>当前来源 · {{ identityScopes[identity.nameScope] }}</small></span>
             <input v-model="name" class="f-input" aria-label="提交姓名" autocomplete="off" spellcheck="false"
-              placeholder="你的姓名" :disabled="saving" @keydown.enter="$event.isComposing && $event.preventDefault()" />
+              placeholder="你的姓名" :disabled="saving" :readonly="!!identity.warning" @keydown.enter="$event.isComposing && $event.preventDefault()" />
           </label>
           <label>
             <span>邮箱 <small>当前来源 · {{ identityScopes[identity.emailScope] }}</small></span>
             <input v-model="email" class="f-input" aria-label="提交邮箱" autocomplete="off" spellcheck="false"
-              inputmode="email" placeholder="name@example.com" :disabled="saving" @keydown.enter="$event.isComposing && $event.preventDefault()" />
+              inputmode="email" placeholder="name@example.com" :disabled="saving" :readonly="!!identity.warning" @keydown.enter="$event.isComposing && $event.preventDefault()" />
           </label>
           <p v-if="identity.warning && identity.warning !== error" class="identity-note" role="status">{{ identity.warning }}</p>
-          <p v-if="invalid" class="identity-note">{{ invalid }}</p>
-          <p v-else-if="!error">{{ previewGit ? '浏览器演示只读。' : '保存后请核对暂存内容，再手动提交。' }}</p>
+          <p v-if="invalid && !identity.warning" class="identity-note">{{ invalid }}</p>
+          <p v-else-if="!error && !identity.warning">{{ previewGit ? '浏览器演示只读。' : '保存后请核对暂存内容，再手动提交。' }}</p>
         </template>
         <p v-if="error" class="identity-error" role="alert">{{ error }}</p>
         <div class="form-footer">
-          <button v-if="error" type="button" class="btn ghost xs" :disabled="saving" @click="read(true)">重新读取配置</button>
+          <button v-if="error || identity?.warning" type="button" class="btn ghost xs" :disabled="saving" @click="read(true)">重新读取配置</button>
           <button type="button" class="btn" :disabled="saving" @click="close">取消</button>
           <button v-if="identity" type="submit" class="btn primary" :disabled="!canSave">{{ saving ? '正在保存…' : '保存到此仓库' }}</button>
         </div>

@@ -56,7 +56,8 @@ export function useGitIdentity(ctx: IdentityContext) {
   })
   const invalid = computed(() => identityFieldError(name.value, email.value))
   const canSave = computed(() => editing.value && ctx.active() && !ctx.updating.value && !saving.value && !loading.value
-    && !previewGit && !!identity.value?.token && identity.value.root === ctx.repository.value?.root && !invalid.value)
+    && !previewGit && !!identity.value?.token && !identity.value.warning
+    && identity.value.root === ctx.repository.value?.root && !invalid.value)
 
   /** 在更换项目或离开时撤销查询，避免旧配置露出到下一仓库。 */
   function reset() {

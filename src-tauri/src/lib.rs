@@ -75,6 +75,30 @@ async fn run_project_git<T: Send + 'static>(
         .map_err(|e| format!("后台 Git 操作失败：{e}"))?
 }
 
+/// 按保存的项目定位工作树，读取实际姓名、邮箱及两项配置各自的来源。
+#[tauri::command]
+async fn git_identity(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::identity::Identity, String> {
+    run_project_git(&state, &project_id, |dir| git::identity::read(&dir)).await
+}
+
+/// 只接受仓库级身份的两个字段。配置路径、作用域与锁均由后端管理。
+#[tauri::command]
+async fn git_save_identity(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    email: String,
+) -> Result<git::identity::Identity, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::identity::save(&dir, &expected, &name, &email)
+    })
+    .await
+}
+
 /// 在所选工作树中暂存或取消暂存一个文件，写入前在索引锁内复核界面看到的状态。
 #[tauri::command]
 async fn git_set_staged(
@@ -515,6 +539,8 @@ pub fn run() {
             undo_removal,
             add_project,
             git_repository,
+            git_identity,
+            git_save_identity,
             git_file_diff,
             git_open_file,
             git_set_staged,
