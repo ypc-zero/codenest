@@ -12,6 +12,7 @@ import { appearance, useAppearance } from '@/composables/useAppearance'
 import { act, data, initialize, notice, notify } from '@/composables/useWorkspace'
 import { ask, finishPrompt, prompt, promptValue } from '@/composables/useDialog'
 import type { Group } from '@/lib/types'
+import { updateGitTabs, type GitTabStatus } from '@/lib/gitTabs'
 
 useAppearance()
 /** 加载失败可以原地重试，不把空快照作为真实工作区开放编辑。 */
@@ -25,6 +26,8 @@ const active = ref('')
 /** 标签只保存稳定标识。名称、路径和可用性始终取最新快照。 */
 const tabIds = ref<string[]>([])
 const drafts = ref(new Set<string>())
+/** 仅在标签存活期间保留最近一次仓库状态，项目关闭或修正路径后立即移除。 */
+const gitTabs = ref(new Map<string, GitTabStatus>())
 const projectIndex = computed(() => new Map(data.value.projects.map(p => [p.id, p])))
 const tabs = computed(() => tabIds.value.flatMap(id => projectIndex.value.get(id) ?? []))
 /** 为 null 时不挂载弹窗，避免遮挡底层快捷键或重置当前页面。 */
@@ -56,12 +59,16 @@ function closeTab(id: string) {
   if (index < 0) return
   tabIds.value.splice(index, 1)
   drafts.value.delete(id)
+  gitTabs.value.delete(id)
   if (active.value === id) active.value = tabIds.value[index] ?? tabIds.value[index - 1] ?? ''
 }
 
 /** 删除项目、分组或导入配置时，丢弃已不存在的导航目标。 */
-watch(projectIndex, index => {
-  for (const id of [...tabIds.value]) if (!index.has(id)) closeTab(id)
+watch(projectIndex, (index, previous) => {
+  for (const id of [...tabIds.value]) {
+    if (!index.has(id)) closeTab(id)
+    else if (index.get(id)?.path !== previous.get(id)?.path) gitTabs.value.delete(id)
+  }
   if (!['all', 'favorites', 'ungrouped'].includes(view.value) &&
     !data.value.groups.some(g => g.id === view.value)) view.value = 'all'
 })
@@ -127,7 +134,7 @@ onUnmounted(() => { unlisten?.(); window.removeEventListener('keydown', shortcut
 
 <template>
   <div class="app-mount">
-    <WindowBar :tabs="tabs" :active="active" :drafts="drafts" @select="selectTab" @close="closeTab" />
+    <WindowBar :tabs="tabs" :active="active" :drafts="drafts" :statuses="gitTabs" @select="selectTab" @close="closeTab" />
     <div v-if="!loaded" class="empty-state">
       <template v-if="loading"><LoaderCircle class="ic animate-spin"/><p>正在加载项目工作台…</p></template>
       <template v-else><CircleAlert class="ic"/><h3>工作台暂时无法加载</h3><button class="btn primary" @click="load">重新加载</button></template>
@@ -141,6 +148,7 @@ onUnmounted(() => { unlisten?.(); window.removeEventListener('keydown', shortcut
       <GitWorkbench v-for="project in tabs" v-show="active === project.id" :key="project.id" :project="project"
         :visible="active === project.id"
         :active="active === project.id && !settings && palette === null && !prompt"
+        @status="updateGitTabs(gitTabs, project.id, $event)"
         @draft="$event ? drafts.add(project.id) : drafts.delete(project.id)" @back="back" />
     </main>
     <CommandPalette v-if="palette !== null" :initial="palette" @close="palette = null" @add="add" @group="editGroup()"

@@ -14,10 +14,11 @@ import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import GitBranchMenu from './GitBranchMenu.vue'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
 import type { Project } from '@/lib/types'
+import type { GitTabStatus } from '@/lib/gitTabs'
 
 /** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
 const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
-const emit = defineEmits<{ back: []; draft: [changed: boolean] }>()
+const emit = defineEmits<{ back: []; draft: [changed: boolean]; status: [value: GitTabStatus | null] }>()
 /** 项目覆盖设置优先，缺少可用工具时隐藏相应入口。 */
 const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind => {
   const tool = defaultTool(props.project, kind)
@@ -27,7 +28,7 @@ const {
   repository, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, switchBranch, select, toggleStaged, commit, dispose,
-} = useGitWorkbench(() => props.visible)
+} = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
 const historyVisited = ref(false)

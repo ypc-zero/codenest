@@ -1,6 +1,7 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
+import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 
 /** 应用会话内按项目及其当前路径保存提交草稿，避免切换仓库或修正路径后串用说明。 */
 const drafts = reactive(new Map<string, string>())
@@ -12,12 +13,14 @@ const writingRoots = reactive(new Set<string>())
 const finishedWrite = shallowRef<{ owner: symbol; root: string; refsChanged: boolean }>()
 /** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
 const unreadWriteErrors = new Map<string, string>()
+/** 每次原生查询发出时分配跨标签序号，避免旧读回改写同一工作树的新标签摘要。 */
+let querySequence = 0
 
 /** 暂存与取消只改索引，提交与切换分支还会改变 HEAD 或共享引用。 */
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch'
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
-export function useGitWorkbench(isVisible?: () => boolean) {
+export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: GitTabStatus | null) => void) {
   /** 排除本标签发出的同步通知，自己的写入还要恢复文件的改动层。 */
   const owner = Symbol('Git 工作台')
   /** 当前项目标识仅用于调用桌面查询；路径交由后端从项目记录解析。 */
@@ -102,10 +105,12 @@ export function useGitWorkbench(isVisible?: () => boolean) {
         unreadWriteErrors.delete(key)
       }
       let result: GitRepository
+      let sequence: number
       for (;;) {
         // 若刚等完写入，接下来这次读取已经覆盖此时之前的通知，无需再重读一次。
         readAgain = false
         try {
+          sequence = ++querySequence
           result = await loadGitRepository(projectId)
           if (request !== repositoryRequest) return
           if (!readAgain) break
@@ -117,20 +122,28 @@ export function useGitWorkbench(isVisible?: () => boolean) {
       }
       // 后台等待期间用户可能另选了文件。始终以最后一次选择为准，并作废旧补丁。
       const selection = background ? (repository.value?.root === result.root ? selected.value : null) : previous
+      // 暂存补丁与 HEAD、索引和路径绑定。工作区文本可在状态相同的情况下变化，仍需重读。
+      const cachedPatch = background && selection?.layer === 'staged' && result.writeToken
+        && result.writeToken === repository.value?.writeToken && diff.value?.kind === 'patch' ? diff.value : null
       if (background) {
         if (!feedback.value?.error && repository.value?.writeToken !== result.writeToken) feedback.value = null
         clearRepository()
       }
       repository.value = result
+      publish?.(summarizeGitTab(result, sequence))
       if (selection) {
         const current = result.changes.find(item => item.path === selection.path && item.layer === selection.layer)
           ?? (followPath ? result.changes.find(item => item.path === selection.path) : undefined)
-        if (current) void select(current)
+        if (current && cachedPatch && current.originalPath === selection.originalPath && current.status === selection.status) {
+          selected.value = current
+          diff.value = cachedPatch
+        } else if (current) void select(current)
       }
     } catch (error) {
       if (request === repositoryRequest) {
         clearRepository()
         repositoryError.value = String(error)
+        publish?.(null)
       }
     } finally {
       if (request === repositoryRequest) {

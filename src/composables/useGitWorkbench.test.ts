@@ -390,6 +390,29 @@ describe('分支面板交给工作台统一写入', () => {
 describe('标签再次显示与同一工作树同步', () => {
   beforeEach(() => { vi.resetAllMocks() })
 
+  it('复用版本未变的暂存补丁，工作区与手动刷新始终重读，标签摘要不发额外仓库请求', async () => {
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('缓存'))
+    vi.mocked(loadGitDiff).mockResolvedValue({ kind: 'patch', content: '补丁' })
+    const publish = vi.fn()
+    const view = useGitWorkbench(undefined, publish)
+    await view.open('缓存')
+    await view.select(staged)
+    await view.synchronize()
+    expect(view.diff.value?.content).toBe('补丁')
+    expect(view.selected.value).toBe(view.repository.value?.changes[0])
+    expect(loadGitDiff).toHaveBeenCalledTimes(1)
+    expect(loadGitRepository).toHaveBeenCalledTimes(2)
+    expect(publish).toHaveBeenLastCalledWith(expect.objectContaining({ branch: '缓存', changed: 1 }))
+    await view.open('缓存')
+    expect(loadGitDiff).toHaveBeenCalledTimes(2)
+    await view.select(unstaged)
+    await view.synchronize()
+    expect(loadGitDiff).toHaveBeenCalledTimes(4)
+    vi.mocked(loadGitRepository).mockRejectedValueOnce(new Error('失效'))
+    await view.synchronize()
+    expect(publish).toHaveBeenLastCalledWith(null)
+  })
+
   it.each(['慢查询', '临时错误'])('激活事件密集到达时将%s后的请求合并，只发布最终状态和一次历史更新', async outcome => {
     const slow = deferred<GitRepository>()
     const final = deferred<GitRepository>()
