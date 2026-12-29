@@ -146,6 +146,14 @@ fn exact_counts_follow_the_selected_remote_and_full_reference() {
     assert_eq!(synced.upstream.as_deref(), Some("team.dev/release/v1"));
     assert_eq!(synced.upstream_remote.as_deref(), Some("team.dev"));
     assert_counts(&synced, 0, 0);
+    let pair = synced.pair.as_ref().unwrap();
+    assert_eq!(pair.head, base);
+    assert_eq!(pair.target, base);
+    assert_eq!(pair.reference, target);
+    assert_eq!(pair.source, "refs/heads/release/v1");
+    assert_eq!(pair.remote, "team.dev");
+    assert!(pair.direct);
+    assert!(serde_json::to_value(&synced).unwrap().get("pair").is_none());
 
     fixture.commit("本地一");
     let local = fixture.commit("本地二");
@@ -264,6 +272,10 @@ fn linked_worktree_uses_its_own_branch_and_local_upstream() {
     assert_eq!(linked.upstream_remote.as_deref(), Some("."));
     assert!(linked.remotes.is_empty());
     assert_counts(&linked, 1, 0);
+    let pair = linked.pair.as_ref().unwrap();
+    assert_eq!(pair.reference, "refs/heads/main");
+    assert_eq!(pair.source, "refs/heads/main");
+    assert_eq!(pair.remote, ".");
     assert_unavailable(&read(&fixture.0).unwrap(), "none");
     fixture.track("feature/topic", ".", "refs/heads/missing");
     assert_unavailable(&read(&project).unwrap(), "gone");

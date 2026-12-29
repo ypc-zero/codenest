@@ -30,6 +30,26 @@ pub struct Tracking {
     pub ahead: Option<u64>,
     /// 仅上游可达的提交数，未能完成比较时不以零代替。
     pub behind: Option<u64>,
+    /// 与计数同源的完整对象及映射，供后端固定比较范围。常规状态查询不向界面扩展协议。
+    #[serde(skip)]
+    pub(super) pair: Option<Upstream>,
+}
+
+/// 当前分支与上游各自的真实引用。比较和写入都使用 Git 解析出的完整身份，不重新解析显示短名。
+#[derive(Debug, Hash)]
+pub(super) struct Upstream {
+    /// 读取当前分支时得到的完整提交标识。
+    pub head: String,
+    /// 上游在本地保存的完整提交标识，可能因下一次获取而改变。
+    pub target: String,
+    /// 上游完整的本地引用名，区分同名的远端跟踪分支、本地分支与其他映射。
+    pub reference: String,
+    /// 解析上游时采用的远端，点号代表本地分支。
+    pub remote: String,
+    /// 上游在来源仓库中的全名，用于复核实际的分支跟踪配置。
+    pub source: String,
+    /// 只允许直接指向提交的常规分支参与写入，符号别名仍可用于只读浏览。
+    pub direct: bool,
 }
 
 /// 使用统一的离线环境并限制输出。只有无诊断的退出码 1 才表示缺少配置或 HEAD 已分离。
@@ -48,7 +68,7 @@ pub(super) fn query(root: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, Strin
 }
 
 /// 只去掉 Git 输出本身的行尾，不修剪名称。多行值不能冒充单行引用或配置。
-fn line(root: &Path, args: &[&str]) -> Result<Option<String>, String> {
+pub(super) fn line(root: &Path, args: &[&str]) -> Result<Option<String>, String> {
     let Some(bytes) = query(root, args)? else {
         return Ok(None);
     };
@@ -145,7 +165,7 @@ fn read_branch(root: &Path, head: &str, snapshot: &mut Tracking) -> Result<(), S
     let Some(row) = ref_record(
         root,
         head,
-        "%(HEAD)%00%(objectname)%00%(upstream)%00%(upstream:remotename)",
+        "%(HEAD)%00%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(symref)",
     )?
     else {
         snapshot.head_state = "unborn";
@@ -153,7 +173,7 @@ fn read_branch(root: &Path, head: &str, snapshot: &mut Tracking) -> Result<(), S
         return Ok(());
     };
     let fields = row.split('\0').collect::<Vec<_>>();
-    let ["*", oid, target, remote] = fields.as_slice() else {
+    let ["*", oid, target, remote, source, local_alias] = fields.as_slice() else {
         // 两次查询之间工作树可能切换了分支，不能套用旧分支的计数。
         return Ok(());
     };
@@ -182,14 +202,26 @@ fn read_branch(root: &Path, head: &str, snapshot: &mut Tracking) -> Result<(), S
     };
     snapshot.upstream_remote = Some((*remote).to_owned());
     snapshot.upstream = Some(label.to_owned());
-    let Some(tip) = ref_record(root, target, "%(objectname)")? else {
+    let Some(row) = ref_record(root, target, "%(objectname)%00%(symref)%00%(objecttype)")? else {
         snapshot.state = "gone";
         return Ok(());
     };
-    if let Some((ahead, behind)) = counts(root, oid, &tip) {
+    let fields = row.split('\0').collect::<Vec<_>>();
+    let [tip, alias, "commit"] = fields.as_slice() else {
+        return Ok(());
+    };
+    if let Some((ahead, behind)) = counts(root, oid, tip) {
         snapshot.state = "tracking";
         snapshot.ahead = Some(ahead);
         snapshot.behind = Some(behind);
+        snapshot.pair = Some(Upstream {
+            head: (*oid).to_owned(),
+            target: (*tip).to_owned(),
+            reference: (*target).to_owned(),
+            remote: (*remote).to_owned(),
+            source: (*source).to_owned(),
+            direct: local_alias.is_empty() && alias.is_empty(),
+        });
     }
     Ok(())
 }
@@ -207,6 +239,7 @@ pub fn read(project: &Path) -> Result<Tracking, String> {
         state: "unknown",
         ahead: None,
         behind: None,
+        pair: None,
     };
     if let Some(head) = line(&root, &["symbolic-ref", "--quiet", "HEAD"])? {
         snapshot.branch = head
