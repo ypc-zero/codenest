@@ -69,7 +69,7 @@ fn file_endpoint() -> (&'static str, String) {
 }
 
 /// 识别 Git 接受的常见地址。只从解析过的主机名生成说明，不截取 URL 中的原始文本。
-fn endpoint(address: &str) -> Result<(&'static str, String), String> {
+pub(in crate::git) fn endpoint(address: &str) -> Result<(&'static str, String), String> {
     if address.is_empty() || address.trim() != address || address.chars().any(char::is_control) {
         return Err(ADDRESS.into());
     }
@@ -129,7 +129,7 @@ fn endpoint(address: &str) -> Result<(&'static str, String), String> {
 
 /// 每条正向规则只允许 refs/heads/X 到 refs/remotes/所选远端/X，保留单分支克隆和排除规则。
 /// 没有显式映射时也使用受限目标。不能让 Git 根据用户配置追加标签或其他命名空间。
-fn scope(remote: &str, specs: &mut Vec<String>) -> Result<String, String> {
+pub(in crate::git) fn scope(remote: &str, specs: &mut Vec<String>) -> Result<String, String> {
     let prefix = format!("refs/remotes/{remote}/");
     if specs.is_empty() {
         specs.push(format!("+refs/heads/*:{prefix}*"));
@@ -177,7 +177,7 @@ fn scope(remote: &str, specs: &mut Vec<String>) -> Result<String, String> {
 }
 
 /// 名称必须与配置完全一致。斜杠分层或仅大小写不同的两个远端不能共用引用前缀。
-fn validate_name(root: &Path, remote: &str) -> Result<(), String> {
+pub(in crate::git) fn validate_name(root: &Path, remote: &str) -> Result<(), String> {
     let names = remote_names(root)?;
     if !names.iter().any(|name| name == remote) {
         return Err("所选远端不存在或名称无效，请重新核对。".into());
@@ -207,7 +207,7 @@ fn overlaps(remote: &str, rule: &str) -> bool {
 }
 
 /// 只读取影响目标与获取范围的配置。NUL 是记录边界，嵌入的换行不能伪造下一项。
-fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> {
+pub(in crate::git) fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> {
     let values = query(
         root,
         &[
@@ -252,7 +252,7 @@ fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> 
 
 /// 临时仓库不读取原配置文件，只复用已核对的 HTTP 和凭据参数。
 /// 不复制 url.*.insteadOf、其他远端、包含指令或钩子，防止启动时再次改写已确认的目标。
-fn connection(
+pub(in crate::git) fn connection(
     root: &Path,
     remote: &str,
     protocol: &str,
