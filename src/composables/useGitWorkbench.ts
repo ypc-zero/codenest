@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
+import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 import {
   initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
@@ -21,8 +22,8 @@ const unreadWriteErrors = new Map<string, string>()
 /** 每次原生查询发出时分配跨标签序号，避免旧读回改写同一工作树的新标签摘要。 */
 let querySequence = 0
 
-/** 获取只更新远端跟踪引用。和提交、切换分支一样，需要通知关联工作树复核历史。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch'
+/** 获取只更新跟踪引用，快进还会更新当前工作树。二者都要通知关联工作树复核历史。 */
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance'
 
 /** 只用于筛选 Windows 目录刷新通知。尾部分隔符保证“项目二”不会被当作“项目”的子目录。 */
 function directoryPrefix(path: string) {
@@ -247,7 +248,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
     if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
-    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || kind === 'fetch' || attention
+    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || kind === 'fetch' || kind === 'advance' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
     feedback.value = { text: result, error: attention }
@@ -302,6 +303,28 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       '已从 ' + request.remote + ' 获取远端引用，当前分支和文件保持不变。')
     if (version !== contextVersion) throw new Error('工作树已变化，请在原项目核对获取结果。')
     if (!done) throw new Error(feedback.value?.text || '未完成获取，请刷新后核对。')
+  }
+
+  /** 显式快进共享工作树写入互斥。即使钩子给出警告，已经抵达目标也要结束确认并保留提示。 */
+  async function fastForward(request: AdvanceRequest) {
+    const repo = repository.value
+    if ((isVisible && !isVisible()) || repo?.headState !== 'branch' || !request.expected
+      || request.expected !== repo.writeToken || !request.token || !request.target) {
+      throw new Error('当前分支或上游已变化，请重新预览。')
+    }
+    const id = projectId
+    const version = contextVersion
+    if (repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(contextKey.value)) {
+      throw new Error('工作树正在更新，请稍后重试。')
+    }
+    let reached = false
+    await write('advance', async () => {
+      const warning = await fastForwardGit(id, request)
+      reached = true
+      return warning
+    }, '已将“' + repo.branch + '”快进到 ' + request.target.slice(0, 8) + '。')
+    if (version !== contextVersion) throw new Error('项目已变化，请在原项目核对快进结果。')
+    if (!reached) throw new Error(feedback.value?.text || '快进未完成，请刷新后重新预览。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -362,6 +385,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, initialize, saveIdentity, fetchRemote, switchBranch, select, toggleStaged, commit, dispose,
+    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, switchBranch, select, toggleStaged, commit, dispose,
   }
 }

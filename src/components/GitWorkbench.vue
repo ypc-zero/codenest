@@ -16,6 +16,8 @@ import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import GitBranchMenu from './GitBranchMenu.vue'
 import GitRemoteMenu from './GitRemoteMenu.vue'
+import GitAdvanceDialog from './GitAdvanceDialog.vue'
+import { useGitAdvance } from '@/composables/useGitAdvance'
 import { useGitRemote } from '@/composables/useGitRemote'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
 import type { Project } from '@/lib/types'
@@ -32,7 +34,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, initialize, saveIdentity, fetchRemote, switchBranch, select, toggleStaged, commit, dispose,
+  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -46,6 +48,10 @@ const refreshCount = ref(0)
 const revision = computed(() => historyRevision.value + refreshCount.value)
 const remoteState = useGitRemote({
   project: () => props.project, active: () => props.active, repository, updating, revision, fetchRemote,
+})
+/** 比较当前分支自己的上游，与用户在获取面板选择的远端相互独立。 */
+const advanceState = useGitAdvance({
+  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward,
 })
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
@@ -219,6 +225,7 @@ onUnmounted(() => {
   window.removeEventListener('focus', synchronize)
   identityState.reset()
   remoteState.reset()
+  advanceState.reset()
   dispose()
 })
 </script>
@@ -232,7 +239,7 @@ onUnmounted(() => {
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" :repository="repository" :active="active" :busy="updating"
-          :state="remoteState" @refresh="refresh" />
+          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
@@ -257,6 +264,7 @@ onUnmounted(() => {
 
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
+    <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
     <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
     <div v-if="repository && (firstCommit || (stagedCount && currentView === 'changes'))" class="identity-row">
@@ -357,6 +365,7 @@ onUnmounted(() => {
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
+    <GitAdvanceDialog :state="advanceState" :busy="updating" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"

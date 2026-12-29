@@ -1,0 +1,207 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { effectScope, nextTick, ref } from 'vue'
+import type { GitRepository } from '@/lib/git'
+import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile } from '@/lib/gitHistory'
+import {
+  previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
+} from '@/lib/gitAdvance'
+import { useGitAdvance } from './useGitAdvance'
+
+/** 屏蔽所有原生接口，精确控制每个请求的返回顺序。 */
+vi.mock('@/lib/git', () => ({ previewGit: false }))
+vi.mock('@/lib/gitAdvance', () => ({
+  previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
+}))
+vi.mock('@/lib/gitHistory', () => ({ loadCommitDetail: vi.fn(), loadCommitDiff: vi.fn() }))
+
+/** 第一页含合并提交。两侧用相同文件名，便于发现旧补丁错误复用。 */
+const tip: HistoryCommit = { oid: '新', subject: '新提交', author: '甲', parents: ['一', '二'], date: '' }
+const older: HistoryCommit = { ...tip, oid: '一', parents: ['旧'] }
+const file: HistoryFile = { path: '新路径', originalPath: '旧路径', status: 'R' }
+/** 当前前台标签的普通分支，写入令牌与预览确认版本必须分别核对。 */
+const repo: GitRepository = { root: 'C:/甲', branch: 'main', headState: 'branch', changes: [], writeToken: '索引' }
+const preview: AdvancePreview = {
+  root: repo.root, branch: repo.branch, upstream: 'origin/main', ahead: 0, behind: 2, blockedReason: null,
+  token: '写入版本', comparison: { head: '旧', target: '新', base: '旧', version: '比较版本' },
+}
+
+/** 每个用例单独管理项目、标签和焦点事件，退出时停止观察。 */
+function setup() {
+  const scope = effectScope()
+  const project = ref({ id: '甲', path: repo.root })
+  const active = ref(true)
+  const repository = ref<GitRepository | null>(repo)
+  const updating = ref(false)
+  const revision = ref(0)
+  const fastForward = vi.fn(async () => {})
+  const synchronize = vi.fn(async () => { ++revision.value })
+  const state = scope.run(() => useGitAdvance({
+    project: () => project.value, active: () => active.value, repository, updating, revision, synchronize, fastForward,
+  }))!
+  return { state, project, active, repository, updating, revision, synchronize, fastForward, dispose: () => scope.stop() }
+}
+
+describe('快进前预览和确认', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.mocked(previewGitAdvance).mockResolvedValue(preview)
+    vi.mocked(loadIncomingPage).mockResolvedValue({ commits: [tip, older], hasMore: false })
+    vi.mocked(loadIncomingFiles).mockResolvedValue([file])
+    vi.mocked(loadIncomingDiff).mockResolvedValue({ kind: 'patch', content: '整批变化' })
+    vi.mocked(loadCommitDetail).mockImplementation(async (_, oid, parent) => ({
+      oid, parent, parents: tip.parents, files: [file], message: '详情',
+    }))
+    vi.mocked(loadCommitDiff).mockResolvedValue({ kind: 'patch', content: '逐次变化' })
+  })
+
+  it('打开只读，整批比较与合并父提交各自使用确定的端点，关闭清除选择', async () => {
+    const { state, fastForward, dispose } = setup()
+    await state.inspect()
+    expect(loadIncomingPage).toHaveBeenCalledWith('甲', preview.comparison, 0, 60)
+    expect(loadIncomingFiles).toHaveBeenCalledWith('甲', preview.comparison)
+    expect(loadIncomingDiff).not.toHaveBeenCalled()
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenCalledWith('甲', preview.comparison, file)
+    await state.commit.selectCommit(tip, '二')
+    expect(state.commit.diff.value).toBeNull()
+    await state.showFile(file)
+    expect(loadCommitDiff).toHaveBeenCalledWith('甲', '新', '二', file)
+    state.commit.clearCommit()
+    await state.showFile(file)
+    expect(state.commit.diff.value?.content).toBe('整批变化')
+    state.close()
+    expect(state.preview.value).toBeNull()
+    expect(state.commit.file.value).toBeNull()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('追加提交失败保留已读详情，重试同一页，确认前必须恢复可用状态', async () => {
+    const { state, dispose } = setup()
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [tip], hasMore: true })
+      .mockRejectedValueOnce('临时失败').mockResolvedValueOnce({ commits: [older], hasMore: false })
+    await state.inspect()
+    await state.commit.selectCommit(tip)
+    await state.more()
+    expect(state.pageError.value).toBe('临时失败')
+    expect(state.canAdvance.value).toBe(false)
+    await state.more()
+    expect(state.commits.value).toEqual([tip, older])
+    expect(state.commit.selected.value).toBe(tip)
+    expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', preview.comparison, 1, 60)
+    expect(state.canAdvance.value).toBe(true)
+    dispose()
+  })
+
+  it('显式进入和撤销二次确认，重复点击仅一次原生写入', async () => {
+    const { state, fastForward, dispose } = setup()
+    await state.inspect()
+    await state.confirm()
+    state.review()
+    state.back()
+    await state.confirm()
+    expect(fastForward).not.toHaveBeenCalled()
+    state.review()
+    const writing = state.confirm()
+    state.close()
+    expect(state.opened.value && state.applying.value).toBe(true)
+    await Promise.all([writing, state.confirm()])
+    expect(fastForward).toHaveBeenCalledExactlyOnceWith({ expected: '索引', token: '写入版本', target: '新' })
+    expect(state.opened.value).toBe(false)
+    dispose()
+  })
+
+  it('旧比较被拒后须重新读工作台和预览，不能自动重新确认', async () => {
+    const { state, fastForward, synchronize, dispose } = setup()
+    fastForward.mockRejectedValueOnce('上游已变化')
+    await state.inspect()
+    state.review()
+    await state.confirm()
+    expect(state.problem.value).toContain('上游已变化')
+    expect(state.preview.value).toBeNull()
+    await state.inspect(true)
+    expect(synchronize).toHaveBeenCalledOnce()
+    expect(state.canAdvance.value).toBe(true)
+    await state.confirm()
+    expect(fastForward).toHaveBeenCalledOnce()
+    dispose()
+  })
+
+  it.each(['分叉', '缺少令牌', '非直接祖先', '没有共同祖先', '暂存', '同步'])('只读原因 %s 不能进入写入', async reason => {
+    const { state, fastForward, dispose } = setup()
+    vi.mocked(previewGitAdvance).mockResolvedValueOnce({
+      ...preview, token: reason === '缺少令牌' ? null : preview.token, ahead: reason === '分叉' ? 1 : 0,
+      behind: reason === '同步' ? 0 : 2, blockedReason: reason === '暂存' ? '有暂存内容' : null,
+      comparison: { ...preview.comparison, base: reason === '没有共同祖先' ? null : reason === '非直接祖先' ? '其他' : '旧' },
+    })
+    await state.inspect()
+    if (reason === '没有共同祖先') expect(loadIncomingFiles).not.toHaveBeenCalled()
+    if (reason === '同步') expect(loadIncomingPage).not.toHaveBeenCalled()
+    state.review()
+    await state.confirm()
+    expect(state.confirming.value).toBe(false)
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('焦点刷新和切换标签作废确认与迟到的补丁', async () => {
+    const { state, revision, active, fastForward, dispose } = setup()
+    await state.inspect()
+    let finish!: () => void
+    vi.mocked(loadIncomingDiff).mockImplementationOnce(() => new Promise(resolve => {
+      finish = () => resolve({ kind: 'patch', content: '上次查看的内容' })
+    }))
+    const pending = state.showFile(file)
+    state.review()
+    revision.value++
+    await nextTick()
+    expect(state.confirming.value).toBe(false)
+    expect(state.preview.value).toBeNull()
+    await state.confirm()
+    await state.inspect(true)
+    state.review()
+    active.value = false
+    finish()
+    await pending
+    expect(state.opened.value).toBe(false)
+    expect(state.commit.diff.value).toBeNull()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('清单失败可恢复；工作树忙碌或当前索引过期时不确认', async () => {
+    const { state, updating, repository, fastForward, dispose } = setup()
+    vi.mocked(loadIncomingFiles).mockRejectedValueOnce('读取失败')
+    await state.inspect()
+    expect(state.listError.value).toBe('读取失败')
+    expect(state.canAdvance.value).toBe(false)
+    await state.listFiles()
+    expect(state.canAdvance.value).toBe(true)
+    state.review()
+    updating.value = true
+    await state.confirm()
+    updating.value = false
+    repository.value = { ...repo, writeToken: '其他索引' }
+    await state.confirm()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('项目路径变化、相同令牌下刷新上游都不会让迟到的预检重新开放确认', async () => {
+    const { state, revision, project, dispose } = setup()
+    for (const change of [() => { project.value.path = 'E:/新位置' }, () => { ++revision.value }]) {
+      let finish!: () => void
+      vi.mocked(previewGitAdvance).mockImplementationOnce(() => new Promise(resolve => {
+        finish = () => resolve(preview)
+      }))
+      const pending = state.inspect()
+      change()
+      finish()
+      await pending
+      expect(state.canAdvance.value).toBe(false)
+      expect(state.preview.value).toBeNull()
+    }
+    expect(loadIncomingPage).not.toHaveBeenCalled()
+    dispose()
+  })
+})

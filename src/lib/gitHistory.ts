@@ -64,16 +64,18 @@ export function loadHistoryPage(projectId: string, tips: string[], offset: numbe
 
 /** 读取提交说明与文件清单；合并提交可指定其中一个父提交。 */
 export function loadCommitDetail(projectId: string, oid: string, parent: string | null): Promise<CommitDetail> {
-  if (previewGit) return import('./gitPreview').then(({ commits }) => {
-    const commit = commits.find(item => item.oid === oid)!
+  if (previewGit) return import('./gitPreview').then(({ commits, incomingCommits, incomingFiles }) => {
+    const incoming = incomingCommits.findIndex(item => item.oid === oid)
+    const commit = incoming >= 0 ? incomingCommits[incoming] : commits.find(item => item.oid === oid)!
     return { oid, parent: parent ?? commit.parents[0] ?? null, parents: commit.parents, message: commit.subject,
-      files: [{ path: 'src/theme.css', status: 'M', originalPath: null }] }
+      files: incoming >= 0 ? [incomingFiles[incoming]] : [{ path: 'src/theme.css', status: 'M', originalPath: null }] }
   })
   return invoke('git_commit_detail', { projectId, oid, parent })
 }
 
 /** 仅在点击变更文件时读取该文件相对于所选父提交的补丁。 */
 export function loadCommitDiff(projectId: string, oid: string, parent: string | null, file: HistoryFile): Promise<GitDiff> {
-  if (previewGit) return import('./gitPreview').then(({ patch, commits }) => patch(parent === commits[1].oid))
+  if (previewGit) return import('./gitPreview').then(({ patch, commits, incomingCommits, incomingDiff }) =>
+    incomingCommits.some(item => item.oid === oid) ? incomingDiff(file) : patch(parent === commits[1].oid))
   return invoke('git_commit_diff', { projectId, oid, parent, path: file.path, originalPath: file.originalPath })
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ArrowDownToLine, Cloud, RefreshCw, X } from '@lucide/vue'
+import { ArrowDownToLine, Cloud, GitCompare, RefreshCw, X } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { previewGit, type GitRepository } from '@/lib/git'
 import type { useGitRemote } from '@/composables/useGitRemote'
@@ -12,8 +12,8 @@ const props = defineProps<{
   /** 其他写操作或读回时阻止新请求，已开始的获取仍可取消。 */ busy: boolean
   /** 与当前项目绑定的跟踪查询、预检和取消控制器。 */ state: ReturnType<typeof useGitRemote>
 }>()
-/** 只有本地检出状态与界面不符时需要回到外层刷新工作树。 */
-const emit = defineEmits<{ refresh: [] }>()
+/** 外层负责刷新工作树和显示独立的上游比较，获取远端选择不影响当前分支的实际上游。 */
+const emit = defineEmits<{ refresh: []; advance: [] }>()
 const {
   opened, tracking, selected, preview, checking, loading, error, problem, summary, label, fetching,
   cancelling, canConfirm, open, close, retry, choose, confirm, cancel,
@@ -44,6 +44,13 @@ function change(event: Event) {
 function refresh() {
   close()
   emit('refresh')
+}
+
+/** 关闭获取面板后在同一工作台打开离线比较。该入口不复用获取的连接预检或确认。 */
+function advance() {
+  if (!props.active || props.busy || fetching.value || loading.value || tracking.value?.state !== 'tracking') return
+  close()
+  emit('advance')
 }
 </script>
 
@@ -81,6 +88,10 @@ function refresh() {
               </dl>
               <p :class="{ attention }">{{ summary }}</p>
               <p v-if="tracking.upstreamRemote && tracking.upstreamRemote !== '.'" class="quiet">按本机已有引用计算，远端可能已有新提交。</p>
+              <button v-if="tracking.state === 'tracking'" class="btn xs compare-upstream" type="button"
+                :disabled="busy || loading || fetching" @click="advance">
+                <GitCompare class="ic ic-xs" />预览上游
+              </button>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>在终端中添加远端后，可在这里重新读取。</p>
@@ -140,6 +151,7 @@ function refresh() {
 .remote-panel footer { justify-content: flex-end; background: var(--island-alt); border-top: 1px solid var(--line); }
 .remote-status, .remote-target, .remote-message { display: grid; gap: 6px; padding: 10px 11px; border-top: 1px solid var(--line); }
 .remote-message { justify-items: start; }
+.compare-upstream { justify-self: start; }
 .remote-panel p, .remote-panel dl, .remote-panel dd { margin: 0; }
 .remote-panel dl, .remote-panel label { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 7px; }
 .remote-panel label { align-items: center; }

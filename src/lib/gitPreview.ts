@@ -1,6 +1,7 @@
 /** 仅供开发服务器显式开启的只读预览，不访问磁盘，也不接受写入。 */
-import type { GitRepository } from './git'
-import type { HistoryCommit, HistoryRefs } from './gitHistory'
+import type { GitDiff, GitRepository } from './git'
+import type { HistoryCommit, HistoryFile, HistoryRefs } from './gitHistory'
+import type { AdvancePreview } from './gitAdvance'
 import type { GitDirectory, GitIdentity } from './gitSetup'
 import type { FetchPreview, GitTracking } from './gitRemote'
 
@@ -44,7 +45,7 @@ export function previewTracking(): GitTracking {
   return {
     root, branch, headState, state, remotes: setup === 'noRemote' ? [] : ['origin', 'backup'],
     upstream: tracked ? 'origin/main' : null, upstreamRemote: tracked ? 'origin' : null,
-    ahead: state === 'tracking' ? 2 : null, behind: state === 'tracking' ? 3 : null,
+    ahead: state === 'tracking' ? (setup === 'advance' ? 0 : 2) : null, behind: state === 'tracking' ? 3 : null,
   }
 }
 
@@ -72,6 +73,38 @@ export const commits: HistoryCommit[] = [
   { oid: 'a303ae4b', parents: ['8646e0ce'], subject: '调整文件列表密度', author: '秦言', date: '2026-12-28T11:21:00+08:00' },
   { oid: '8646e0ce', parents: [], subject: '初始化主题变量', author: '林知', date: '2026-12-27T10:00:00+08:00' },
 ]
+
+/** 上游示例与本地历史分开保存，避免浏览历史时把上游独有提交展示在当前分支。 */
+export const incomingCommits: HistoryCommit[] = [
+  { oid: 'de1d335b', parents: ['8697f832'], subject: '调整文件行高', author: '林知', date: '2026-12-29T11:24:00+08:00' },
+  { oid: '8697f832', parents: ['5cc7f591'], subject: '整理工作台使用指南', author: '秦言', date: '2026-12-29T10:45:00+08:00' },
+  { oid: '5cc7f591', parents: [setup === 'advance' ? commits[0].oid : commits[2].oid], subject: '补充快捷键说明', author: '秦言', date: '2026-12-29T09:10:00+08:00' },
+]
+
+/** 演示中的两棵树包含修改、中文重命名与新增三种净变化。 */
+export const incomingFiles: HistoryFile[] = [
+  { path: 'src/theme.css', originalPath: null, status: 'M' },
+  { path: 'docs/工作台指南.md', originalPath: 'docs/使用指南.md', status: 'R' },
+  { path: 'docs/快捷键.md', originalPath: null, status: 'A' },
+]
+
+/** 显式演示场景可切换分叉和单向落后，但浏览器永远拿不到写入版本。 */
+export function previewAdvance(): AdvancePreview {
+  const { root, branch, upstream, ahead, behind } = previewTracking()
+  if (!upstream || ahead === null || behind === null) throw new Error('当前分支没有可比较的上游。')
+  return {
+    root, branch, upstream, ahead, behind, token: null,
+    comparison: { head: commits[0].oid, target: incomingCommits[0].oid, base: commits[ahead ? 2 : 0].oid, version: 'preview' },
+    blockedReason: ahead ? '分支已分叉，无法快进。请在终端核对两侧提交后处理。' : '浏览器演示只读，请在桌面应用中快进。',
+  }
+}
+
+/** 对照所选路径显示匹配的只读补丁，不调用桌面服务。 */
+export function incomingDiff(file: HistoryFile): GitDiff {
+  if (file.originalPath) return { kind: 'patch', content: 'similarity index 100%\nrename from ' + file.originalPath + '\nrename to ' + file.path }
+  if (file.status === 'A') return { kind: 'patch', content: '@@ -0,0 +1,2 @@\n+# 快捷键\n+按 Ctrl + Enter 提交暂存区。\n' }
+  return patch(true)
+}
 /** 模拟主分支与一个远端跟踪分支。 */
 export const refs: HistoryRefs = {
   head: commits[0].oid,
