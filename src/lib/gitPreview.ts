@@ -1,7 +1,8 @@
 /** 仅供开发服务器显式开启的只读预览，不访问磁盘，也不接受写入。 */
 import type { GitDiff, GitRepository } from './git'
 import type { HistoryCommit, HistoryFile, HistoryRefs } from './gitHistory'
-import type { AdvancePreview } from './gitAdvance'
+import type { AdvancePreview, IncomingComparison } from './gitAdvance'
+import type { PushPreview } from './gitPush'
 import type { GitDirectory, GitIdentity } from './gitSetup'
 import type { FetchPreview, GitTracking } from './gitRemote'
 
@@ -45,7 +46,8 @@ export function previewTracking(): GitTracking {
   return {
     root, branch, headState, state, remotes: setup === 'noRemote' ? [] : ['origin', 'backup'],
     upstream: tracked ? 'origin/main' : null, upstreamRemote: tracked ? 'origin' : null,
-    ahead: state === 'tracking' ? (setup === 'advance' ? 0 : 2) : null, behind: state === 'tracking' ? 3 : null,
+    ahead: state === 'tracking' ? (setup === 'advance' || setup === 'sync' ? 0 : 2) : null,
+    behind: state === 'tracking' ? (setup === 'push' || setup === 'sync' ? 0 : 3) : null,
   }
 }
 
@@ -88,15 +90,43 @@ export const incomingFiles: HistoryFile[] = [
   { path: 'docs/快捷键.md', originalPath: null, status: 'A' },
 ]
 
-/** 显式演示场景可切换分叉和单向落后，但浏览器永远拿不到写入版本。 */
+/** 显式演示场景可切换分叉、单向领先、单向落后和同步，但浏览器永远拿不到写入版本。 */
 export function previewAdvance(): AdvancePreview {
   const { root, branch, upstream, ahead, behind } = previewTracking()
   if (!upstream || ahead === null || behind === null) throw new Error('当前分支没有可比较的上游。')
+  /** 仅领先时，上游停在合并前的共同祖先。同步时两端都指向当前提交。 */
+  const base = commits[ahead ? 2 : 0].oid
   return {
     root, branch, upstream, ahead, behind, token: null,
-    comparison: { head: commits[0].oid, target: incomingCommits[0].oid, base: commits[ahead ? 2 : 0].oid, version: 'preview' },
-    blockedReason: ahead ? '分支已分叉，无法快进。请在终端核对两侧提交后处理。' : '浏览器演示只读，请在桌面应用中快进。',
+    comparison: { head: commits[0].oid, target: behind ? incomingCommits[0].oid : base, base, version: 'preview' },
+    blockedReason: !behind ? '没有待引入的上游提交。'
+      : ahead ? '分支已分叉，无法快进。请在终端核对两侧提交后处理。' : '浏览器演示只读，请在桌面应用中快进。',
   }
+}
+
+/** 使用相同的提交图反向比较。推送始终跟踪 origin，改选 backup 仅影响获取预检。 */
+export function previewPush(): PushPreview {
+  /** 沿用上游预览的两个固定端点和共同祖先，演示中也不会重新解析分支名。 */
+  const { comparison, ...view } = previewAdvance()
+  return {
+    ...view, remote: 'origin', destination: 'refs/heads/main', endpoint: previewFetch('origin').endpoint,
+    comparison: { head: comparison.target, target: comparison.head, base: comparison.base, version: 'preview-push' },
+    blockedReason: '浏览器演示只读，不会连接远端。',
+  }
+}
+
+/** 按比较版本选择同一方向的分页、文件和补丁。推送复用本地历史中的合并节点与两个父提交。 */
+export function previewChanges(comparison: IncomingComparison) {
+  /** 没有独有提交的方向既不列出其他历史，也不把对方的文件列为删除。 */
+  const { ahead, behind } = previewTracking()
+  if (comparison.version === 'preview-push') {
+    return {
+      /** 共同祖先及更早的提交不属于本地独有范围。 */ commits: commits.slice(0, ahead ?? 0),
+      /** 本地两个提交最终只修改同一个样式文件。 */ files: ahead ? [incomingFiles[0]] : [],
+      /** 整体差异从共同祖先开始，单次提交另由历史详情按父提交查询。 */ diff: () => patch(false),
+    }
+  }
+  return { commits: behind ? incomingCommits : [], files: behind ? incomingFiles : [], diff: incomingDiff }
 }
 
 /** 对照所选路径显示匹配的只读补丁，不调用桌面服务。 */

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ArrowDownToLine, Cloud, GitCompare, RefreshCw, X } from '@lucide/vue'
+import { ArrowDownToLine, Cloud, GitCompare, RefreshCw, Upload, X } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { previewGit, type GitRepository } from '@/lib/git'
 import type { useGitRemote } from '@/composables/useGitRemote'
@@ -13,7 +13,11 @@ const props = defineProps<{
   /** 与当前项目绑定的跟踪查询、预检和取消控制器。 */ state: ReturnType<typeof useGitRemote>
 }>()
 /** 外层负责刷新工作树和显示独立的上游比较，获取远端选择不影响当前分支的实际上游。 */
-const emit = defineEmits<{ refresh: []; advance: [] }>()
+const emit = defineEmits<{
+  /** 仓库检出信息已过期，需要连同工作树一起刷新。 */ refresh: []
+  /** 打开上游独有提交的本机比较。 */ advance: []
+  /** 打开本地独有提交的比较，不携带面板中所选的获取目标。 */ push: []
+}>()
 const {
   opened, tracking, selected, preview, checking, loading, error, problem, summary, label, fetching,
   cancelling, canConfirm, open, close, retry, choose, confirm, cancel,
@@ -22,6 +26,8 @@ const {
 const dismiss = ref<HTMLButtonElement>()
 /** 比较弹窗从临时面板进入。关闭时原按钮已卸载，将焦点交还给仍可见的顶栏触发器。 */
 const trigger = ref<HTMLButtonElement>()
+/** 从浮层进入比较弹窗时，由弹窗管理键盘焦点，防止退出动画把它抢回云按钮。 */
+let openingComparison = false
 
 /** 只向当前可见标签恢复焦点，避免后台标签或正在更新的仓库抢占键盘。 */
 function focusTrigger() {
@@ -39,8 +45,10 @@ const attention = computed(() => !!error.value || tracking.value?.state === 'gon
 
 /** 打开面板不会自动联网，关闭后仍允许从原项目返回执行中的任务。 */
 function toggle(value: boolean) {
-  if (value) open()
-  else close()
+  if (value) {
+    openingComparison = false
+    open()
+  } else close()
 }
 
 /** 下拉框只允许选择原生端识别出的远端名。 */
@@ -54,11 +62,18 @@ function refresh() {
   emit('refresh')
 }
 
-/** 关闭获取面板后在同一工作台打开离线比较。该入口不复用获取的连接预检或确认。 */
-function advance() {
+/** 本地分支也可作为上游，但它没有可推送的远端。无上游时沿用原有的获取操作。 */
+const hasRemoteUpstream = computed(() => !!tracking.value?.upstream && !!tracking.value.upstreamRemote
+  && tracking.value.upstreamRemote !== '.')
+
+/** 关闭获取面板后在同一工作台打开离线比较。仅传递方向，避免把获取的选择用于推送。 */
+function compare(direction: 'advance' | 'push') {
   if (!props.active || props.busy || fetching.value || loading.value || tracking.value?.state !== 'tracking') return
+  if (direction === 'push' && !hasRemoteUpstream.value) return
+  openingComparison = true
   close()
-  emit('advance')
+  if (direction === 'push') emit('push')
+  else emit('advance')
 }
 </script>
 
@@ -74,7 +89,7 @@ function advance() {
     </PopoverTrigger>
     <PopoverPortal>
       <PopoverContent as-child align="start" :side-offset="6" :collision-padding="8"
-        @open-auto-focus.prevent="nextTick(() => dismiss?.focus())" @close-auto-focus="!active && $event.preventDefault()">
+        @open-auto-focus.prevent="nextTick(() => dismiss?.focus())" @close-auto-focus="(!active || openingComparison) && $event.preventDefault()">
         <section class="remote-panel" aria-label="远端与上游详情">
           <header>
             <strong>远端与上游</strong>
@@ -96,10 +111,16 @@ function advance() {
               </dl>
               <p :class="{ attention }">{{ summary }}</p>
               <p v-if="tracking.upstreamRemote && tracking.upstreamRemote !== '.'" class="quiet">按本机已有引用计算，远端可能已有新提交。</p>
-              <button v-if="tracking.state === 'tracking'" class="btn xs compare-upstream" type="button"
-                :disabled="busy || loading || fetching" @click="advance">
-                <GitCompare class="ic ic-xs" />预览上游
-              </button>
+              <p v-else-if="tracking.state === 'tracking' && tracking.upstreamRemote === '.'" class="quiet">上游是本地分支，没有可推送的远端目标。</p>
+              <div v-if="tracking.state === 'tracking'" class="compare-actions">
+                <button class="btn xs compare-upstream" type="button" :disabled="busy || loading || fetching" @click="compare('advance')">
+                  <GitCompare class="ic ic-xs" />预览上游
+                </button>
+                <button v-if="hasRemoteUpstream" class="btn xs compare-push" type="button"
+                  :disabled="busy || loading || fetching" @click="compare('push')">
+                  <Upload class="ic ic-xs" />预览推送
+                </button>
+              </div>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>在终端中添加远端后，可在这里重新读取。</p>
@@ -159,7 +180,7 @@ function advance() {
 .remote-panel footer { justify-content: flex-end; background: var(--island-alt); border-top: 1px solid var(--line); }
 .remote-status, .remote-target, .remote-message { display: grid; gap: 6px; padding: 10px 11px; border-top: 1px solid var(--line); }
 .remote-message { justify-items: start; }
-.compare-upstream { justify-self: start; }
+.compare-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 .remote-panel p, .remote-panel dl, .remote-panel dd { margin: 0; }
 .remote-panel dl, .remote-panel label { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 7px; }
 .remote-panel label { align-items: center; }

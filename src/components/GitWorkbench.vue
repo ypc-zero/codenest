@@ -34,7 +34,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, switchBranch, select, toggleStaged, commit, dispose,
+  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -53,7 +53,7 @@ const remoteState = useGitRemote({
 })
 /** 比较当前分支自己的上游，与用户在获取面板选择的远端相互独立。 */
 const advanceState = useGitAdvance({
-  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward,
+  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, pushCurrent,
 })
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
@@ -241,7 +241,7 @@ onUnmounted(() => {
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
-          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" />
+          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
@@ -267,7 +267,9 @@ onUnmounted(() => {
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
-    <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
+    <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
+    <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
+      :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
     <div v-if="repository && (firstCommit || (stagedCount && currentView === 'changes'))" class="identity-row">
       <template v-if="firstCommit">
@@ -406,6 +408,7 @@ onUnmounted(() => {
 .empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
 .write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .write-result[role='alert'] { color: var(--danger-ink); background: var(--danger-bg); }
+.write-result.warning { color: var(--warn-ink); background: var(--warn-bg); }
 .write-result button { margin-left:8px; }
 .identity-row { display:flex; align-items:center; flex-wrap:wrap; gap:4px 9px; padding:4px 11px; border-bottom:1px solid var(--line); background:var(--island-alt); font-size:11.7px; color:var(--ink-2); }
 .identity-row strong { color:var(--ink); font-weight:600; }

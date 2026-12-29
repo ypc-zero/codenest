@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
-import { ArrowRight, FastForward, GitCompare, RefreshCw, X } from '@lucide/vue'
+import { ArrowRight, FastForward, GitCompare, RefreshCw, Upload, X } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import type { useGitAdvance } from '@/composables/useGitAdvance'
 import type { HistoryFile } from '@/lib/gitHistory'
@@ -11,11 +11,23 @@ const props = defineProps<{ state: ReturnType<typeof useGitAdvance>; busy: boole
 /** 弹窗由临时浮层打开，完成退出动画后交给父级恢复到长期存在的顶栏按钮。 */
 const emit = defineEmits<{ restoreFocus: [] }>()
 const {
-  opened, checking, confirming, applying, preview, problem, commits, hasMore, paging, pageError,
-  net, files, listing, listError, commit, canAdvance, inspect, more, listFiles, showFile, review, back, confirm, close,
+  opened, checking, confirming, applying, preview, outgoing, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
+  net, files, listing, listError, commit, canConfirm, inspect, more, listFiles, showFile, review, back, confirm, close,
+  pushBlock, cancelling, cancelProblem, cancelPush,
 } = props.state
 const { selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
   clearCommit, clearFile, selectCommit } = commit
+
+/** 两个预览沿用同一比较视图。标题和读屏提示精确说明正在查看哪一侧的历史。 */
+const title = computed(() => outgoing.value ? '推送预览' : '上游预览')
+/** 二次确认直接命名即将执行的操作，便于键盘和读屏用户辨认。 */
+const confirmTitle = computed(() => outgoing.value ? '确认推送' : '确认快进')
+/** 本地领先与上游领先使用不同的列表标签，实际比较范围始终取原生端的 base 与 target。 */
+const side = computed(() => outgoing.value ? '本地' : '上游')
+/** 推送时准备交付的本地 HEAD 是比较终点，不能显示成本机记录的上游提交。 */
+const localOid = computed(() => outgoing.value ? preview.value?.comparison.target : preview.value?.comparison.head)
+/** 预览只反映最近一次获取后的本机记录，不向用户暗示已联网核对。 */
+const upstreamOid = computed(() => outgoing.value ? preview.value?.comparison.head : preview.value?.comparison.target)
 
 /** 仅将第一批文件放进文档，后续由用户展开；切换提交和父提交时回到第一批。 */
 const batch = 80
@@ -27,10 +39,20 @@ const base = computed(() => selected.value ? parent.value : preview.value?.compa
 const target = computed(() => selected.value?.oid ?? preview.value?.comparison.target)
 /** 默认展示全量比较。无法唯一确定共同祖先时只能按提交阅读。 */
 const unavailable = computed(() => !selected.value && !preview.value?.comparison.base)
-/** 用户在任意单次提交均可进入快进确认，确认页始终列出整批范围和总数。 */
+/** 预览先聚焦关闭按钮，避免打开面板时连续回车触发操作。 */
 const dismiss = ref<HTMLButtonElement>()
+/** 进入确认时先聚焦安全的返回操作。 */
 const cancelReview = ref<HTMLButtonElement>()
+/** 撤销确认回到原预览入口，继续阅读相同的文件与提交。 */
 const enterReview = ref<HTMLButtonElement>()
+/** 写入时将焦点移至状态文本，避免重复按回车意外发起取消。 */
+const progress = ref<HTMLElement>()
+/** 取消请求无法证明远端未写入，原任务返回前始终保留风险提示。 */
+const applyingText = computed(() => {
+  if (!outgoing.value) return '正在复核并快进…'
+  if (cancelProblem.value) return cancelProblem.value + '远端可能已更新。'
+  return cancelling.value ? '已申请取消，远端可能已更新。正在等待推送结束…' : '正在推送。取消仅发送请求，远端可能已更新。'
+})
 /** 单字符状态使用工作台语义。目录与重命名两端都以纯文本显示。 */
 const names: Record<string, string> = { A: '新增', M: '修改', D: '删除', R: '重命名', C: '复制', T: '类型变更' }
 
@@ -51,36 +73,61 @@ function escape(event: KeyboardEvent) {
   if (!event.isComposing && confirming.value) back()
 }
 
+/** 确认、过期、失败和返回会替换弹窗内容，渲染后只在当前仍打开的面板内移动焦点。 */
+async function focusPanel() {
+  await nextTick()
+  if (!opened.value) return
+  /** 失效或拒绝时，确认入口已移除，回到可用的关闭按钮。 */
+  const control = applying.value ? progress.value : confirming.value ? cancelReview.value : enterReview.value ?? dismiss.value
+  control?.focus({ preventScroll: true })
+}
+
 watch(files, () => { limit.value = batch })
-watch(confirming, value => {
-  // 将焦点放在返回按钮，用户连续按回车不能直接确认写入。
-  void nextTick(() => (value ? cancelReview : enterReview).value?.focus({ preventScroll: true }))
-})
+watch([confirming, applying, cancelling, problem], focusPanel)
 </script>
 
 <template>
   <Dialog :open="opened" @update:open="!$event && close()">
-    <DialogContent class="advance-dialog" :class="{ compact: confirming || !preview || !preview.behind }"
-      :show-close-button="false" @escape-key-down="escape" @open-auto-focus.prevent="nextTick(() => dismiss?.focus())"
+    <DialogContent class="advance-dialog" :class="{ compact: confirming || !total, 'push-dialog': outgoing }"
+      :show-close-button="false" @escape-key-down="escape"
+      @open-auto-focus.prevent="applying ? focusPanel() : nextTick(() => dismiss?.focus())"
       @close-auto-focus.prevent="emit('restoreFocus')"
       @interact-outside="(applying || confirming) && $event.preventDefault()">
       <header class="advance-header">
-        <GitCompare class="ic" />
-        <DialogTitle class="title">{{ confirming ? '确认快进' : '上游预览' }}</DialogTitle>
+        <Upload v-if="outgoing" class="ic" />
+        <GitCompare v-else class="ic" />
+        <DialogTitle class="title">{{ confirming ? confirmTitle : title }}</DialogTitle>
         <span class="tag outline">本地记录</span>
         <button v-if="!confirming" type="button" class="btn ghost xs refresh" :disabled="checking || busy" @click="inspect(true)">
           <RefreshCw class="ic ic-xs" :class="{ 'animate-spin': checking }" />重新预览
         </button>
-        <button ref="dismiss" class="btn ghost xs icon" type="button" aria-label="关闭上游预览" :disabled="applying" @click="close">
+        <button ref="dismiss" class="btn ghost xs icon" type="button" :aria-label="'关闭' + title" :disabled="applying" @click="close">
           <X class="ic ic-sm" />
         </button>
       </header>
-      <DialogDescription class="sr-only">查看本地已有的上游提交和文件变化。只有再次确认才会更新分支和工作树。</DialogDescription>
+      <DialogDescription class="sr-only">
+        {{ outgoing ? '核对本地独有的提交和文件变化。确认推送后才会连接远端。' : '查看本地已有的上游提交和文件变化。只有再次确认才会更新分支和工作树。' }}
+      </DialogDescription>
 
       <p v-if="problem" class="notice error" role="alert">{{ problem }}</p>
-      <p v-else-if="!preview" class="notice" role="status">正在核对上游和工作区…</p>
+      <p v-else-if="!preview" class="notice" role="status">{{ outgoing ? '正在核对推送目标和本地提交…' : '正在核对上游和工作区…' }}</p>
       <template v-else-if="confirming">
-        <section class="confirm-scope">
+        <section v-if="pushPreview" class="confirm-scope">
+          <p>将本地分支 <bdi class="mono">{{ pushPreview.branch }}</bdi> 的 <strong>{{ total }}</strong> 个提交
+            推送到 <bdi class="mono">{{ pushPreview.upstream }}</bdi>，净变化涉及 <strong>{{ net?.length }}</strong> 个文件。</p>
+          <dl>
+            <dt>工作树</dt><dd class="mono" dir="ltr">{{ pushPreview.root }}</dd>
+            <dt>本地分支</dt><dd class="mono"><bdi>{{ pushPreview.branch }}</bdi></dd>
+            <dt>远端</dt><dd class="mono"><bdi>{{ pushPreview.remote }}</bdi></dd>
+            <dt>主机或仓库</dt><dd><bdi>{{ pushPreview.endpoint }}</bdi></dd>
+            <dt>目标引用</dt><dd class="mono"><bdi>{{ pushPreview.destination }}</bdi></dd>
+            <dt>上游提交</dt><dd class="mono">{{ pushPreview.comparison.head }}</dd>
+            <dt>本地 HEAD</dt><dd class="mono">{{ pushPreview.comparison.target }}</dd>
+          </dl>
+          <p class="muted">仅推送上游提交之后、截至本地 HEAD 的提交历史，不包含暂存区和工作区中未提交的内容。
+            上游提交取自本机记录，远端可能已有更新。本次不会强制推送。</p>
+        </section>
+        <section v-else class="confirm-scope">
           <p>将 <bdi class="mono">{{ preview.branch }}</bdi> 快进到 <bdi class="mono">{{ preview.upstream }}</bdi>
             已获取的提交。共引入 <strong>{{ preview.behind }}</strong> 个提交，更新 <strong>{{ net?.length }}</strong> 个文件。</p>
           <dl>
@@ -90,11 +137,14 @@ watch(confirming, value => {
           </dl>
           <p class="muted">仅更新这个工作树、索引和当前分支。不会再次获取、创建合并提交或自动搁置改动。Git 会运行已配置的本地钩子。</p>
         </section>
-        <footer>
-          <span v-if="applying" role="status">正在复核并快进…</span>
-          <button ref="cancelReview" type="button" class="btn" :disabled="applying" @click="back">返回预览</button>
-          <button type="button" class="btn primary" :disabled="!canAdvance" @click="confirm">
-            <FastForward class="ic ic-sm" />{{ applying ? '快进中…' : '确认快进' }}
+        <footer :class="{ 'push-actions': outgoing }">
+          <span v-if="applying" ref="progress" tabindex="-1" :role="cancelProblem ? 'alert' : 'status'"
+            :class="{ warning: outgoing }">{{ applyingText }}</span>
+          <button v-if="outgoing && applying" type="button" class="btn" :disabled="cancelling" @click="cancelPush">取消推送</button>
+          <button v-else ref="cancelReview" type="button" class="btn" :disabled="applying" @click="back">返回预览</button>
+          <button type="button" class="btn primary" :disabled="!canConfirm" @click="confirm">
+            <Upload v-if="outgoing" class="ic ic-sm" />
+            <FastForward v-else class="ic ic-sm" />{{ applying ? (outgoing ? '推送中…' : '快进中…') : confirmTitle }}
           </button>
         </footer>
       </template>
@@ -102,20 +152,25 @@ watch(confirming, value => {
         <div class="ends">
           <span>当前</span>
           <bdi class="mono" :title="preview.branch">{{ preview.branch }}</bdi>
-          <code :title="preview.comparison.head">{{ preview.comparison.head.slice(0, 8) }}</code>
+          <code :title="localOid">{{ localOid?.slice(0, 8) }}</code>
           <ArrowRight class="ic ic-xs" />
           <span>上游</span>
           <bdi class="mono" :title="preview.upstream">{{ preview.upstream }}</bdi>
-          <code :title="preview.comparison.target">{{ preview.comparison.target.slice(0, 8) }}</code>
+          <code :title="upstreamOid">{{ upstreamOid?.slice(0, 8) }}</code>
           <span class="counts tab-num">领先 {{ preview.ahead }} · 落后 {{ preview.behind }}</span>
         </div>
-        <div v-if="preview.behind" class="comparison">
-          <section class="commits" aria-label="上游独有提交">
+        <section v-if="pushPreview" class="push-target" aria-label="推送目标">
+          <p>推送至 <bdi class="mono">{{ pushPreview.remote }}</bdi> · <bdi>{{ pushPreview.endpoint }}</bdi> ·
+            <bdi class="mono">{{ pushPreview.destination }}</bdi></p>
+          <p role="status">{{ pushSummary }}</p>
+        </section>
+        <div v-if="total" class="comparison">
+          <section class="commits" :aria-label="side + '独有提交'">
             <button class="summary" :aria-pressed="!selected" type="button" @click="clearCommit">
               <GitCompare class="ic ic-sm" />全部变化
               <span v-if="net" class="tab-num">{{ net.length }} 个文件</span>
             </button>
-            <h3>上游提交 <span class="tab-num">{{ preview.behind }}</span></h3>
+            <h3>{{ side }}提交 <span class="tab-num">{{ total }}</span></h3>
             <div class="commit-list">
               <button v-for="item in commits" :key="item.oid" class="incoming" type="button" :aria-pressed="selected === item"
                 :title="item.subject + '\n' + item.oid" @click="selectCommit(item)">
@@ -130,9 +185,9 @@ watch(confirming, value => {
               </button>
             </div>
           </section>
-          <section class="changes" aria-label="上游文件变化">
+          <section class="changes" :aria-label="side + '文件变化'">
             <div class="range">
-              <strong>{{ selected ? '本次提交' : preview.ahead ? '从共同祖先比较' : '全部文件变化' }}</strong>
+              <strong>{{ selected ? '本次提交' : preview.ahead && preview.behind ? '从共同祖先比较' : '全部文件变化' }}</strong>
               <code v-if="!unavailable" :title="(base || '空树') + ' → ' + target">
                 {{ base?.slice(0, 8) || '空树' }} → {{ target?.slice(0, 8) }}
               </code>
@@ -142,7 +197,7 @@ watch(confirming, value => {
               </select>
             </div>
             <p v-if="detail" class="description">{{ detail.message }}</p>
-            <p v-if="unavailable" class="notice" role="status">没有唯一的共同祖先。选择一条上游提交即可查看它的文件变化。</p>
+            <p v-if="unavailable" class="notice" role="status">没有唯一的共同祖先。选择一条{{ side }}提交即可查看它的文件变化。</p>
             <p v-else-if="readingFiles" class="notice" role="status">正在读取文件清单…</p>
             <div v-else-if="fileProblem" class="notice error" role="alert">
               {{ fileProblem }} <button class="btn xs" type="button" @click="retryFiles">重新读取</button>
@@ -160,7 +215,7 @@ watch(confirming, value => {
                   再显示 {{ Math.min(batch, files.length - limit) }} 个文件
                 </button>
               </div>
-              <section v-if="file" class="patch" aria-label="上游文件差异">
+              <section v-if="file" class="patch" :aria-label="side + '文件差异'">
                 <header class="diff-hd">
                   <bdi class="mono" :title="pathLabel(file)">{{ pathLabel(file) }}</bdi>
                   <button type="button" class="btn ghost xs icon" aria-label="收起文件差异" @click="clearFile"><X class="ic ic-xs" /></button>
@@ -176,12 +231,14 @@ watch(confirming, value => {
           </section>
         </div>
         <footer>
-          <span v-if="preview.blockedReason" :class="{ warning: preview.behind }" role="status">{{ preview.blockedReason }}</span>
-          <span v-else-if="listError || pageError" class="warning">请先重新读取完整的上游预览。</span>
+          <span v-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
+          <span v-else-if="listError || pageError || (outgoing && (detailError || diffError))" class="warning">请先重新读取完整的{{ title }}。</span>
+          <span v-else-if="outgoing">仅比较本机记录，远端可能已有新提交。</span>
           <span v-else>仅比较本机记录。确认后将快进整个分支。</span>
           <button class="btn" type="button" @click="close">关闭</button>
-          <button v-if="preview.token" ref="enterReview" type="button" class="btn primary" :disabled="!canAdvance" @click="review">
-            <FastForward class="ic ic-sm" />快进当前分支…
+          <button v-if="outgoing || preview.token" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
+            <Upload v-if="outgoing" class="ic ic-sm" />
+            <FastForward v-else class="ic ic-sm" />{{ outgoing ? '推送当前分支…' : '快进当前分支…' }}
           </button>
         </footer>
       </template>
@@ -207,6 +264,9 @@ watch(confirming, value => {
 .ends bdi { color: var(--ink); font-weight: 600; max-width: 26%; }
 .ends code, .range code { font-size: 11.6px; color: var(--ink-2); }
 .counts { margin-left: auto; white-space: nowrap; }
+.push-target { flex: none; max-height: 6lh; overflow: auto; padding: 0 15px 9px; user-select: text; overflow-wrap: anywhere; }
+.push-target p { margin: 0; }
+.push-target p + p { color: var(--ink-2); margin-top: 2px; }
 .comparison { display: grid; grid-template-columns: min(34%, 310px) minmax(0, 1fr); min-height: 0; flex: 1; border-top: 1px solid var(--line); }
 .commits, .changes, .patch { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .commits { border-right: 1px solid var(--line); padding: 6px; }
@@ -240,20 +300,34 @@ watch(confirming, value => {
 .diff-hd bdi { user-select: text; }
 .hint { padding: 4px 14px; color: var(--ink-2); font-size: 11.5px; }
 .notice, .confirm-scope { margin: 0; padding: 18px; overflow-wrap: anywhere; user-select: text; overflow: auto; }
-.confirm-scope { display: grid; gap: 14px; font-size: 13px; }
+.confirm-scope { display: grid; gap: 14px; min-height: 0; font-size: 13px; }
 .confirm-scope dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 14px; background: var(--island-alt); padding: 12px; font-size: 12px; }
+.confirm-scope dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .confirm-scope dt, footer span { color: var(--ink-2); }
 footer { padding: 9px 14px; justify-content: end; background: var(--island-alt); border-top: 1px solid var(--line); }
 footer span { user-select: text; overflow: auto; overflow-wrap: anywhere; max-height: 5lh; }
 footer .warning { color: var(--warn-ink); }
 footer button { flex: none; }
+.push-actions .primary { min-width: 90px; }
+@media (max-height: 570px), (max-width: 640px) {
+  /* 小屏预览整体滚动，确认页单独滚动目标详情，始终露出操作按钮与取消状态。 */
+  :global(.advance-dialog:not(.compact)[data-slot="dialog-content"]) { overflow-y: auto; }
+  .comparison { min-height: 270px; }
+}
 @media (max-width: 640px) {
-  .comparison { grid-template-columns: minmax(0, 1fr); grid-template-rows: 36% minmax(0, 1fr); }
+  .comparison { grid-template-columns: minmax(0, 1fr); grid-template-rows: 36% minmax(0, 1fr); min-height: 400px; }
   .commits { border: 0; border-bottom: 1px solid var(--line); }
   .commits h3 { margin-top: 4px; }
   .counts { margin-left: 0; }
   footer { flex-wrap: wrap; }
   footer span { width: 100%; }
+}
+@media (max-width: 420px) {
+  .advance-header .tag, .kind { display: none; }
+  .advance-header .title { margin-right: auto; }
+  .confirm-scope { padding: 12px; gap: 10px; }
+  .confirm-scope dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .confirm-scope dt:not(:first-child) { margin-top: 5px; }
 }
 @media (min-width: 641px) and (max-width: 748px) {
   .incoming time { display: none; }

@@ -3,6 +3,7 @@ import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type Git
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
+import { pushGitCurrent, type PushRequest } from '@/lib/gitPush'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 import {
   initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
@@ -18,12 +19,19 @@ const writingRoots = reactive(new Set<string>())
 /** 只记录最后一次完成的写入，不保留组件实例。不同工作树可能共享分支引用。 */
 const finishedWrite = shallowRef<{ owner: symbol; root: string; kind: WriteKind; refsChanged: boolean }>()
 /** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
-const unreadWriteErrors = new Map<string, string>()
+const unreadWriteFeedback = new Map<string, WriteFeedback>()
 /** 每次原生查询发出时分配跨标签序号，避免旧读回改写同一工作树的新标签摘要。 */
 let querySequence = 0
 
-/** 获取只更新跟踪引用，快进还会更新当前工作树。二者都要通知关联工作树复核历史。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance'
+/** 获取和推送可能更新跟踪引用，快进还会更新工作树。三者均与同一工作树的其他写入互斥。 */
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance' | 'push'
+
+/** 工作台写入结果。推送已成功但跟踪未同步时显示警告，避免将其误解为需要重试的失败。 */
+interface WriteFeedback {
+  /** 直接呈现的中文结果，拒绝时保留原生命令的完整原因。 */ text: string
+  /** 失败或现有本地操作需要人工恢复时使用错误提示。 */ error: boolean
+  /** 推送已经成功、仍需核对跟踪信息时使用单独的警告色。 */ warning?: boolean
+}
 
 /** 只用于筛选 Windows 目录刷新通知。尾部分隔符保证“项目二”不会被当作“项目”的子目录。 */
 function directoryPrefix(path: string) {
@@ -62,7 +70,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   const writing = ref<WriteKind | null>(null)
   /** 别的项目正在修改同一工作树时，不使用旧内容发起新的写入。 */
   const peerWriting = computed(() => !writing.value && writingRoots.has(repository.value?.root ?? directory.value?.path ?? ''))
-  const feedback = ref<{ text: string; error: boolean } | null>(null)
+  const feedback = ref<WriteFeedback | null>(null)
   /** 提交后或写入被拒后，已访问的历史页应丢弃旧引用快照。 */
   const historyRevision = ref(0)
   /** 一个文件同时存在两层改动时，只统计确实展示在已暂存分组里的那一项。 */
@@ -112,10 +120,10 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
         if (request !== repositoryRequest) return
         refreshHistory = true
       }
-      const unread = unreadWriteErrors.get(key)
+      const unread = unreadWriteFeedback.get(key)
       if (unread !== undefined) {
-        feedback.value = { text: unread, error: true }
-        unreadWriteErrors.delete(key)
+        feedback.value = unread
+        unreadWriteFeedback.delete(key)
       }
       let result: GitRepository
       let sequence: number
@@ -148,7 +156,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       const cachedPatch = background && selection?.layer === 'staged' && result.writeToken
         && result.writeToken === repository.value?.writeToken && diff.value?.kind === 'patch' ? diff.value : null
       if (background) {
-        if (!feedback.value?.error && repository.value?.writeToken !== result.writeToken) feedback.value = null
+        if (!feedback.value?.error && !feedback.value?.warning && repository.value?.writeToken !== result.writeToken) feedback.value = null
         clearRepository()
       }
       directory.value = null
@@ -230,13 +238,16 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     const pending = Promise.resolve().then(run)
     pendingWrites.set(key, pending)
     let attention = false
+    /** 推送成功时才可能有跟踪警告。拒绝或取消不能被标成成功。 */
+    let trackingWarning = false
     let result = success
     try {
       const warning = await pending
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        result = warning
+        trackingWarning = kind === 'push'
+        result = trackingWarning ? '推送成功，请核对跟踪状态。' + warning : warning
       }
       if (kind === 'commit' && drafts.get(key) === submitted) drafts.delete(key)
     } catch (error) {
@@ -246,17 +257,20 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       pendingWrites.delete(key)
       writingRoots.delete(root)
     }
-    // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
-    if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
-    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || kind === 'fetch' || kind === 'advance' || attention
+    /** 先保存提示及其状态，再通知可能已重新打开的同一项目，不能把跟踪警告改成失败。 */
+    const outcome: WriteFeedback = trackingWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
+    if (version !== contextVersion && attention) unreadWriteFeedback.set(key, outcome)
+    /** 网络操作可能已经更新跟踪引用，即使返回失败或取消也只重新读取本机状态。 */
+    const trackingOnly = kind === 'fetch' || kind === 'push'
+    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly || kind === 'advance' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
-    feedback.value = { text: result, error: attention }
-    // 获取无论成败都走后台读回，保留当前文件，并在读取结束时统一刷新历史一次。
-    if (refsChanged && kind !== 'fetch') historyRevision.value++
+    feedback.value = outcome
+    // 获取和推送均保留当前文件与改动层，后台读回结束时统一刷新跟踪状态和历史一次。
+    if (refsChanged && !trackingOnly) historyRevision.value++
     // 身份保存自带配置读回，成功时无需丢弃暂存区和当前补丁。初始化无论成败都重新识别目录。
     if (kind !== 'identity' || attention) {
-      await reload(selected.value, !attention && !!change && selected.value?.path === change.path, kind === 'fetch')
+      await reload(selected.value, !attention && !!change && selected.value?.path === change.path, trackingOnly)
     }
     if (version === contextVersion) writing.value = null
     return version === contextVersion && !attention
@@ -305,26 +319,48 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (!done) throw new Error(feedback.value?.text || '未完成获取，请刷新后核对。')
   }
 
-  /** 显式快进共享工作树写入互斥。即使钩子给出警告，已经抵达目标也要结束确认并保留提示。 */
-  async function fastForward(request: AdvanceRequest) {
+  /** 两种方向共用写入互斥和项目归属核对。原生端成功附带的警告留在工作台，不能提示再次提交同一操作。 */
+  async function applyPreview(kind: 'advance' | 'push', request: AdvanceRequest | PushRequest,
+    run: (id: string) => Promise<string | null>, success: string) {
+    /** 核验确认时仍处于前台普通分支，拒绝替换为刷新的工作树版本。 */
     const repo = repository.value
     if ((isVisible && !isVisible()) || repo?.headState !== 'branch' || !request.expected
-      || request.expected !== repo.writeToken || !request.token || !request.target) {
+      || request.expected !== repo.writeToken || !request.token?.trim()) {
       throw new Error('当前分支或上游已变化，请重新预览。')
     }
+    /** 项目标识与本次操作一起固定，异步写入不能指向后来选中的仓库。 */
     const id = projectId
+    /** 同一项目调整路径时也要停止向原视图交付结果。 */
     const version = contextVersion
     if (repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(contextKey.value)) {
       throw new Error('工作树正在更新，请稍后重试。')
     }
-    let reached = false
-    await write('advance', async () => {
-      const warning = await fastForwardGit(id, request)
-      reached = true
+    /** 已成功的推送或快进遇到后续警告时仍应退出确认，不能自动重试。 */
+    let completed = false
+    await write(kind, async () => {
+      /** 只有命令正常返回才视为成功，拒绝时原样保留远端结果不明等提示。 */
+      const warning = await run(id)
+      completed = true
       return warning
-    }, '已将“' + repo.branch + '”快进到 ' + request.target.slice(0, 8) + '。')
-    if (version !== contextVersion) throw new Error('项目已变化，请在原项目核对快进结果。')
-    if (!reached) throw new Error(feedback.value?.text || '快进未完成，请刷新后重新预览。')
+    }, success)
+    /** 回到原项目核对结果时，明确区分本地快进和已经发出的远端推送。 */
+    const label = kind === 'push' ? '推送' : '快进'
+    if (version !== contextVersion) throw new Error('项目已变化，请在原项目核对' + label + '结果。')
+    if (!completed) throw new Error(feedback.value?.text || label + '未完成，请刷新后重新预览。')
+  }
+
+  /** 快进的目标摘要仅用于反馈，实际目标仍由桌面端从预览令牌核实。 */
+  async function fastForward(request: AdvanceRequest) {
+    if (!request.target) throw new Error('当前分支或上游已变化，请重新预览。')
+    await applyPreview('advance', request, id => fastForwardGit(id, request),
+      '已将“' + repository.value?.branch + '”快进到 ' + request.target.slice(0, 8) + '。')
+  }
+
+  /** 只推送当前分支。跟踪状态需要核对时明确说明推送已成功，拒绝时保留原生命令的完整提示。 */
+  async function pushCurrent(request: PushRequest) {
+    if (!request.operationId) throw new Error('缺少本次推送标识，请重新预览。')
+    await applyPreview('push', request, id => pushGitCurrent(id, request),
+      '已将“' + repository.value?.branch + '”推送到跟踪的远端分支。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -385,6 +421,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, switchBranch, select, toggleStaged, commit, dispose,
+    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, switchBranch, select, toggleStaged, commit, dispose,
   }
 }
