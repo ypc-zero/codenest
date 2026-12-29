@@ -63,7 +63,7 @@ pub(super) fn validate_folder(name: &str) -> Result<(), String> {
 }
 
 /// 检查已转为小写的文本中是否存在常见令牌前缀。主机、SSH 用户、解码后的路径和目录推荐值共用。
-fn token_marker(lower: &str) -> bool {
+pub(super) fn token_marker(lower: &str) -> bool {
     [
         "ghp_",
         "gho_",

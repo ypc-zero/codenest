@@ -23,9 +23,11 @@ use std::{
 static VERSIONS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 /// 只开放可直接用于配置节名、引用路径和命令参数的单级名称。
 const NAME: &str =
-    "请输入单级远端名称，使用中文、英文字母或数字开头，可包含短横线和下划线，请避开保留名。";
+    "请输入单级远端名称，可用中英文、数字、点号、下划线和横线。请避开保留名和连续点号。";
 /// 地址检查不向调用方透传用户名、路径、凭据或解析器诊断。
-const ADDRESS: &str = "请使用不含凭据的 HTTP、HTTPS、SSH 地址或其他本机仓库的绝对路径。";
+const ADDRESS: &str = "请检查 HTTP、HTTPS 或 SSH 仓库地址，移除凭据、查询和片段。";
+/// 同仓库回指、普通目录和失效路径都不适合作为本机远端，建议中不附带实际路径。
+const LOCAL: &str = "请选择其他本机仓库的工作树根目录或裸仓库绝对目录，不能指向当前仓库。";
 /// 已有配置会改变实际连接目标，不能让预览和将来的获取、推送指向不同仓库。
 const REWRITE: &str = "Git 配置会重写此地址或启用其他配置，请核对后改用最终地址。";
 /// 残缺配置、跟踪引用和远端组同样占用名称，不能只看可用远端列表。
@@ -95,11 +97,14 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
     let upper = name.to_ascii_uppercase();
     if clone_source::validate_folder(name).is_err()
-        || name.starts_with(['-', '_'])
-        || contains_credential(name)
+        || name.starts_with(['-', '.'])
+        || name.contains("..")
+        || upper.ends_with(".LOCK")
+        || !name.chars().any(char::is_alphanumeric)
+        || clone_source::token_marker(&name.to_ascii_lowercase())
         || !name.chars().all(|c| {
             c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+                || matches!(c, '-' | '_' | '.' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
         })
         || matches!(
             upper.as_str(),
@@ -118,49 +123,6 @@ fn validate_name(name: &str) -> Result<(), String> {
         return Err(NAME.into());
     }
     Ok(())
-}
-
-/// 克隆解析器已检查授权部分和转义语法。额外检查误贴在远端名或网络路径中的
-/// 常见令牌前缀及明文凭据字段，只为检查解码一次，保存时仍使用原始地址。
-fn contains_credential(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    let mut decoded = String::new();
-    while let Some(byte) = bytes.next() {
-        let byte = if byte == b'%' {
-            let mut digit = || bytes.next().and_then(|c| char::from(c).to_digit(16));
-            let (Some(high), Some(low)) = (digit(), digit()) else {
-                return true;
-            };
-            (high * 16 + low) as u8
-        } else {
-            byte
-        };
-        decoded.push(char::from(byte.to_ascii_lowercase()));
-    }
-    [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "ghr_",
-        "github_pat_",
-        "glpat-",
-        "gldt-",
-        "glrt-",
-        "sk-proj-",
-        "xoxb-",
-        "xoxp-",
-        "token=",
-        "password=",
-        "passwd=",
-        "secret=",
-        "apikey=",
-        "api_key=",
-        "api-key=",
-        "bearer ",
-    ]
-    .iter()
-    .any(|marker| decoded.contains(marker))
 }
 
 /// 名称大小写不同或已有多级远端占用同一首段时，后续跟踪引用会共用目录。
@@ -414,17 +376,18 @@ impl Addition<'_> {
         Ok(())
     }
 
-    /// 本机目录身份也绑定在确认版本中。只查询当前仓库登记的各工作树，不在来源执行 Git。
-    /// Windows 上使用相同的斜杠和大小写比较，拒绝回指任一工作树或公共管理目录。
+    /// 只读核实本机来源是另一个完整仓库的根目录。关联工作树或管理目录别名也不能回指自身。
     fn check_local(
         &self,
         location: &Location,
         local: &Path,
         version: &mut impl Hasher,
     ) -> Result<(), String> {
-        clone_stage::identity(local)
-            .map_err(|_| ADDRESS)?
-            .hash(version);
+        let source = super::clone::local_identity(local).map_err(|_| LOCAL)?;
+        if source.common_id == clone_stage::identity(&location.common).map_err(|_| CONFIG)? {
+            return Err(LOCAL.into());
+        }
+        source.hash(version);
         let key = |path: &Path| {
             if cfg!(windows) {
                 PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
@@ -444,7 +407,7 @@ impl Addition<'_> {
                 .filter_map(|entry| entry.strip_prefix("worktree "))
                 .any(|root| local == key(Path::new(root)))
         {
-            return Err(ADDRESS.into());
+            return Err(LOCAL.into());
         }
         worktrees.hash(version);
         Ok(())
@@ -477,7 +440,13 @@ impl Addition<'_> {
         if self.address.len() > super::PREVIEW_LIMIT {
             return Err(ADDRESS.into());
         }
-        let source = clone_source::parse(self.address).map_err(|_| ADDRESS)?;
+        let source = clone_source::parse(self.address).map_err(|_| {
+            if Path::new(self.address).is_absolute() {
+                LOCAL
+            } else {
+                ADDRESS
+            }
+        })?;
         let mut version = VERSIONS.build_hasher();
         (
             self.project,
@@ -489,8 +458,6 @@ impl Addition<'_> {
             .hash(&mut version);
         if let Some(local) = &source.local {
             self.check_local(location, local, &mut version)?;
-        } else if contains_credential(self.address) {
-            return Err(ADDRESS.into());
         }
         self.check_settings(location, &source, phase, &mut version)?;
         self.check_refs(location, &mut version)?;

@@ -101,6 +101,104 @@ fn clone_local_repository_is_independent_and_only_copies_committed_files() {
     parent.git(&["-C", output, "fsck", "--full"]);
 }
 
+/// 两个项目通过空裸仓协作。每一步重取工作台版本，防止单项测试漏掉跨功能的状态不兼容。
+/// 发布端使用含中文和点号的自定义远端，克隆端从异名分支跟踪 main。传输只允许访问本次临时目录。
+#[test]
+fn add_remote_and_publish_then_clone_link_push_and_advance() {
+    let author = local_write_tests::writable_fixture();
+    let bare = Fixture::new();
+    bare.git(&["init", "--bare", "--template=", "-b", "main"]);
+    let parent = Fixture::new();
+    let input = request(&bare, &parent);
+    let root = &author.0;
+    let remote = "_协作.1";
+    let file = "协作说明.txt";
+
+    // 首次提交前只加入配置。仓库中尚无提交，不能因添加远端自动更改任何一方的引用。
+    let stamp = repository(root).unwrap().write_token;
+    let add = add_remote::preview(root, &stamp, remote, &input.address).unwrap();
+    assert_eq!(
+        add_remote::apply(root, &stamp, remote, &input.address, &add.token),
+        Ok(None)
+    );
+    assert!(author.git(&["for-each-ref"]).is_empty());
+    assert!(bare.git(&["for-each-ref"]).is_empty());
+    fs::write(root.join(file), "第一版").unwrap();
+    author.git(&["add", file]);
+    author.git(&["commit", "-m", "建立协作起点"]);
+    let first = author.git(&["rev-parse", "HEAD"]);
+    let stamp = repository(root).unwrap().write_token;
+    let publish = push::publication_preview(root, &stamp, remote).unwrap();
+    assert_eq!(publish.destination, "refs/heads/main");
+    let publisher = push::Job::register("author", &Uuid::new_v4().to_string()).unwrap();
+    assert_eq!(
+        publisher.publish(root, &stamp, remote, &publish.token.unwrap()),
+        Ok(None)
+    );
+    assert_eq!(bare.git(&["rev-parse", "main"]), first);
+    assert_eq!(author.git(&["rev-parse", "@{upstream}"]), first);
+
+    // 克隆后的 origin 独立于发布端的远端命名。新建异名分支，选择已有的 origin/main。
+    let view = input.preview(&[]).unwrap();
+    let copy = job().run(&input, &[], &view.token).unwrap();
+    parent.git(&[
+        "-C",
+        copy.to_str().unwrap(),
+        "switch",
+        "--no-track",
+        "-c",
+        "本机开发",
+    ]);
+    let stamp = repository(&copy).unwrap().write_token;
+    let pick = link_upstream::preview(&copy, &stamp, "origin", "main").unwrap();
+    assert_eq!(pick.target, first.trim());
+    assert_eq!(
+        link_upstream::apply(&copy, &stamp, "origin", "main", &pick.token),
+        Ok(None)
+    );
+    assert_eq!(
+        tracking::read(&copy).unwrap().upstream.as_deref(),
+        Some("origin/main")
+    );
+
+    // 普通推送只前进发布端和裸仓。仍未获取的另一副本只能看到旧版本。
+    fs::write(root.join(file), "第二版").unwrap();
+    author.git(&["commit", "-am", "继续开发"]);
+    let next = author.git(&["rev-parse", "HEAD"]);
+    let stamp = repository(root).unwrap().write_token;
+    let send = push::preview(root, &stamp).unwrap();
+    assert_eq!((send.ahead, send.behind), (1, 0));
+    let writer = push::Job::register("author", &Uuid::new_v4().to_string()).unwrap();
+    assert_eq!(writer.push(root, &stamp, &send.token.unwrap()), Ok(None));
+    assert_eq!(bare.git(&["rev-parse", "main"]), next);
+    assert_eq!(tracking::read(&copy).unwrap().behind, Some(0));
+
+    // 获取仅下载对象和更新跟踪引用。用户再次确认快进后才更新检出内容，原 main 保持不动。
+    let stamp = repository(&copy).unwrap().write_token;
+    let fetch = fetch::preview(&copy, "origin", &stamp).unwrap();
+    let reader = fetch::Job::register("copy", &Uuid::new_v4().to_string()).unwrap();
+    reader.fetch(&copy, "origin", &stamp, &fetch.token).unwrap();
+    let before = repository(&copy).unwrap();
+    assert_eq!(before.head_oid.as_deref(), Some(first.trim()));
+    assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "第一版");
+    let update = advance::preview(&copy, &before.write_token).unwrap();
+    assert_eq!((update.ahead, update.behind), (0, 1));
+    assert_eq!(update.comparison.target, next.trim());
+    assert_eq!(
+        advance::apply(&copy, &before.write_token, &update.token.unwrap()),
+        Ok(None)
+    );
+    let after = repository(&copy).unwrap();
+    assert_eq!(after.branch, "本机开发");
+    assert_eq!(after.head_oid.as_deref(), Some(next.trim()));
+    assert!(after.changes.is_empty());
+    assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "第二版");
+    assert_eq!(
+        parent.git(&["-C", copy.to_str().unwrap(), "rev-parse", "main"]),
+        first
+    );
+}
+
 /// 已有裸仓可克隆，空仓保留未诞生分支。非空仓的 HEAD 指向缺失分支时不可交付看似空白的项目。
 #[test]
 fn clone_bare_empty_and_missing_default_branch_are_distinguished() {

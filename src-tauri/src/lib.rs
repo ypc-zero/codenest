@@ -257,6 +257,37 @@ async fn git_push_current(
     .await
 }
 
+/// 预览新增的远端名、连接摘要和获取范围。只执行离线检查，不创建配置或跟踪引用。
+#[tauri::command]
+async fn git_add_remote_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    address: String,
+) -> Result<git::add_remote::Preview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::add_remote::preview(&dir, &expected, &remote, &address)
+    })
+    .await
+}
+
+/// 只在原项目内写入已确认的两项仓库配置。地址不进入项目数据，写入后也不会自动发起连接。
+#[tauri::command]
+async fn git_add_remote(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    address: String,
+    token: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::add_remote::apply(&dir, &expected, &remote, &address, &token)
+    })
+    .await
+}
+
 /// 只列出所选远端已保存在本机的可用跟踪分支，不启动连接或读取任意地址。
 #[tauri::command]
 async fn git_upstream_choices(
@@ -902,6 +933,8 @@ pub fn run() {
             git_fast_forward,
             git_push_preview,
             git_push_current,
+            git_add_remote_preview,
+            git_add_remote,
             git_upstream_choices,
             git_upstream_preview,
             git_link_upstream,

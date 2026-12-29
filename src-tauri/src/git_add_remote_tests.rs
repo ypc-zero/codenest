@@ -202,7 +202,16 @@ fn independent_remotes_preserve_existing_tracking_and_detached_head() {
 /// 只允许明确的单级远端名称，覆盖占位符、保留引用、设备名、相似字形和配置节注入。
 #[test]
 fn names_are_single_unambiguous_components() {
-    for name in ["origin", "team-2", "中文", "研发_2", "A", "7"] {
+    for name in [
+        "origin",
+        "team-2",
+        "中文",
+        "研发_2",
+        "_备份.1-new",
+        "备份_2.a-b",
+        "A",
+        "7",
+    ] {
         assert_eq!(validate_name(name), Ok(()));
     }
     for name in [
@@ -211,6 +220,9 @@ fn names_are_single_unambiguous_components() {
         "..",
         ".git",
         "a.lock",
+        "a.LOCK",
+        "a..b",
+        ".hidden",
         "@",
         "HEAD",
         "Head",
@@ -248,6 +260,48 @@ fn names_are_single_unambiguous_components() {
     }
 }
 
+/// 普通目录、工作树子目录和来源原地重建都不能沿用曾经核实过的本机地址。
+#[test]
+fn local_sources_require_a_real_root_and_bind_its_git_directory() {
+    let dir = sample();
+    let root = dir.path();
+    let before = config(root);
+    let stamp = expected(root);
+    let source = sample();
+    let child = source.path().join("子目录");
+    fs::create_dir(&child).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    for path in [&child, plain.path()] {
+        assert_eq!(
+            preview(root, &stamp, "backup", path.to_str().unwrap()).unwrap_err(),
+            LOCAL
+        );
+    }
+    let address = source.path().to_str().unwrap();
+    let view = preview(root, &stamp, "backup", address).unwrap();
+    fs::rename(source.path().join(".git"), source.path().join("原仓库")).unwrap();
+    git(source.path(), &["init", "--template=", "-b", "main"]);
+    assert!(apply(root, &stamp, "backup", address, &view.token).is_err());
+    assert_eq!(config(root), before);
+    assert!(!root.join(".git/config.lock").exists());
+}
+
+/// 桌面端与命令行对含点、中文和下划线的名称必须形成相同的远端名及唯一获取规则。
+#[test]
+fn a_mixed_remote_name_round_trips_and_can_be_used_for_fetch() {
+    let dir = sample();
+    let root = dir.path();
+    let name = "_备份.1-new";
+    let view = add(root, name, URL);
+    assert_eq!(git(root, &["remote"]), name);
+    assert_eq!(git(root, &["remote", "get-url", "--all", name]), URL);
+    assert_eq!(
+        view.fetch_spec,
+        format!("+refs/heads/*:refs/remotes/{name}/*")
+    );
+    assert!(fetch::preview(root, name, &expected(root)).is_ok());
+}
+
 /// 误贴凭据、地址重写助手、转义注入、共享目录及当前仓库本身都必须在创建锁前被拒绝。
 #[test]
 fn rejects_credentials_unsafe_forms_and_self_without_echoing_input() {
@@ -272,12 +326,20 @@ fn rejects_credentials_unsafe_forms_and_self_without_echoing_input() {
         "file:///tmp/sample",
         "../sample",
         "//example.invalid/share",
-        root.to_str().unwrap(),
-        admin.to_str().unwrap(),
     ] {
         assert_eq!(
             preview(root, &expected, "origin", address).unwrap_err(),
-            ADDRESS
+            if Path::new(address).is_absolute() {
+                LOCAL
+            } else {
+                ADDRESS
+            }
+        );
+    }
+    for path in [root, admin.as_path()] {
+        assert_eq!(
+            preview(root, &expected, "origin", path.to_str().unwrap()).unwrap_err(),
+            LOCAL
         );
     }
     assert_eq!(config(root), before);
@@ -404,11 +466,11 @@ fn linked_worktree_checks_both_scopes_and_writes_only_the_shared_config() {
     assert_eq!(preview(root, &primary, "local", URL).unwrap_err(), CONFLICT);
     assert_eq!(
         preview(&linked, &other, "origin", root.to_str().unwrap()).unwrap_err(),
-        ADDRESS
+        LOCAL
     );
     assert_eq!(
         preview(root, &primary, "origin", linked.to_str().unwrap()).unwrap_err(),
-        ADDRESS
+        LOCAL
     );
     assert_eq!(config(root), original);
     let view = add(&linked, "origin", URL);

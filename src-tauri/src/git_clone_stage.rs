@@ -26,7 +26,7 @@ pub(super) struct Destination {
 }
 
 /// 用文件系统分配的标识绑定本机来源和实际 Git 管理目录，防止同名目录重建后沿用旧预览。
-#[derive(Hash)]
+#[derive(Hash, PartialEq, Eq)]
 pub(super) struct DirectoryId(platform::Identity);
 
 /// 来源与输出父目录共用同一条本机目录检查路径。身份只参与进程内复核，不传到页面。

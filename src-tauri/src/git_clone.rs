@@ -97,14 +97,21 @@ fn inspect_git(root: &Path, args: &[&str], error: &str) -> Result<String, String
     String::from_utf8(read(command, error)?).map_err(|_| error.into())
 }
 
-/// 本机来源只接受根目录和裸仓。禁止将临时检出建到来源目录内部，或把子目录误认作父仓库。
-fn local_identity(
-    root: &Path,
-    output: &Path,
-) -> Result<(DirectoryId, PathBuf, DirectoryId), String> {
-    if path_key(output).starts_with(path_key(root)) {
-        return Err("请选择来源仓库之外的目标目录。".into());
-    }
+/// 本机来源必须实际属于独立仓库。绑定工作树入口、管理目录及共享目录身份，避免同路径替换。
+#[derive(Hash)]
+pub(super) struct LocalRepository {
+    /// 输入的本机工作树根或裸仓目录的磁盘标识。
+    source: DirectoryId,
+    /// 工作树独有的 Git 管理目录，普通仓库中与公共目录相同。
+    admin: PathBuf,
+    /// 即使路径没变，管理目录原地重建也必须让旧确认失效。
+    admin_id: DirectoryId,
+    /// 关联工作树共用的实际仓库。用于阻止添加指向自身的远端。
+    pub(super) common_id: DirectoryId,
+}
+
+/// 克隆和添加本机远端共用来源核对，只接受工作树根目录或裸仓，不能让普通子目录回退到父仓库。
+pub(super) fn local_identity(root: &Path) -> Result<LocalRepository, String> {
     if fs::symlink_metadata(root.join(".git")).is_ok_and(|m| is_link(&m)) {
         return Err(LOCAL.into());
     }
@@ -113,7 +120,9 @@ fn local_identity(
         root,
         &[
             "rev-parse",
+            "--path-format=absolute",
             "--absolute-git-dir",
+            "--git-common-dir",
             "--is-bare-repository",
             "--is-inside-work-tree",
         ],
@@ -121,6 +130,7 @@ fn local_identity(
     )?;
     let mut fields = info.lines();
     let admin = PathBuf::from(fields.next().ok_or(LOCAL)?);
+    let common = PathBuf::from(fields.next().ok_or(LOCAL)?);
     match (fields.next(), fields.next(), fields.next()) {
         (Some("true"), Some("false"), None) if path_key(root) == path_key(&admin) => {}
         (Some("false"), Some("true"), None) => {
@@ -132,7 +142,13 @@ fn local_identity(
         _ => return Err(LOCAL.into()),
     }
     let admin_id = clone_stage::identity(&admin).map_err(|_| LOCAL)?;
-    Ok((source_id, admin, admin_id))
+    let common_id = clone_stage::identity(&common).map_err(|_| LOCAL)?;
+    Ok(LocalRepository {
+        source: source_id,
+        admin,
+        admin_id,
+        common_id,
+    })
 }
 
 /// 在尚不存在的目标 .git 位置读取系统和用户配置，不继承父仓库的密码、地址或本地钩子。
@@ -212,7 +228,12 @@ impl Input {
         let identity = source
             .local
             .as_ref()
-            .map(|p| local_identity(p, &resolved))
+            .map(|root| {
+                if path_key(&resolved).starts_with(path_key(root)) {
+                    return Err("请选择来源仓库之外的目标目录。".into());
+                }
+                local_identity(root)
+            })
             .transpose()?;
         let settings = connection(canonical, &resolved, &source)?;
         let hash = VERSIONS.hash_one((
