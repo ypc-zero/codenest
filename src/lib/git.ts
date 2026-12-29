@@ -37,7 +37,7 @@ export interface GitDiff {
 
 /** 按已保存项目标识读取本地仓库，浏览器预览沿用应用的桌面能力提示。 */
 export async function loadGitRepository(projectId: string): Promise<GitRepository> {
-  if (previewGit) return (await import('./gitPreview')).repository
+  if (previewGit) return (await import('./gitPreview')).previewRepository()
   if (!isTauri()) throw new Error('请在 Windows 桌面应用中打开项目，查看本地 Git 仓库。')
   return invoke<GitRepository>('git_repository', { projectId })
 }

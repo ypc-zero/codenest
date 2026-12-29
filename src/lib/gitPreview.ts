@@ -1,6 +1,10 @@
 /** 仅供开发服务器显式开启的只读预览，不访问磁盘，也不接受写入。 */
 import type { GitRepository } from './git'
 import type { HistoryCommit, HistoryRefs } from './gitHistory'
+import type { GitDirectory, GitIdentity } from './gitSetup'
+
+/** 仅显式开发预览读取此参数，正式应用不会引入演示目录。 */
+const setup = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('setup') : null
 
 /** 同一路径跨层展示，供核对「部分暂存」与层级标签。 */
 export const repository: GitRepository = {
@@ -10,6 +14,33 @@ export const repository: GitRepository = {
     { path: 'src/theme.css', status: 'M', layer: 'unstaged', originalPath: null },
     { path: 'README.md', status: '?', layer: 'untracked', originalPath: null },
   ],
+}
+
+/** 模拟普通目录、已有忽略文件及不可初始化的诊断状态。 */
+export function previewDirectory(): GitDirectory | null {
+  const kind = setup === 'existingIgnore' ? 'plain' : setup
+  if (kind !== 'plain' && kind !== 'bare' && kind !== 'missingGit' && kind !== 'unavailable' && kind !== 'blocked') return null
+  return {
+    kind, path: 'D:/工作目录/示例项目', defaultBranch: 'main', token: 'preview', hasIgnore: setup === 'existingIgnore',
+    message: kind === 'blocked' ? '目录中已有 Git 管理文件，请检查后重试。' : '',
+  }
+}
+
+/** 用同一套工作台复现初始化前和首个提交前的页面，避免预览误发原生命令。 */
+export function previewRepository(): GitRepository {
+  if (previewDirectory()) throw new Error('当前目录没有可用的工作树。')
+  if (setup !== 'unborn' && setup !== 'empty') return repository
+  return { ...repository, headState: 'unborn', changes: setup === 'empty' ? [] : repository.changes.slice(-1) }
+}
+
+/** 演示已配置和缺失身份两种状态。 */
+export function previewIdentity(): GitIdentity {
+  const missing = setup === 'unborn' || setup === 'empty'
+  return {
+    root: repository.root, token: 'preview', warning: null,
+    name: missing ? '' : '林知', email: missing ? '' : 'lin@example.invalid',
+    nameScope: missing ? 'none' : 'global', emailScope: missing ? 'none' : 'local',
+  }
 }
 
 /** 合并节点可切换父提交，并展示各自不同的补丁。 */

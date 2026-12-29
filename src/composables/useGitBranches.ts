@@ -18,7 +18,7 @@ const reservedRefs = new Set([
 ])
 
 /** 即时指出常见的 Git 引用名错误。保留原文，最终合法性和磁盘冲突仍由桌面端核验。 */
-function nameError(name: string, branches: LocalBranch[]) {
+export function branchNameError(name: string, branches: LocalBranch[] = []) {
   if (!name) return '请输入新分支名称。'
   if (name.trim() !== name) return '请移除分支名首尾的空白字符。'
   if (reservedRefs.has(name.toUpperCase()) || name === '@' || name === '(detached)') return '这是 Git 保留名称，请换一个分支名。'
@@ -147,7 +147,7 @@ export function useGitBranches(props: BranchMenuProps) {
   }
 
   /** 用完整列表检查名称，不能因为筛选隐藏了某行而放过重名。 */
-  const invalidName = computed(() => choice.value === 'create' ? nameError(newName.value, snapshot.value?.branches ?? []) : '')
+  const invalidName = computed(() => choice.value === 'create' ? branchNameError(newName.value, snapshot.value?.branches ?? []) : '')
   /** 只读预览允许查看确认页，但任何路径都不能提交写入。 */
   const canConfirm = computed(() => !previewGit && !!choice.value && available(choice.value) && !invalidName.value)
 
