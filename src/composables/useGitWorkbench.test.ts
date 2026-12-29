@@ -3,12 +3,14 @@ import { nextTick, ref } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { useGitWorkbench } from './useGitWorkbench'
 import { linkGitUpstream } from '@/lib/gitLinkUpstream'
+import { addGitRemote } from '@/lib/gitAddRemote'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 
 // 这里控制桌面命令完成的顺序，复现切仓及连续选择文件时无法靠计时稳定复现的竞态。
 vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn() }))
 vi.mock('@/lib/gitBranches', () => ({ switchGitBranch: vi.fn() }))
 vi.mock('@/lib/gitLinkUpstream', () => ({ linkGitUpstream: vi.fn() }))
+vi.mock('@/lib/gitAddRemote', () => ({ addGitRemote: vi.fn() }))
 
 /** 一份文件同时有暂存和未暂存改动，二者必须通过层和路径一起区分。 */
 const staged: GitChange = { path: 'src/入口.ts', originalPath: null, layer: 'staged', status: 'M' }
@@ -60,6 +62,38 @@ describe('Git 工作台的异步选择', () => {
     expect(view.feedback.value).toBeNull()
     await view.open('关联甲')
     expect(view.feedback.value).toEqual({ text: '已写入，请核对设置。', warning: true, error: false })
+    view.dispose()
+  })
+
+  it('添加远端需要前台有效快照，切仓后忙碌或迟到的反馈不进入其他项目', async () => {
+    /** 在同一工作台中先后查看两个项目。 */
+    const active = ref(true)
+    /** 工作台始终只能向发起预览时正在查看的项目保存。 */
+    const view = useGitWorkbench(() => active.value)
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id))
+    await view.open('原项目')
+    /** 所有缺失或过期信息都应在调用原生桥接前被拦截。 */
+    const request = { expected: 'snapshot-原项目', address: 'https://example.invalid/repo', remote: 'backup', token: '确认版本' }
+    for (const change of [{ remote: '' }, { address: ' ' }, { expected: '旧' }, { token: '' }]) {
+      await expect(view.addRemote({ ...request, ...change })).rejects.toThrow()
+    }
+    active.value = false
+    await expect(view.addRemote(request)).rejects.toThrow()
+    expect(addGitRemote).not.toHaveBeenCalled()
+    active.value = true
+    /** 延迟到另一项目已加载后才返回提示。 */
+    const slow = deferred<string | null>()
+    vi.mocked(addGitRemote).mockReturnValueOnce(slow.promise)
+    /** 同一工作树的第二次写入不能复用预览。 */
+    const pending = view.addRemote(request)
+    await expect(view.addRemote(request)).rejects.toThrow('正在更新')
+    await view.open('其他项目')
+    slow.resolve('请刷新核对添加结果。')
+    await expect(pending).rejects.toThrow('原项目核对添加远端')
+    expect(addGitRemote).toHaveBeenCalledExactlyOnceWith('原项目', request)
+    expect(view.feedback.value).toBeNull()
+    await view.open('原项目')
+    expect(view.feedback.value).toMatchObject({ text: '请刷新核对添加结果。', warning: true, error: false })
     view.dispose()
   })
 

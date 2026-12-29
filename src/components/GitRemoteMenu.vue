@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ArrowDownToLine, Cloud, GitCompare, Link2, RefreshCw, Upload, X } from '@lucide/vue'
+import { ArrowDownToLine, Cloud, GitCompare, Link2, Plus, RefreshCw, Upload, X } from '@lucide/vue'
 import { PopoverContent, PopoverPortal, PopoverRoot, PopoverTrigger } from 'reka-ui'
 import { previewGit, type GitRepository } from '@/lib/git'
 import type { useGitRemote } from '@/composables/useGitRemote'
@@ -20,6 +20,7 @@ const emit = defineEmits<{
   /** 打开本地独有提交的比较，不携带面板中所选的获取目标。 */ push: []
   /** 打开首次发布预览，传递唯一候选或用户明确选择的发布远端。 */ publish: [remote: string]
   /** 可从空选择进入已有上游的候选清单，实际关联前必须另行指定分支。 */ link: [remote?: string]
+  /** 只请求打开新建表单，不能沿用面板中为获取或发布选中的名称。 */ add: []
 }>()
 const {
   opened, tracking, selected, preview, checking, loading, error, problem, summary, label, fetching,
@@ -65,6 +66,14 @@ function refresh() {
   emit('refresh')
 }
 
+/** 没有远端或尚无提交时也能配置仓库，原有获取任务必须先结束。 */
+function addRemote() {
+  if (!opened.value || !props.active || props.busy || !tracking.value || loading.value || fetching.value || error.value) return
+  openingComparison = true
+  close()
+  emit('add')
+}
+
 /** 本地分支也可作为上游，但它没有可推送的远端。首次发布另行核对无上游状态。 */
 const hasRemoteUpstream = computed(() => !!tracking.value?.upstream && !!tracking.value.upstreamRemote
   && tracking.value.upstreamRemote !== '.')
@@ -105,6 +114,8 @@ function compare(direction: 'advance' | 'push' | 'publish' | 'link') {
           <header>
             <strong>远端与上游</strong>
             <span class="tag">本地记录</span>
+            <button v-if="tracking?.remotes.length && !error" class="btn ghost xs add-remote" type="button"
+              :disabled="busy || loading || fetching" @click="addRemote"><Plus class="ic ic-xs" />添加远端…</button>
             <button ref="dismiss" class="btn ghost xs icon" type="button" aria-label="关闭远端面板" @click="close">
               <X class="ic ic-sm" />
             </button>
@@ -154,8 +165,12 @@ function compare(direction: 'advance' | 'push' | 'publish' | 'link') {
               </template>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
-              <p>在终端中添加远端后，可在这里重新读取。</p>
-              <button class="btn xs" type="button" :disabled="busy || loading" @click="retry">重新读取</button>
+              <p>添加远端只保存本机配置，获取和发布需单独确认。</p>
+              <div class="compare-actions">
+                <button class="btn xs add-remote" type="button" :disabled="busy || loading || fetching"
+                  @click="addRemote"><Plus class="ic ic-xs" />添加远端…</button>
+                <button class="btn ghost xs" type="button" :disabled="busy || loading" @click="retry">重新读取</button>
+              </div>
             </div>
             <template v-else>
               <div class="remote-target">
@@ -207,7 +222,7 @@ function compare(direction: 'advance' | 'push' | 'publish' | 'link') {
   border-radius: var(--r-card); box-shadow: var(--shadow-lg); font-size: 12px; line-height: 1.55; overflow-wrap: anywhere;
 }
 .remote-panel header, .remote-panel footer { display: flex; align-items: center; gap: 7px; padding: 7px 11px; }
-.remote-panel header button { margin-left: auto; }
+.remote-panel header .tag { margin-right: auto; }
 .remote-panel footer { justify-content: flex-end; background: var(--island-alt); border-top: 1px solid var(--line); }
 .remote-status, .remote-target, .remote-message { display: grid; gap: 6px; padding: 10px 11px; border-top: 1px solid var(--line); }
 .remote-message { justify-items: start; }

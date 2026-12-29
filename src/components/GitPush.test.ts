@@ -4,6 +4,7 @@ import { renderToString } from 'vue/server-renderer'
 import { useGitAdvance } from '@/composables/useGitAdvance'
 import { useGitRemote } from '@/composables/useGitRemote'
 import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
+import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import type { GitRepository } from '@/lib/git'
 import type { PushPreview } from '@/lib/gitPush'
@@ -135,7 +136,12 @@ async function mount(id: string) {
       ...context, projectId: () => project.value.id, remotes: menu.publishRemotes,
       linkUpstream: work.linkUpstream, restoreFocus: vi.fn(),
     })
-    return { work, project, active, menu, dialog, link }
+    /** 添加远端与上游选择共用跟踪读回和原生写入互斥，未提交时也可新建远端配置。 */
+    const add = useGitAddRemote({
+      ...context, projectId: () => project.value.id, remotes: computed(() => menu.tracking.value?.remotes ?? []),
+      addRemote: work.addRemote, restoreFocus: vi.fn(),
+    })
+    return { work, project, active, menu, dialog, link, add }
   })!
   cleanups.push(() => { tab.work.dispose(); scope.stop() })
   await tab.work.open(id, repo.root)
@@ -224,6 +230,91 @@ describe('工作台推送、首次发布与跟踪读回', () => {
       await settle()
       expect(await panel()).not.toContain('关联已有上游…')
       expect(await panel()).toContain('预览推送')
+    }
+  })
+
+  it.each([
+    ['unborn', '正常'], ['detached', '正常'], ['branch', '正常'], ['branch', '警告'], ['branch', '拒绝'],
+  ] as const)('%s 状态添加首个远端返回%s，保护其他标签和草稿且不启动传输', async (headState, result) => {
+    /** 当前检出位置是界面和跟踪查询的共同依据，新远端只有在重读配置后才能使用。 */
+    const tree = { ...repo, headState }
+    /** URL 只能传给两个允许的命令，错误或警告中不能包含令牌和地址。 */
+    const request = { expected: repo.writeToken, remote: 'origin', address: 'https://git.example/private/path', token: '本轮预览' }
+    /** 分开触发写入和完成，精确测试操作期间的同树互斥。 */
+    let finish!: () => void
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_repository') return tree
+      if (name === 'git_tracking') return {
+        ...tracking, headState, state: headState === 'branch' ? 'none' : headState,
+        upstream: null, upstreamRemote: null, ahead: null, behind: null, remotes: synchronized ? ['origin'] : [],
+      }
+      if (name === 'git_add_remote_preview') return {
+        root: tree.root, remote: request.remote, endpoint: 'HTTPS · git.example',
+        fetchSpec: '+refs/heads/*:refs/remotes/origin/*', token: request.token,
+      }
+      if (name === 'git_add_remote') {
+        await new Promise<void>(resolve => { finish = resolve })
+        if (result === '拒绝') throw new Error('配置锁冲突 ' + request.address)
+        synchronized = true
+        return result === '警告' ? request.token : null
+      }
+      return respond(name, fields)
+    })
+    /** 根项目和子目录同时持有互不共享的编辑内容。 */
+    const { menu, work, add } = await mount('新增项目')
+    /** 使用同一个工作树，同时观察其他标签的查询和更新。 */
+    const peer = await mount('新增子项目')
+    work.message.value = '草稿甲'
+    peer.work.message.value = '草稿乙'
+    await work.select(repo.changes[1])
+    menu.open()
+    await settle()
+    /** 无远端情况下菜单中不应出现可点击的获取和发布按钮。 */
+    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: tree, active: true, busy: false, canLink: false }))
+    expect(await panel()).toContain('添加远端…')
+    expect(await panel()).not.toMatch(/确认获取|预览发布|关联已有上游/)
+    menu.close()
+    add.open()
+    expect(add.input.remote).toBe('origin')
+    add.input.address = request.address
+    await add.inspect()
+    expect(add.canConfirm.value).toBe(true)
+    expect(ipc.mock.calls.some(([name]) => name === 'git_add_remote')).toBe(false)
+    /** 第二次操作必须等第一次读回后重新预检，不能排队复用确认。 */
+    const pending = add.confirm()
+    await add.confirm()
+    await settle()
+    expect(work.writing.value).toBe('addRemote')
+    expect(peer.work.peerWriting.value).toBe(true)
+    expect(add.input.address).toBe('')
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_add_remote')).toEqual([
+      ['git_add_remote', { projectId: '新增项目', ...request }],
+    ])
+    finish()
+    await pending
+    await settle()
+    expect(add.opened.value).toBe(result === '拒绝')
+    expect(add.canConfirm.value).toBe(false)
+    expect(work.feedback.value?.error).toBe(result === '拒绝')
+    if (result === '拒绝') expect(add.problem.value).toContain('等待其他 Git 操作')
+    else if (result === '警告') expect(work.feedback.value).toMatchObject({ warning: true, error: false })
+    else expect(work.feedback.value?.text).toContain('已添加远端“origin”')
+    expect(JSON.stringify([work.feedback.value, add.problem.value])).not.toMatch(/本轮预览|private|git\.example/)
+    expect(work.message.value).toBe('草稿甲')
+    expect(peer.work.message.value).toBe('草稿乙')
+    expect(work.selected.value?.layer).toBe('unstaged')
+    for (const state of [menu, peer.menu]) {
+      expect(state.tracking.value?.remotes).toEqual(synchronized ? ['origin'] : [])
+      expect(state.publishRemotes.value).toEqual(synchronized && headState === 'branch' ? ['origin'] : [])
+    }
+    expect(ipc.mock.calls.some(([name]) => /git_(?:push|publish|link_upstream|fetch_remote)/.test(name))).toBe(false)
+    if (synchronized) {
+      menu.open()
+      await settle()
+      expect(await panel()).toContain('添加远端…')
+      expect(await panel()).toContain('确认获取')
+      add.open()
+      expect(add.input).toEqual({ remote: '', address: '' })
     }
   })
 

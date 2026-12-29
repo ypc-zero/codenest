@@ -5,6 +5,7 @@ import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { publishGitBranch, pushGitCurrent, type PublishRequest, type PushRequest } from '@/lib/gitPush'
 import { linkGitUpstream, type LinkRequest } from '@/lib/gitLinkUpstream'
+import { addGitRemote, type AddRemoteRequest } from '@/lib/gitAddRemote'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 import {
   initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
@@ -25,10 +26,10 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'advance' | 'push' | 'publish' | 'link'
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
-const previewLabels = { advance: '快进', push: '推送', publish: '发布', link: '关联上游' } as const
+const previewLabels = { advance: '快进', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
 
 /** 工作台写入结果。推送已成功但跟踪未同步时显示警告，避免将其误解为需要重试的失败。 */
 interface WriteFeedback {
@@ -243,7 +244,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     pendingWrites.set(key, pending)
     let attention = false
     /** 这些操作即使已生效也可能需要人工核对跟踪状态，不能将后续警告标成失败。 */
-    const updatesTracking = kind === 'push' || kind === 'publish' || kind === 'link'
+    const updatesTracking = kind === 'push' || kind === 'publish' || kind === 'link' || kind === 'addRemote'
     let trackingWarning = false
     let result = success
     try {
@@ -258,7 +259,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       if (kind === 'commit' && drafts.get(key) === submitted) drafts.delete(key)
     } catch (error) {
       attention = true
-      result = (kind === 'publish' || kind === 'link') && error instanceof Error ? error.message : String(error)
+      result = updatesTracking && kind !== 'push' && error instanceof Error ? error.message : String(error)
     } finally {
       pendingWrites.delete(key)
       writingRoots.delete(root)
@@ -328,10 +329,11 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 预览写入共用互斥和项目归属核对。只在本次确认内使用令牌，成功附带的警告留在工作台。 */
   async function applyPreview(kind: keyof typeof previewLabels, request: Pick<AdvanceRequest, 'expected' | 'token'>,
     run: (id: string) => Promise<string | null>, success: string) {
-    /** 核验确认时仍处于前台普通分支，拒绝替换为刷新的工作树版本。 */
+    /** 远端属于仓库，未提交和分离 HEAD 也能添加。其他预览操作必须仍处于普通分支。 */
     const repo = repository.value
-    if ((isVisible && !isVisible()) || repo?.headState !== 'branch' || !request.expected
+    if ((isVisible && !isVisible()) || !repo || (kind !== 'addRemote' && repo.headState !== 'branch') || !request.expected
       || request.expected !== repo.writeToken || !request.token?.trim()) {
+      if (kind === 'addRemote') throw new Error('工作树已变化，请刷新后重新预览。')
       throw new Error('当前分支或上游已变化，请重新预览。')
     }
     /** 项目标识与本次操作一起固定，异步写入不能指向后来选中的仓库。 */
@@ -384,6 +386,13 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     await applyPreview('link', request, id => linkGitUpstream(id, request),
       '已将“' + repository.value?.branch + '”关联到“' + request.remote + '/' + request.remoteBranch + '”，未同步提交。')
+  }
+
+  /** 地址仅交给新增命令，不能出现在工作台反馈、草稿、项目列表或后续自动获取中。 */
+  async function addRemote(request: AddRemoteRequest) {
+    if (!request.remote?.trim() || !request.address?.trim()) throw new Error('请填写远端名称和仓库地址。')
+    await applyPreview('addRemote', request, id => addGitRemote(id, request),
+      '已添加远端“' + request.remote + '”。需要更新跟踪分支时，请单独获取。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -445,6 +454,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
-    switchBranch, select, toggleStaged, commit, dispose,
+    addRemote, switchBranch, select, toggleStaged, commit, dispose,
   }
 }

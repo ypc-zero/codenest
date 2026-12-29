@@ -17,6 +17,8 @@ import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import GitBranchMenu from './GitBranchMenu.vue'
 import GitRemoteMenu from './GitRemoteMenu.vue'
 import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
+import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
+import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import GitAdvanceDialog from './GitAdvanceDialog.vue'
 import { useGitAdvance } from '@/composables/useGitAdvance'
@@ -37,7 +39,7 @@ const {
   repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
-  switchBranch, select, toggleStaged, commit, dispose,
+  addRemote, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -66,6 +68,12 @@ const advanceState = useGitAdvance({
 const linkState = useGitLinkUpstream({
   projectId: () => props.project.id, active: () => props.active, repository, revision, updating,
   remotes: remoteState.publishRemotes, linkUpstream, restoreFocus: () => remoteMenu.value?.focusTrigger(),
+})
+/** 添加远端属于仓库配置，无论当前有没有分支或提交，都要以完整远端清单检查名称。 */
+const addRemoteState = useGitAddRemote({
+  projectId: () => props.project.id, active: () => props.active, repository, revision, updating,
+  remotes: computed(() => remoteState.tracking.value?.remotes ?? []), addRemote,
+  restoreFocus: () => remoteMenu.value?.focusTrigger(),
 })
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
@@ -255,7 +263,7 @@ onUnmounted(() => {
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
           :can-link="linkState.canOpen.value"
           :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')"
-          @publish="advanceState.inspect(false, 'publish', $event)" @link="linkState.open($event)" />
+          @publish="advanceState.inspect(false, 'publish', $event)" @link="linkState.open($event)" @add="addRemoteState.open()" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
@@ -284,6 +292,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>
+    <p v-else-if="writing === 'addRemote' && !feedback" class="write-result" role="status">正在添加远端…</p>
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
@@ -386,6 +395,7 @@ onUnmounted(() => {
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
     <GitLinkUpstreamDialog :state="linkState" />
+    <GitAddRemoteDialog :state="addRemoteState" />
     <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="remoteMenu?.focusTrigger()" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">

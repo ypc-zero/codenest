@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { addGitRemote, addRemoteProblem, previewGitAddRemote, type AddRemotePreview, type AddRemoteRequest } from './gitAddRemote'
+import { addGitRemote, addRemoteProblem, previewGitAddRemote, remoteNameProblem, type AddRemotePreview, type AddRemoteRequest } from './gitAddRemote'
 
 /** 仅替换原生桥接，所有地址使用保留域名或虚构目录，不调用本机 Git 和真实仓库。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
@@ -26,6 +26,16 @@ afterEach(() => {
 })
 
 describe('添加远端的原生命令边界', () => {
+  it('使用原生允许的中英文名称范围、UTF-8 长度和 Windows 设备名规则', () => {
+    for (const name of ['_备份.1-new', '中文'.repeat(42) + '甲', '双端.确定-2', 'backup', 'COM10']) {
+      expect(remoteNameProblem(name, [])).toBe('')
+    }
+    for (const name of ['_', '_-_', 'Head', 'MERGE_HEAD', 'refs', 'Tags', 'COM0.x', 'nul', 'lpt5.a', 'GlPaT-sample',
+      'ghp_example', '甲'.repeat(86), 'a'.repeat(256), '𠀁', 'default', 'x.LOCK']) {
+      expect(remoteNameProblem(name, [])).not.toBe('')
+    }
+  })
+
   it('预览和确认分别投影必要字段，不允许调用者改写项目、配置范围或追加联网操作', async () => {
     /** 额外字段模拟未受类型约束的调用方，均不应出现在 IPC 载荷中。 */
     const extra = { ...request, projectId: '乙', fetchSpec: '+refs/*:refs/*', push: true, upstream: 'main' }
@@ -44,6 +54,8 @@ describe('添加远端的原生命令边界', () => {
     ['ssh://git@[2001:db8::1]:2222/team/repo.git', 'SSH · [2001:db8::1]:2222'],
     ['git@company_git:team/repo.git', 'SSH · company_git'],
     ['git@internal.invalid:/srv/team.git', 'SSH · internal.invalid'],
+    ['dev.user@company_git:/srv/工作台.git', 'SSH · company_git'],
+    ['https://Example.invalid:443/owner/repo', 'HTTPS · example.invalid'],
     ['D:\\离线 样例\\仓库.git', '文件仓库（路径已隐藏）'],
     ['/tmp/隔离样例.git', '本机文件协议'],
   ])('保留 %s 的原始拼写，只返回已脱敏的目标', async (address, endpoint) => {
@@ -73,6 +85,8 @@ describe('添加远端的原生命令边界', () => {
       'ssh://@example.invalid/a', 'ssh://login@other@example.invalid/a', 'D:/隔离样例?token=sample',
       'ssh://git%3Apass@example.invalid/a', 'ssh://ghp_sample@example.invalid/a', 'https://example.invalid/a?x=1',
       'git@example.invalid:team/a#tag', 'https://example.invalid/a%3Fquery', 'git://example.invalid/a',
+      'dev.user@company_git:-option', 'dev:pass@company_git:path', '-user@company_git:path',
+      'user@company_git:team%2Fprivate', 'user@company_git:team:private', 'user@company_git://private',
       'https://example.invalid/a\n', ' https://example.invalid/a', 'https://example.invalid/\u202eabc',
       'file:///D:/samples', 'D:相对目录', './folder', '\\\\server\\share', '//server/share', '',
     ]) {
@@ -89,13 +103,16 @@ describe('添加远端的原生命令边界', () => {
   it('工作台只能拿到安全提示，写入拒绝不透传原始诊断、不自动重试', async () => {
     /** 桌面端可能同时返回警告、锁冲突和不可识别的异常，均不得泄露原始地址或令牌。 */
     const diagnostic = request.address + ' ' + request.token
-    vi.mocked(invoke).mockResolvedValueOnce('已保存，请核对配置。').mockResolvedValueOnce(diagnostic)
+    /** 只有明确的写后警告可以原样显示，即使泄露文本未被通用格式规则识别也不能透出。 */
+    const warning = '远端配置已写入，但无法确认实际生效结果，请刷新并核对配置，勿重复添加。'
+    vi.mocked(invoke).mockResolvedValueOnce(warning).mockResolvedValueOnce(diagnostic).mockResolvedValueOnce('内部私密项目名')
       .mockRejectedValueOnce('配置被占用 ' + diagnostic).mockRejectedValueOnce(new Error(diagnostic))
-    expect(await addGitRemote('甲', request)).toBe('已保存，请核对配置。')
+    expect(await addGitRemote('甲', request)).toBe(warning)
     expect(await addGitRemote('甲', request)).not.toMatch(/example|单次确认/)
+    expect(await addGitRemote('甲', request)).toBe('请刷新「远端与上游」核对添加结果，避免重复添加。')
     await expect(addGitRemote('甲', request)).rejects.toThrow(/^配置正在被占用，请等待其他 Git 操作结束后重新检查。$/)
     await expect(addGitRemote('甲', request)).rejects.toThrow(/^无法确认远端配置，请刷新「远端与上游」并核对仓库配置。$/)
-    expect(invoke).toHaveBeenCalledTimes(4)
+    expect(invoke).toHaveBeenCalledTimes(5)
   })
 
   it('预检和工作台重复归类后仍保留正确的操作建议，不把本机目录要求误判成远端重名', () => {
@@ -105,6 +122,8 @@ describe('添加远端的原生命令边界', () => {
       ['远端名称已被占用', '新名称'], ['远端名称无效', '符合规则'], ['配置锁冲突', '等待其他 Git 操作'],
       ['工作树状态已变化', '重新预览'], ['配置只读', '读写权限'], ['地址包含凭据', '访问令牌'],
       ['Git 地址被重写', '重写'], ['无法识别地址协议', '协议和主机'],
+      ['请选择其他本机仓库的工作树根目录或裸仓库绝对目录，不能指向当前仓库。', '不能指向当前仓库'],
+      ['请检查 HTTP、HTTPS 或 SSH 仓库地址，移除凭据、查询和片段。', '协议和主机'],
     ]
     for (const [reason, guidance] of cases) {
       /** 异常先通过 IPC，再经工作台转为 Error 交给弹窗，不能在第二次匹配时改变类别。 */

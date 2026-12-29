@@ -30,6 +30,8 @@ export interface AddRemotePreview extends AddRemoteSummary {
 export const exampleAddress = 'https://git.example.com/team/notebook.git'
 /** 本机只允许盘符绝对目录或单斜杠开头的绝对目录，共享路径和设备路径不在此列。 */
 const localDirectory = /^(?:[a-z]:[\\/]|\/(?!\/))/i
+/** 与克隆共用的 SSH 简写语义。用户名必须明确且不能以选项符开头，只捕获用于摘要核对的主机。 */
+const sshShorthand = /^[\w.+][\w.+-]*@([\w.-]+):(?!-)\/?[^/:%][^:%]*$/
 /** 与现有仓库地址预检一致的常见访问令牌前缀，防止粘贴到用户名、主机或路径中。 */
 const credential = /gh[pours]_|github_pat_|gl(?:pat|dt|rt)-|sk-proj-|xox[bp]-|(?:token|passw(?:or)?d|secret|api[_-]?key)=/i
 /** 在输入和 IPC 两处复用的静态提示，不能插入地址、令牌或原生命令的诊断内容。 */
@@ -38,6 +40,12 @@ const unsafeAddress = '请移除 HTTP 账号、口令、访问令牌、查询参
 const invalidAddress = '请使用 HTTPS、HTTP、SSH、git@host:owner/repo.git 或本机仓库绝对目录。'
 /** 本机检查未完成或上下文已失效时，必须取得新的预览，不能自动重试旧请求。 */
 const changed = '工作树或远端配置已变化，请刷新后重新预览。'
+/** 唯一可识别的原生写后警告。其他非空回复统一转为静态指引，不能回显原文。 */
+const verifySaved = '远端配置已写入，但无法确认实际生效结果，请刷新并核对配置，勿重复添加。'
+/** 简写远端名会出现在 Git 引用路径中，排除状态指针和有特殊含义的配置名。 */
+const reservedName = /^(?:HEAD|REFS|HEADS|TAGS|REMOTES|PUSHDEFAULT|DEFAULT|AUTO_MERGE|MERGE_AUTOSTASH|.*_HEAD)$/i
+/** Windows 设备名即使附带扩展名也不能作为新建的跟踪引用目录。 */
+const reservedDevice = /^(?:CON|PRN|AUX|NUL|COM\d|LPT\d)(?:\.|$)/i
 
 /** 即使在有桌面桥接的窗口中误开演示网址，也不能将示例交给原生端。 */
 export function canAddGitRemote(): boolean {
@@ -48,10 +56,15 @@ export function canAddGitRemote(): boolean {
 /** 名称在共享配置和引用目录中均须唯一，避免 Windows 上仅大小写不同的跟踪目录冲突。 */
 export function remoteNameProblem(remote: string, remotes: readonly string[]): string {
   if (!remote.trim()) return '请填写新的远端名称。'
-  if (!/^[\p{Unified_Ideograph}a-zA-Z0-9_][\p{Unified_Ideograph}a-zA-Z0-9_.-]*$/u.test(remote)) {
+  if (!/^[\u3400-\u4dbf\u4e00-\u9fffa-zA-Z0-9_][\u3400-\u4dbf\u4e00-\u9fffa-zA-Z0-9_.-]*$/.test(remote)) {
     return '只允许单级名称，可用中英文、数字、点号、下划线和横线，不能以点号或横线开头。'
   }
   if (remote.includes('..') || /(?:\.|\.lock)$/i.test(remote)) return '名称不能包含连续点号，也不能以点号或 .lock 结尾。'
+  if (!/[a-zA-Z0-9\u3400-\u4dbf\u4e00-\u9fff]/.test(remote) || reservedName.test(remote) || reservedDevice.test(remote)) {
+    return '名称需含文字或数字，请避开 Git 和 Windows 保留名。'
+  }
+  if (new TextEncoder().encode(remote).length > 255) return '名称过长，请缩短为 255 个 UTF-8 字节以内。'
+  if (credential.test(remote)) return '远端名称中不能包含访问令牌，请只填写名称。'
   /** 只比较名称，不允许通过大小写差异选中已有配置。 */
   const folded = remote.toLowerCase()
   if (remotes.some(name => name.toLowerCase() === folded)) {
@@ -71,7 +84,7 @@ export function remoteAddressProblem(address: string): string {
   if (localDirectory.test(address)) return ''
   if (/#|%3f|%23/i.test(address)) return unsafeAddress
   if (/[\s\\]/.test(address)) return invalidAddress
-  if (/^git@[\w.-]+:\/?[^/:].*/.test(address)) return ''
+  if (sshShorthand.test(address)) return ''
   /** 先核对原始授权段，避免 URL 解析器在检查前去掉空账号或修改用户输入。 */
   const parts = address.match(/^(https?|ssh):\/\/([^/]+)\/[^/]/)
   if (!parts) return invalidAddress
@@ -88,14 +101,15 @@ export function addRemoteProblem(error: unknown): string {
   if (/桌面应用/.test(reason)) return '请在桌面应用中添加远端。'
   if (/已变化|已变更|已更改|发生变化|过期|失效|重新预览|预检令牌|令牌无效/.test(reason)) return changed
   if (/重写|改写|insteadOf|自定义传输/i.test(reason)) return '请先核对 Git 地址重写和自定义传输配置。'
-  if (/本机仓库|绝对目录|共享路径|设备路径|目录联接|裸仓库/.test(reason)) return '请使用可访问的本机工作树根目录或裸仓库绝对目录。'
+  if (/本机仓库|绝对目录|共享路径|设备路径|目录联接|裸仓库/.test(reason)) return '请使用其他本机仓库的工作树根目录或裸仓库绝对目录，不能指向当前仓库。'
+  if (/HTTP、HTTPS 或 SSH 仓库地址|地址、协议和主机/.test(reason)) return '请检查仓库地址、协议和主机，移除凭据、查询和片段。'
   if (/同名|重名|大小写|名称.*占用|已存在|已配置|already exists/i.test(reason)) return '远端名称已存在，请填写新名称，已有地址不会被覆盖。'
   if (/占用|锁定|配置锁|正在更新|忙碌|config\.lock/i.test(reason)) return '配置正在被占用，请等待其他 Git 操作结束后重新检查。'
   if (/权限|只读|拒绝访问|permission denied/i.test(reason)) return '请检查仓库共享配置文件的读写权限。'
   if (/引用|映射|获取规则|refspec/i.test(reason)) return '跟踪引用或获取规则存在冲突，请核对仓库配置并更换名称。'
   if (/名称|远端名/.test(reason)) return '请换用符合规则的新远端名称。'
   if (/账号|口令|密码|凭据|访问令牌|查询|片段/.test(reason)) return unsafeAddress
-  if (/地址|协议/.test(reason)) return '请检查仓库地址、协议和主机。'
+  if (/地址|协议/.test(reason)) return '请检查仓库地址、协议和主机，移除凭据、查询和片段。'
   return '无法确认远端配置，请刷新「远端与上游」并核对仓库配置。'
 }
 
@@ -119,7 +133,7 @@ function safeEndpoint(address: string, endpoint: string): boolean {
   if (localDirectory.test(address)) return /^(?:本机|本地)?文件(?:仓库|协议)(?:（路径已隐藏）)?$/.test(endpoint)
   if (!/^(?:HTTPS?|SSH) · (?:[\w.-]+|\[[a-fA-F0-9:._]+\])(?::\d+)?$/.test(endpoint) || credential.test(endpoint)) return false
   /** SSH 简写没有协议前缀，主机之后的冒号分隔仓库路径。 */
-  const host = address.match(/^git@([\w.-]+):/)?.[1]
+  const host = address.match(sshShorthand)?.[1]
   if (host) return endpoint === 'SSH · ' + host
   /** 仅在内存中核对协议和主机，绝不使用 URL 规范化结果替换请求中的原值。 */
   const url = new URL(address)
@@ -158,10 +172,8 @@ export async function addGitRemote(projectId: string, request: AddRemoteRequest)
   try {
     /** 写入后的核对提示可能被工作台显示，不向工作台透传含路径、凭据或令牌的诊断。 */
     const warning = await invoke<string | null>('git_add_remote', { projectId, expected, remote, address, token })
-    if (warning && (warning.includes(address) || warning.includes(token) || /[\\/@?#]/.test(warning) || credential.test(warning))) {
-      return '请刷新「远端与上游」核对添加结果，避免重复添加。'
-    }
-    return warning
+    if (warning === null) return null
+    return warning === verifySaved ? verifySaved : '请刷新「远端与上游」核对添加结果，避免重复添加。'
   } catch (error) {
     throw new Error(addRemoteProblem(error))
   }
