@@ -1,0 +1,328 @@
+//! 按工作树串行修改暂存区。Git 的索引锁保护最后一次核对与写入，用户的钩子、签名和过滤器按本机配置运行。
+
+use super::{
+    git_command, is_link, repository, run, validate_path, GitChange, GitLayer, GitRepository,
+    Worktree, ERROR_LIMIT, STATUS_LIMIT,
+};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+};
+
+/// 正常提交不能代替用户结束这些多步骤操作，关联工作树各自检查自己的管理目录。
+const ACTIVE_OPERATIONS: &[(&str, &str)] = &[
+    ("MERGE_HEAD", "合并"),
+    ("CHERRY_PICK_HEAD", "拣选"),
+    ("REVERT_HEAD", "还原"),
+    ("rebase-merge", "变基"),
+    ("rebase-apply", "变基或应用补丁"),
+    ("sequencer", "提交序列"),
+];
+
+/// 一个真实工作树的一次索引事务。占用 Git 本身识别的 index.lock，让其他 Git 写入者也能看见。
+struct IndexEdit {
+    /// 当前关联工作树自己的 Git 管理目录。
+    git_dir: PathBuf,
+    /// 用户正在使用的实际索引。
+    index: PathBuf,
+    /// 自己成功独占创建的锁。只有持有者负责移除。
+    lock: PathBuf,
+    /// 交给 Git 和其钩子的完整索引副本，与共享索引片段位于同一目录。
+    draft: PathBuf,
+    /// 提交已发生但安装索引失败时，留下可恢复的结果并向用户报告位置。
+    preserve_draft: bool,
+}
+
+impl IndexEdit {
+    /// Git 自己解析关联工作树目录，读不到原索引时仅允许尚未创建索引的正常场景。
+    fn begin(root: &Path) -> Result<Self, String> {
+        let mut cmd = git_command(root);
+        cmd.args(["rev-parse", "--absolute-git-dir"]);
+        let bytes = run(cmd, ERROR_LIMIT)?.checked()?;
+        let dir = std::str::from_utf8(&bytes).map_err(|_| "无法识别 Git 管理目录编码")?;
+        let git_dir = PathBuf::from(dir.trim_end_matches(['\r', '\n']));
+        let index = git_dir.join("index");
+        let lock = git_dir.join("index.lock");
+        fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&lock)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    "Git 暂存区正被其他操作锁定，请等该操作结束后刷新。".into()
+                } else {
+                    format!("无法锁定 Git 暂存区：{e}")
+                }
+            })?;
+        let draft = git_dir.join(format!("fast-project-index-{}", uuid::Uuid::new_v4()));
+        let transaction = Self {
+            git_dir,
+            index,
+            lock,
+            draft,
+            preserve_draft: false,
+        };
+        match fs::copy(&transaction.index, &transaction.draft) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !transaction.index.exists() => {}
+            Err(e) => return Err(format!("无法读取原暂存区：{e}")),
+        }
+        Ok(transaction)
+    }
+
+    /// 自定义索引只在这个子进程及其钩子中生效。Git 会正常加锁、运行过滤器并处理稀疏索引。
+    fn command(&self, root: &Path, args: &[&str]) -> Command {
+        let mut cmd = git_command(root);
+        cmd.env("GIT_INDEX_FILE", &self.draft).args(args);
+        cmd
+    }
+
+    /// 同文件系统内原子替换索引。直到安装完毕，其他 Git 仍不能写入真实索引。
+    fn install(&mut self, committed: bool) -> Result<(), String> {
+        fs::rename(&self.draft, &self.index).map_err(|e| {
+            if committed {
+                self.preserve_draft = true;
+                format!(
+                    "提交已创建，但暂存区安装失败：{e}。请刷新历史核对后再操作，已保留恢复索引：{}",
+                    self.draft.display()
+                )
+            } else {
+                format!("暂存区保存失败，原暂存区已保留：{e}")
+            }
+        })
+    }
+}
+
+impl Drop for IndexEdit {
+    /// 只清理本次创建的临时索引和锁，从不清理其他 Git 客户端的既有锁文件。
+    fn drop(&mut self) {
+        if !self.preserve_draft {
+            let _ = fs::remove_file(&self.draft);
+        }
+        let _ = fs::remove_file(&self.lock);
+    }
+}
+
+/// 在真实索引已锁定时重读状态，避免另一客户端的暂存更新或分支切换误入当前操作。
+fn checked_snapshot(root: &Path, expected: &str) -> Result<GitRepository, String> {
+    let snapshot = repository(root)?;
+    if snapshot.write_token != expected {
+        return Err("当前分支、HEAD 或暂存内容已变化，请刷新并核对后重试。".into());
+    }
+    Ok(snapshot)
+}
+
+/// 并行排空写操作的输出，仅保留有限诊断。钩子输出再多也不能中途杀掉已经开始的提交。
+fn diagnostic(mut reader: impl Read) -> String {
+    let mut head = Vec::new();
+    let _ = (&mut reader)
+        .take(ERROR_LIMIT as u64)
+        .read_to_end(&mut head);
+    let _ = io::copy(&mut reader, &mut io::sink());
+    String::from_utf8_lossy(&head).trim().to_owned()
+}
+
+/// 运行一个用户明确触发的写命令，提交说明通过 stdin 原样传入，不拼接命令行。
+fn execute(mut cmd: Command, input: Option<&str>) -> Result<(), String> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("无法启动 Git：{e}"))?;
+    let stdout = child.stdout.take().expect("已请求 stdout 管道");
+    let stderr = child.stderr.take().expect("已请求 stderr 管道");
+    thread::scope(|scope| {
+        let out = scope.spawn(move || diagnostic(stdout));
+        let err = scope.spawn(move || diagnostic(stderr));
+        if let Some(message) = input {
+            // Git 可能因身份或配置问题提前退出；保留它的退出原因。
+            let _ = child
+                .stdin
+                .take()
+                .expect("已请求输入管道")
+                .write_all(message.as_bytes());
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("无法等候 Git 完成，请刷新核对当前状态：{e}"))?;
+        let stderr = err.join().unwrap_or_default();
+        let stdout = out.join().unwrap_or_default();
+        if status.success() {
+            return Ok(());
+        }
+        let explanation = [stderr.as_str(), stdout.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if explanation.contains("identity unknown")
+            || explanation.contains("auto-detect email")
+            || explanation.contains("empty ident")
+            || explanation.contains("auto-detection is disabled")
+        {
+            return Err(format!(
+                "Git 提交身份未配置完整，请设置 user.name 和 user.email 后重试。\n{explanation}"
+            ));
+        }
+        if explanation.is_empty() {
+            return Err(format!(
+                "Git 操作未完成（{status}），请检查本地钩子与 Git 配置。"
+            ));
+        }
+        Err(format!("Git 操作未完成：{explanation}"))
+    })
+}
+
+/// 只保留目标文件以外的暂存条目。按原始新增/删除分开比较，重命名配对变化不会误判为额外修改。
+fn other_staged(edit: &IndexEdit, root: &Path, paths: &[&str]) -> Result<Vec<u8>, String> {
+    let cmd = edit.command(
+        root,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "-z",
+            "--no-abbrev",
+            "--no-renames",
+            "--no-relative",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--",
+        ],
+    );
+    let output = run(cmd, STATUS_LIMIT)?;
+    if output.stdout.len() > STATUS_LIMIT {
+        return Err("暂存清单超过 32 MiB，请在终端中核对后操作。".into());
+    }
+    let bytes = output.checked()?;
+    let mut pairs = bytes.split_inclusive(|b| *b == 0);
+    let mut outside = Vec::new();
+    while let Some(metadata) = pairs.next() {
+        let path = pairs.next().ok_or("无法核对 Git 暂存条目")?;
+        if !paths
+            .iter()
+            .any(|target| path.strip_suffix(&[0]) == Some(target.as_bytes()))
+        {
+            outside.extend_from_slice(metadata);
+            outside.extend_from_slice(path);
+        }
+    }
+    Ok(outside)
+}
+
+/// 阻止文件变成目录后被 Git 递归暂存；跟踪的子模块指针仍交由 Git 按单个条目处理。
+fn check_add_path(edit: &IndexEdit, root: &Path, path: &str) -> Result<(), String> {
+    let mut current = root.to_owned();
+    let mut parts = Path::new(path).components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part.as_os_str());
+        let metadata = match fs::symlink_metadata(&current) {
+            Ok(value) => value,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("无法检查待暂存路径：{e}")),
+        };
+        if is_link(&metadata) && (parts.peek().is_some() || !metadata.is_symlink()) {
+            return Err("文件路径包含目录联接或特殊链接，请在对应目录中核对后操作。".into());
+        }
+        if parts.peek().is_none() && metadata.is_dir() {
+            let mut cmd = edit.command(root, &["ls-files", "--stage", "-z", "--"]);
+            cmd.arg(path);
+            let output = run(cmd, STATUS_LIMIT)?.checked()?;
+            if !output.starts_with(b"160000 ")
+                || !output
+                    .split(|b| *b == b'\t')
+                    .nth(1)
+                    .is_some_and(|p| p.strip_suffix(&[0]) == Some(path.as_bytes()))
+            {
+                return Err("所选路径是目录，请刷新后逐个选择其中的文件。".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 已暂存行恢复为 HEAD 的索引内容（首次提交前移出索引）；其他层只暂存所选文件的当前完整版本。
+pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<(), String> {
+    validate_path(&change.path)?;
+    if let Some(old) = &change.original_path {
+        validate_path(old)?;
+    }
+    let root = Worktree::find_root(project)?;
+    let mut edit = IndexEdit::begin(&root)?;
+    let snapshot = checked_snapshot(&root, expected)?;
+    if !snapshot.changes.contains(change) {
+        return Err("该文件的改动层或路径已变化，请刷新后重试。".into());
+    }
+    if change.status == 'U' {
+        return Err("文件存在未解决的冲突，请先完成冲突处理。".into());
+    }
+    let mut paths = vec![change.path.as_str()];
+    if change.status == 'R' {
+        if let Some(old) = change.original_path.as_deref() {
+            paths.push(old);
+        }
+    }
+    let before = other_staged(&edit, &root, &paths)?;
+    let args: &[&str] = if change.layer == GitLayer::Staged {
+        if snapshot.head_state == "unborn" {
+            &["update-index", "--force-remove", "--"]
+        } else {
+            &["reset", "--quiet", "HEAD", "--"]
+        }
+    } else if change.status == 'D' {
+        &["update-index", "--force-remove", "--"]
+    } else {
+        for path in &paths {
+            check_add_path(&edit, &root, path)?;
+        }
+        &["add", "--all", "--"]
+    };
+    let mut cmd = edit.command(&root, args);
+    cmd.args(&paths);
+    execute(cmd, None)?;
+    if other_staged(&edit, &root, &paths)? != before {
+        return Err(
+            "此路径存在文件与目录冲突，会连带修改其他暂存项。原暂存区已保留，请在终端核对。".into(),
+        );
+    }
+    edit.install(false)
+}
+
+/// 使用当前索引提交，Git 执行签名、钩子与引用更新。提交已创建时成功返回，附带可选的索引恢复提示。
+pub fn commit(project: &Path, expected: &str, message: &str) -> Result<Option<String>, String> {
+    if message.trim().is_empty() || message.contains('\0') {
+        return Err("请输入有效的提交说明。".into());
+    }
+    let root = Worktree::find_root(project)?;
+    let mut edit = IndexEdit::begin(&root)?;
+    let snapshot = checked_snapshot(&root, expected)?;
+    for (marker, operation) in ACTIVE_OPERATIONS {
+        if edit
+            .git_dir
+            .join(marker)
+            .try_exists()
+            .map_err(|e| format!("无法核对 Git 操作状态：{e}"))?
+        {
+            return Err(format!(
+                "正在进行{operation}，请先完成或中止该操作再创建普通提交。"
+            ));
+        }
+    }
+    if snapshot.changes.iter().any(|item| item.status == 'U') {
+        return Err("暂存区有未解决的冲突，请先处理冲突。".into());
+    }
+    if !snapshot
+        .changes
+        .iter()
+        .any(|item| item.layer == GitLayer::Staged)
+    {
+        return Err("暂存区为空，请先暂存要提交的文件。".into());
+    }
+    let cmd = edit.command(&root, &["commit", "--file=-"]);
+    execute(cmd, Some(message))?;
+    Ok(edit.install(true).err())
+}

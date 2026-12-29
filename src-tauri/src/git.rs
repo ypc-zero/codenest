@@ -13,6 +13,8 @@ use std::{
 
 #[path = "git_history.rs"]
 pub mod history;
+#[path = "git_write.rs"]
+pub mod write;
 
 /// 单次预览允许发送到桌面的最大字节数，超过后提示用户用编辑器查看。
 const PREVIEW_LIMIT: usize = 256 * 1024;

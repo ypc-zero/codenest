@@ -75,6 +75,34 @@ async fn run_project_git<T: Send + 'static>(
         .map_err(|e| format!("后台 Git 操作失败：{e}"))?
 }
 
+/// 在所选工作树中暂存或取消暂存一个文件，写入前在索引锁内复核界面看到的状态。
+#[tauri::command]
+async fn git_set_staged(
+    state: State<'_, AppState>,
+    project_id: String,
+    change: git::GitChange,
+    expected: String,
+) -> Result<(), String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::write::set_staged(&dir, &change, &expected)
+    })
+    .await
+}
+
+/// 普通本地提交只使用现有暂存内容。已创建提交的情况下，返回可选的索引恢复提示供界面显示。
+#[tauri::command]
+async fn git_commit_staged(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    message: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::write::commit(&dir, &expected, &message)
+    })
+    .await
+}
+
 /// 在后台读取所选工作树，首页和其他项目不会触发查询。
 #[tauri::command]
 async fn git_repository(
@@ -447,6 +475,8 @@ pub fn run() {
             git_repository,
             git_file_diff,
             git_open_file,
+            git_set_staged,
+            git_commit_staged,
             git_history_refs,
             git_history_page,
             git_commit_detail,
