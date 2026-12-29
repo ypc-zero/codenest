@@ -15,6 +15,8 @@ use std::{
 pub mod branches;
 #[path = "git_history.rs"]
 pub mod history;
+#[path = "git_init.rs"]
+pub mod init;
 #[path = "git_write.rs"]
 pub mod write;
 
