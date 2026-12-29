@@ -161,6 +161,73 @@ async fn git_tracking(
     run_project_git(&state, &project_id, |dir| git::tracking::read(&dir)).await
 }
 
+/// 基于本机跟踪引用生成上游预览。索引与当前工作台不符时要求重新核对。
+#[tauri::command]
+async fn git_advance_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::advance::AdvancePreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::preview(&dir, &expected)
+    })
+    .await
+}
+
+/// 查询预览中仅上游可达的提交页。翻页不会访问远端或移动分支。
+#[tauri::command]
+async fn git_incoming_page(
+    state: State<'_, AppState>,
+    project_id: String,
+    comparison: git::advance::Comparison,
+    offset: u32,
+    limit: u32,
+) -> Result<git::history::HistoryPage, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        comparison.page(&dir, offset, limit)
+    })
+    .await
+}
+
+/// 比较预览基点与上游提交的文件树，不叠加用户工作区或暂存区的改动。
+#[tauri::command]
+async fn git_incoming_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    comparison: git::advance::Comparison,
+) -> Result<Vec<git::history::CommitFile>, String> {
+    run_project_git(&state, &project_id, move |dir| comparison.files(&dir)).await
+}
+
+/// 只在用户选中文件时读取快照补丁，重命名保留新旧两个路径。
+#[tauri::command]
+async fn git_incoming_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    comparison: git::advance::Comparison,
+    path: String,
+    original_path: Option<String>,
+) -> Result<git::GitDiff, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        comparison.diff(&dir, &path, original_path.as_deref())
+    })
+    .await
+}
+
+/// 确认后只接受预览版本。目标分支与完整提交均从工作树重新解析，禁止前端指定任意引用。
+#[tauri::command]
+async fn git_fast_forward(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    token: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::apply(&dir, &expected, &token)
+    })
+    .await
+}
+
 /// 在本机检查已保存项目的远端配置，传给前端的说明不含地址、用户和认证信息。
 #[tauri::command]
 async fn git_fetch_preview(
@@ -619,6 +686,11 @@ pub fn run() {
             git_set_staged,
             git_commit_staged,
             git_tracking,
+            git_advance_preview,
+            git_incoming_page,
+            git_incoming_files,
+            git_incoming_diff,
+            git_fast_forward,
             git_fetch_preview,
             git_fetch_remote,
             git_cancel_fetch,

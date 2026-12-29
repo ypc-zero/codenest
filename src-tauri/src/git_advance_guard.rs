@@ -35,6 +35,8 @@ fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), S
     };
     for (lock, name) in [
         (git_dir.join("ORIG_HEAD.lock"), "ORIG_HEAD"),
+        (common.join("packed-refs.lock"), "打包引用"),
+        (git_dir.join("MERGE_AUTOSTASH"), "自动搁置"),
         (branch_lock, "当前分支"),
         (git_dir.join("reftable/tables.list.lock"), "工作树引用"),
     ] {
@@ -44,6 +46,19 @@ fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), S
         {
             return Err(format!("Git 正在更新{name}，请稍后刷新再快进。"));
         }
+    }
+    // 外部工具可强制将同一分支检出到两棵树。只移动共享引用会让另一棵树的索引与 HEAD 分离。
+    let mut command = git_command(root);
+    command.args(["worktree", "list", "--porcelain", "-z"]);
+    let entries = bounded(command, STATUS_LIMIT, "关联工作树清单")?;
+    let expected = format!("branch refs/heads/{branch}");
+    if entries
+        .split(|byte| *byte == 0)
+        .filter(|row| *row == expected.as_bytes())
+        .count()
+        != 1
+    {
+        return Err("无法确认当前分支仅由这一棵工作树检出，请先检查关联工作树。".into());
     }
     Ok(())
 }
@@ -146,6 +161,7 @@ pub fn check(
     // 禁用重命名识别，让源路径按删除、目标路径按新增分别检查。NUL 分隔保留空格、换行等原始字符。
     let mut cmd = git_command(root);
     cmd.args([
+        "--no-replace-objects",
         "diff-tree",
         "-r",
         "--no-commit-id",
