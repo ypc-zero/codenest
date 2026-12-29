@@ -1,7 +1,7 @@
 use crate::{
     launcher,
     model::*,
-    scanner::{scan_entries, walk_source, Progress, SCAN_BATCH_SIZE},
+    scanner::{scan_entries, walk_source, BatchCounts, Progress, SCAN_BATCH_SIZE},
     store::{self, Action, Store},
 };
 use std::{
@@ -409,7 +409,7 @@ fn scan_entries_respects_removal_between_directories() {
     .unwrap();
     assert_eq!(
         (progress.added, progress.existing, progress.skipped),
-        (0, 2, 0)
+        (0, 1, 1)
     );
     let store = state.store.lock().unwrap();
     assert!(store.data.projects.is_empty());
@@ -458,7 +458,10 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
         || false,
         |paths| {
             found.extend_from_slice(paths);
-            Ok(paths.len())
+            Ok(BatchCounts {
+                added: paths.len(),
+                ..Default::default()
+            })
         },
         |_| {},
     )
@@ -474,7 +477,10 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
         || false,
         |paths| {
             found.extend_from_slice(paths);
-            Ok(paths.len())
+            Ok(BatchCounts {
+                added: paths.len(),
+                ..Default::default()
+            })
         },
         |_| {},
     )
@@ -488,7 +494,12 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
         &source,
         &mut progress,
         || visited.fetch_add(1, Ordering::Relaxed) >= 2,
-        |paths| Ok(paths.len()),
+        |paths| {
+            Ok(BatchCounts {
+                added: paths.len(),
+                ..Default::default()
+            })
+        },
         |_| {},
     )
     .unwrap();
@@ -568,7 +579,10 @@ fn ignored_project_does_not_hide_children() {
         || false,
         |paths| {
             found.extend_from_slice(paths);
-            Ok(paths.len())
+            Ok(BatchCounts {
+                added: paths.len(),
+                ..Default::default()
+            })
         },
         |_| {},
     )

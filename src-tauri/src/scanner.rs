@@ -15,6 +15,17 @@ use tauri::{AppHandle, Emitter, Manager};
 /// 每次进度通知最多合并的目录数，限制一次事务和数据锁的持有时间。
 pub(crate) const SCAN_BATCH_SIZE: usize = 16;
 
+/// 单批合并的最终分类，事务失败时整批计数都不进入已公布的进度。
+#[derive(Default)]
+pub(crate) struct BatchCounts {
+    /// 新导入的项目数。
+    pub added: usize,
+    /// 已存在的项目数，包含恢复可用状态和补来源关联的项目。
+    pub existing: usize,
+    /// 遍历期间新进入来源忽略列表的项目数。
+    pub skipped: usize,
+}
+
 /// 扫描进度事件，不伪造无法确定的总进度百分比。
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -57,12 +68,14 @@ fn attributes(metadata: &fs::Metadata) -> (bool, bool) {
 fn flush_entries(
     paths: &mut Vec<String>,
     progress: &mut Progress,
-    found: &mut impl FnMut(&[String]) -> Result<usize, String>,
+    found: &mut impl FnMut(&[String]) -> Result<BatchCounts, String>,
 ) -> Result<(), String> {
     if !paths.is_empty() {
-        let added = found(paths)?;
-        progress.added += added;
-        progress.existing += paths.len() - added;
+        let counts = found(paths)?;
+        debug_assert_eq!(counts.added + counts.existing + counts.skipped, paths.len());
+        progress.added += counts.added;
+        progress.existing += counts.existing;
+        progress.skipped += counts.skipped;
         paths.clear();
     }
     Ok(())
@@ -73,7 +86,7 @@ pub(crate) fn walk_source(
     source: &Source,
     progress: &mut Progress,
     cancelled: impl Fn() -> bool,
-    mut found: impl FnMut(&[String]) -> Result<usize, String>,
+    mut found: impl FnMut(&[String]) -> Result<BatchCounts, String>,
     mut report: impl FnMut(&Progress),
 ) -> Result<(), String> {
     // 根目录不可访问时不刷新原项目可用状态，避免将离线盘误判成删除。
@@ -182,28 +195,34 @@ pub(crate) fn scan_entries(
                 .find(|s| s.id == source.id)
                 .ok_or("来源不存在")?;
             let mut next = None;
-            let mut added = 0;
+            let mut counts = BatchCounts::default();
             for path in paths {
+                // 来源快照可能早于用户的移除操作，必须按锁内最新记录计入跳过数量。
+                if current_source.ignored.contains(path) {
+                    counts.skipped += 1;
+                    continue;
+                }
                 // 与 merge_project 的路径和来源规则一致。同批内有重复路径时也只合并一次。
                 let current = next.as_ref().unwrap_or(&store.data);
-                if current_source.ignored.contains(path)
-                    || current.projects.iter().any(|project| {
-                        project.path == *path
-                            && project.available
-                            && project.source_ids.contains(&current_source.id)
-                    })
-                {
+                if current.projects.iter().any(|project| {
+                    project.path == *path
+                        && project.available
+                        && project.source_ids.contains(&current_source.id)
+                }) {
+                    counts.existing += 1;
                     continue;
                 }
                 let snapshot = next.get_or_insert_with(|| store.data.clone());
                 if merge_project(snapshot, path.clone(), Some(current_source)) {
-                    added += 1;
+                    counts.added += 1;
+                } else {
+                    counts.existing += 1;
                 }
             }
             if let Some(snapshot) = next {
                 store.commit(snapshot)?;
             }
-            Ok(added)
+            Ok(counts)
         },
         report,
     )
