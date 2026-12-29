@@ -33,7 +33,7 @@ pub struct Tracking {
 }
 
 /// 使用统一的离线环境并限制输出。只有无诊断的退出码 1 才表示缺少配置或 HEAD 已分离。
-fn query(root: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn query(root: &Path, args: &[&str]) -> Result<Option<Vec<u8>>, String> {
     let mut cmd = git_command(root);
     cmd.arg("--no-replace-objects").args(args);
     let output = run(cmd, METADATA_LIMIT).map_err(|_| QUERY_ERROR)?;

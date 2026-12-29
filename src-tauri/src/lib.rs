@@ -161,6 +161,43 @@ async fn git_tracking(
     run_project_git(&state, &project_id, |dir| git::tracking::read(&dir)).await
 }
 
+/// 在本机检查已保存项目的远端配置，传给前端的说明不含地址、用户和认证信息。
+#[tauri::command]
+async fn git_fetch_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    remote: String,
+    expected: String,
+) -> Result<git::fetch::FetchPreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::fetch::preview(&dir, &remote, &expected)
+    })
+    .await
+}
+
+/// 必须携带原工作树和已核对目标的版本。只有此命令能为所选远端启动获取进程。
+#[tauri::command]
+async fn git_fetch_remote(
+    state: State<'_, AppState>,
+    project_id: String,
+    remote: String,
+    expected: String,
+    token: String,
+    operation_id: String,
+) -> Result<(), String> {
+    let job = git::fetch::Job::register(&project_id, &operation_id)?;
+    run_project_git(&state, &project_id, move |dir| {
+        job.fetch(&dir, &remote, &expected, &token)
+    })
+    .await
+}
+
+/// 只通知已登记的本次任务，实际退出及最终结果仍由原获取请求报告。
+#[tauri::command]
+fn git_cancel_fetch(project_id: String, operation_id: String) -> Result<bool, String> {
+    git::fetch::cancel(&project_id, &operation_id)
+}
+
 /// 只读获取保存项目所属工作树的本地分支、占用路径与禁止切换原因，版本须匹配当前仓库快照。
 #[tauri::command]
 async fn git_local_branches(
@@ -582,6 +619,9 @@ pub fn run() {
             git_set_staged,
             git_commit_staged,
             git_tracking,
+            git_fetch_preview,
+            git_fetch_remote,
+            git_cancel_fetch,
             git_local_branches,
             git_switch_branch,
             git_history_refs,
