@@ -2,6 +2,7 @@ import { computed, ref, toRaw } from 'vue'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
+import type { CloneResult } from '@/lib/gitClone'
 import type { Action, Project, ScanProgress, Snapshot, Tool } from '@/lib/types'
 import { previewAction, previewData } from '@/lib/preview'
 import { storageKey } from '@/lib/storage'
@@ -16,6 +17,11 @@ export const data = ref<Snapshot>({ schemaVersion: 1, projects: [], sources: [],
 export const scan = ref<ScanProgress>({ running: false, source: '', processed: 0, added: 0, existing: 0, skipped: 0, failed: 0, cancelled: false, error: '' })
 /** 尚未完成的资料提交数。 */
 export const pending = ref(0)
+/** 配置导入会替换整个清单，从排队到写回期间都不接受新的克隆确认。 */
+const importing = ref(false)
+/** 扫描状态由事件维护，最终互斥仍由原生端在执行前复核。 */
+export const cloneBlocked = computed(() => scan.value.running ? '正在扫描项目，请在扫描结束后再克隆。'
+  : importing.value ? '正在导入配置，请在导入完成后再克隆。' : '')
 /** 用户反馈；错误保留到手动关闭。 */
 export const notice = ref<{ text: string; error: boolean; undo?: () => void } | null>(null)
 /** 启动中的项目标识，避免双击重复启动。 */
@@ -37,16 +43,36 @@ export function notify(text: string, error = false, undo?: () => void) {
 /** 将可能为 Vue Proxy 的业务对象复制为可序列化普通对象。 */
 export function clone<T>(value: T): T { return JSON.parse(JSON.stringify(toRaw(value))) as T }
 
-/** 提交有返回快照的操作，失败保留原状态和编辑输入。 */
-async function change(job: () => Promise<Snapshot>, message = ''): Promise<boolean> {
+/** 将写入和快照应用作为同一个任务排队。失败只交给当前调用者，不能阻塞后续保存。 */
+function enqueue<T>(job: () => Promise<T>): Promise<T> {
   pending.value++
-  const result = queue.then(async () => {
+  /** 返回给当前调用者的真实结果，与只负责串行等待的队尾分离。 */
+  const result = queue.then(job).finally(() => { pending.value-- })
+  queue = result.then(() => undefined, () => undefined)
+  return result
+}
+
+/** 提交有返回快照的操作，失败保留原状态和编辑输入。 */
+function change(job: () => Promise<Snapshot>, message = ''): Promise<boolean> {
+  return enqueue(async () => {
     try { data.value = await job(); if (message) notify(message); return true }
     catch (error) { notify(String(error), true); return false }
-    finally { pending.value-- }
   })
-  queue = result
-  return result
+}
+
+/** 原生命令已完成添加，无需再次调用 add_project。异常留在弹窗内脱敏，避免把地址写进全局提示。 */
+export function cloneProject(run: () => Promise<CloneResult>): Promise<CloneResult> {
+  return enqueue(async () => {
+    if (!native) throw new Error('请在桌面应用中克隆仓库。')
+    if (cloneBlocked.value) throw new Error(cloneBlocked.value)
+    /** 已经落盘的命令结果，即使清单写入失败也要交给完成页。 */
+    const result = await run()
+    if (result.added) {
+      data.value = result.added.snapshot
+      if (notice.value?.undo) notice.value = null
+    }
+    return result
+  })
 }
 
 /** 读取刚提交的资料，避免在行内输入框失焦保存期间打开旧版本的完整表单。 */
@@ -110,10 +136,19 @@ export async function initialize(): Promise<() => void> {
   return unlisten
 }
 
+/** 选择一个现有目录，调用方根据表单用途设置标题并自行处理选择器异常。 */
+export function chooseDirectory(title: string): Promise<string | null> {
+  if (!native) return Promise.resolve(null)
+  return open({ directory: true, multiple: false, title })
+}
+
 /** 选择目录或可执行程序；预览环境明确提示本机能力不可用。 */
 export async function choosePath(folder = true): Promise<string | null> {
   if (!native) { notify('请在桌面应用中选择本机文件或目录', true); return null }
-  try { return await open({ directory: folder, multiple: false, title: folder ? '选择项目目录' : '选择可执行程序', filters: folder ? undefined : [{ name: '可执行程序', extensions: ['exe'] }] }) as string | null }
+  try {
+    if (folder) return await chooseDirectory('选择项目目录')
+    return await open({ directory: false, multiple: false, title: '选择可执行程序', filters: [{ name: '可执行程序', extensions: ['exe'] }] })
+  }
   catch (error) { notify(String(error), true); return null }
 }
 
@@ -193,8 +228,13 @@ export async function previewImport(): Promise<Snapshot | null> {
 }
 
 /** 保存用户确认过的导入内容，后端先备份再事务替换。 */
-export function importConfig(snapshot: Snapshot) {
-  if (native) return change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份')
+export async function importConfig(snapshot: Snapshot) {
+  if (native) {
+    if (importing.value) return false
+    importing.value = true
+    try { return await change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份') }
+    finally { importing.value = false }
+  }
   return change(async () => {
     localStorage.setItem(previewKey, JSON.stringify(snapshot))
     return snapshot
