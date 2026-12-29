@@ -275,6 +275,27 @@ fn verify_options(
     Ok(())
 }
 
+/// Git 所用的 HTTP 客户端可能对复用连接上没有回执的 POST 重新发送整个请求。
+/// 让分支通告和实际写入各用独立连接。用户的认证头、代理和按 URL 清空头部的指令保持原顺序。
+fn single_request(settings: &mut Vec<(String, String)>) {
+    super::transport::pin_endpoint(settings);
+    let original = std::mem::take(settings);
+    settings.push(("http.version".into(), "HTTP/1.1".into()));
+    settings.push(("http.extraheader".into(), "Connection: close".into()));
+    for (key, value) in original {
+        if key.starts_with("http.") && key.ends_with(".version") {
+            continue;
+        }
+        if key.starts_with("http.") && key.ends_with(".extraheader") && value.is_empty() {
+            // Git 用空值清空之前累积的所有额外请求头，须在同一个作用域补回关闭连接的要求。
+            settings.push((key.clone(), value));
+            settings.push((key, "Connection: close".into()));
+        } else {
+            settings.push((key, value));
+        }
+    }
+}
+
 /// 为本地短分支选择完整的 refs/heads/ 目标。允许异名上游和首次发布，调用方另行核对工作树和提交。
 /// Git 分别展开获取与推送地址，逐字相同后才保留一个固定地址，防止同一主机下的不同仓库混用。
 pub(super) fn select(
@@ -327,7 +348,7 @@ pub(super) fn select(
     let mut settings = target::connection(root, remote, protocol, &push)
         .map_err(|_| "无法使用当前传输配置推送，请核对协议策略、SSH 客户端和部分克隆设置。")?;
     if matches!(protocol, "http" | "https") {
-        super::transport::pin_endpoint(&mut settings);
+        single_request(&mut settings);
     }
     let tips = verify_references(root, branch, remote, &reference)?;
     (root, branch, remote, destination, config, &tips).hash(&mut version);

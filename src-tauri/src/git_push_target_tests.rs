@@ -117,6 +117,43 @@ fn recheck_observes_changed_settings_or_tips_without_rebuilding_the_plan() {
     assert!(tracked.recheck(root, LOCAL, "origin").is_err());
 }
 
+/// 兼容按仓库重设认证头的配置。仅限定本次推送的连接模式，保留用户作用域和实际请求头顺序。
+#[test]
+fn separate_http_connections_keep_header_resets_and_scoped_credentials() {
+    let scoped = "http.https://example.invalid/.extraheader";
+    let mut settings = vec![
+        (
+            "http.https://example.invalid/.version".to_owned(),
+            "HTTP/2".to_owned(),
+        ),
+        ("http.extraheader".into(), "X-Previous: sample".into()),
+        (scoped.into(), String::new()),
+        (scoped.into(), "X-Current: sample".into()),
+        (
+            "remote.origin.url".into(),
+            "https://example.invalid/team".into(),
+        ),
+    ];
+    super::single_request(&mut settings);
+    let entries: Vec<_> = settings
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(
+        entries,
+        [
+            ("http.version", "HTTP/1.1"),
+            ("http.extraheader", "Connection: close"),
+            ("http.followredirects", "false"),
+            ("http.extraheader", "X-Previous: sample"),
+            (scoped, ""),
+            (scoped, "Connection: close"),
+            (scoped, "X-Current: sample"),
+            ("remote.origin.url", "https://example.invalid/team"),
+        ]
+    );
+}
+
 /// 更具体的 URL 规则会覆盖普通命令行参数，最终连接配置中不能遗留这类重定向例外。
 #[test]
 fn pins_http_url_despite_host_specific_redirects_and_rejects_passwords() {
