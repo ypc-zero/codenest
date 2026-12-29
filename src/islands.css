@@ -48,6 +48,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   --accent: #1E1D1A;
   --accent-h: #34322D;
   --accent-ink: #FAF9F6;
+  --brand-inner: #B7B1A4;
+  --brand-core: #D99B26;
   --focus: #4B4842;
   --focus-soft: rgba(30, 29, 26, 0.13);
   --star: #C28718;
@@ -91,6 +93,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   --accent: #2563EB;
   --accent-h: #1D4ED8;
   --accent-ink: #FFFFFF;
+  --brand-inner: #BFDBFE;
+  --brand-core: #FFFFFF;
   --focus: #2563EB;
   --focus-soft: rgba(37, 99, 235, 0.15);
   --star: #D97706;
@@ -134,6 +138,8 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   --accent: #F0F1F4;
   --accent-h: #FFFFFF;
   --accent-ink: #0D0E11;
+  --brand-inner: #6B7280;
+  --brand-core: #D99B26;
   --focus: rgba(240, 241, 244, 0.6);
   --focus-soft: rgba(240, 241, 244, 0.14);
   --star: #E6B34A;

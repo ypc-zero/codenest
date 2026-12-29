@@ -1,6 +1,8 @@
-<!-- 原生矢量应用图标：蓝色文件夹，构建工具据此生成 Windows 所需的图标格式。 -->
+<!-- 原生矢量应用图标：CodeNest 代码巢（Nested Brackets），构建工具据此生成 Windows 所需的图标格式。 -->
 <svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
-  <rect x="8" y="8" width="240" height="240" rx="52" fill="#2563eb"/>
-  <path d="M58 72h53l18 20h69v91a13 13 0 0 1-13 13H71a13 13 0 0 1-13-13z" fill="none" stroke="white" stroke-width="12" stroke-linejoin="round"/>
-  <path d="M60 113h136" stroke="white" stroke-width="12" stroke-linecap="round"/>
+  <rect x="12" y="12" width="232" height="232" rx="54" fill="#1E1D1A"/>
+  <rect x="13" y="13" width="230" height="230" rx="53" fill="none" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="2"/>
+  <path d="M48 124 L112 184 Q128 198 144 184 L208 124" fill="none" stroke="#FAF9F6" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M74 100 L116 140 Q128 151 140 140 L182 100" fill="none" stroke="#B7B1A4" stroke-width="18" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="108" y="64" width="40" height="40" rx="10" transform="rotate(45 128 84)" fill="#D99B26"/>
 </svg>
