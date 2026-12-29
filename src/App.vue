@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { CircleAlert, LoaderCircle, X } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import CommandPalette from '@/components/CommandPalette.vue'
+import GitCloneDialog from '@/components/GitCloneDialog.vue'
 import GitWorkbench from '@/components/GitWorkbench.vue'
 import ProjectList from '@/components/ProjectList.vue'
 import SettingsDialog from '@/components/SettingsDialog.vue'
 import WindowBar from '@/components/WindowBar.vue'
 import WorkspaceDock from '@/components/WorkspaceDock.vue'
 import { appearance, useAppearance } from '@/composables/useAppearance'
+import { useGitClone } from '@/composables/useGitClone'
 import { act, data, initialize, notice, notify } from '@/composables/useWorkspace'
 import { ask, finishPrompt, prompt, promptValue } from '@/composables/useDialog'
 import type { Group } from '@/lib/types'
@@ -33,6 +35,8 @@ const tabs = computed(() => tabIds.value.flatMap(id => projectIndex.value.get(id
 /** 为 null 时不挂载弹窗，避免遮挡底层快捷键或重置当前页面。 */
 const settings = ref<'sources' | 'tools' | 'general' | null>(null)
 const palette = ref<string | null>(null)
+/** 每次打开独立创建克隆表单，关闭后连同预览令牌一起销毁。 */
+const cloning = shallowRef<ReturnType<typeof useGitClone> | null>(null)
 
 /** 订阅扫描事件并获取首次快照。 */
 async function load() {
@@ -104,6 +108,11 @@ async function add() {
   await projectList.value?.addAndLocate()
 }
 
+/** 总览和命令面板共用同一入口。保留原标签，只有显式定位或打开工作台时才切换。 */
+function openClone() {
+  if (!cloning.value) cloning.value = useGitClone()
+}
+
 /** 新建或重命名分组，只提交模型字段，不把侧栏派生信息写入配置。 */
 async function editGroup(group?: Group) {
   const name = await ask({
@@ -115,7 +124,7 @@ async function editGroup(group?: Group) {
 
 /** 模态框和输入法优先处理键盘，防止后台标签接收到前台的操作。 */
 function shortcuts(event: KeyboardEvent) {
-  if (!loaded.value || event.defaultPrevented || event.isComposing || settings.value || palette.value !== null ||
+  if (!loaded.value || event.defaultPrevented || event.isComposing || settings.value || cloning.value || palette.value !== null ||
     prompt.value || document.querySelector('dialog[open], [role="dialog"], [role="menu"]')) return
   const key = event.key.toLowerCase()
   if (event.ctrlKey && !event.altKey && key === 'k') palette.value = ''
@@ -143,18 +152,19 @@ onUnmounted(() => { unlisten?.(); window.removeEventListener('keydown', shortcut
       <WorkspaceDock :active="active" :view="view" @show="view = $event; selectTab('')" @jump="jump"
         @group="editGroup" @palette="palette = ''" @settings="settings = 'sources'" />
       <ProjectList v-show="!active" ref="projectList" :view="view" @show-all="view = 'all'" @open-git="selectTab"
-        @open-palette="palette = '>'" @open-add="add" />
+        @open-palette="palette = '>'" @open-add="add" @open-clone="openClone" />
       <!-- 保留各仓库历史位置、提交草稿和差异选择，只向前台工作台派发快捷键。 -->
       <GitWorkbench v-for="project in tabs" v-show="active === project.id" :key="project.id" :project="project"
         :visible="active === project.id"
-        :active="active === project.id && !settings && palette === null && !prompt"
+        :active="active === project.id && !settings && !cloning && palette === null && !prompt"
         @status="updateGitTabs(gitTabs, project.id, $event)"
         @draft="$event ? drafts.add(project.id) : drafts.delete(project.id)" @back="back" />
     </main>
     <CommandPalette v-if="palette !== null" :initial="palette" @close="palette = null" @add="add" @group="editGroup()"
-      @settings="settings = 'sources'" @jump="jump" @git="selectTab" />
+      @settings="settings = 'sources'" @jump="jump" @git="selectTab" @clone="openClone" />
+    <GitCloneDialog v-if="cloning" :state="cloning" @close="cloning = null" @locate="jump" @open-git="selectTab" @add="add" />
     <SettingsDialog v-if="settings" :initial="settings" @close="settings = null" />
-    <div v-if="notice && !settings" :role="notice.error ? 'alert' : 'status'" class="toast">
+    <div v-if="notice && !settings && !cloning" :role="notice.error ? 'alert' : 'status'" class="toast">
       <CircleAlert v-if="notice.error" class="ic"/><span>{{ notice.text }}</span>
       <button v-if="notice.undo" @click="notice.undo">撤销</button>
       <button aria-label="关闭提示" @click="notice = null"><X class="ic ic-xs"/></button>

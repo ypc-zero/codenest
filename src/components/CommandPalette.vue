@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Component } from 'vue'
-import { Command, Folder, List, Plus, RefreshCw, Settings, Sun } from '@lucide/vue'
+import { Command, Folder, FolderDown, List, Plus, RefreshCw, Settings, Sun } from '@lucide/vue'
 import { appearance, setTone, tones } from '@/composables/useAppearance'
 import { data, defaultTool, launch, notify, startScan } from '@/composables/useWorkspace'
 import { filterProjects, projectName } from '@/lib/projects'
@@ -9,11 +9,15 @@ import type { Project } from '@/lib/types'
 /** 从筛选框输入 > 时直接展示命令。 */
 const props = defineProps<{ initial: string }>()
 /** 先关闭面板再请求新对话框，避免两个焦点范围重叠。 */
-const emit = defineEmits<{ close: []; settings: []; group: []; add: []; jump: [id: string]; git: [id: string] }>()
+const emit = defineEmits<{
+  close: []; settings: []; group: []; add: []; jump: [id: string]; git: [id: string]
+  /** 打开独立的克隆表单，不使用命令面板中的搜索内容作为仓库地址。 */ clone: []
+}>()
 /** 命令与项目统一为可执行项，副标题只在匹配项目时使用。 */
 interface Item {
   /** 候选图标。 */ icon: Component
   /** 命令或项目显示名。 */ label: string
+  /** 可选的命令检索别名，方便用 Git 命令名称定位操作。 */ keywords?: string
   /** 右侧的类别或状态。 */ hint: string
   /** 路径用于区分同名项目。 */ path?: string
   /** 选择后的真实操作。 */ run: (event: KeyboardEvent | MouseEvent) => void
@@ -34,12 +38,13 @@ function open(project: Project, e: KeyboardEvent | MouseEvent) {
   else notify('请先在设置中选择已启用的默认工具。', true)
 }
 
-/** 命令列表只匹配命令名，项目沿用项目总览的多词规则。 */
+/** 命令按名称或别名匹配，项目沿用项目总览的多词规则。 */
 const items = computed<Item[]>(() => {
   const text = query.value.trim()
   const key = text.replace(/^>/, '').trim().toLocaleLowerCase()
   const commands: Item[] = [
     { icon: Plus, label: '添加项目', hint: '目录', run: () => emit('add') },
+    { icon: FolderDown, label: '克隆仓库', keywords: 'git clone', hint: 'Git', run: () => emit('clone') },
     { icon: RefreshCw, label: '刷新全部来源', hint: '扫描', run: () => void startScan() },
     { icon: Plus, label: '新建分组', hint: '整理', run: () => emit('group') },
     { icon: Settings, label: '打开设置', hint: 'Ctrl + ,', run: () => emit('settings') },
@@ -50,12 +55,12 @@ const items = computed<Item[]>(() => {
     { icon: List, label: '切换密度 · ' + (appearance.density === 'dense' ? '紧凑' : '极致'), hint: '外观',
       run: () => { appearance.density = appearance.density === 'dense' ? 'compact' : 'dense' } },
   ]
-  const matched = commands.filter(c => c.label.toLocaleLowerCase().includes(key))
+  const matched = commands.filter(c => c.label.toLocaleLowerCase().includes(key) || c.keywords?.includes(key))
   if (text.startsWith('>')) return matched
   const projects = filterProjects(data.value.projects, { query: text, view: 'all', source: '', status: 'all', sort: 'recent' })
   return projects.slice(0, 7).map<Item>(p => ({
     icon: Folder, label: projectName(p), hint: p.available ? '打开' : '失效', path: p.path, run: e => open(p, e),
-  })).concat(key ? matched : matched.slice(0, 4))
+  })).concat(key ? matched : matched.slice(0, 5))
 })
 watch(items, () => { index.value = 0 })
 /** 关闭时立即释放模态焦点，让调用者继续打开其他弹窗或聚焦列表。 */
