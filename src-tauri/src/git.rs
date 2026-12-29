@@ -31,6 +31,8 @@ pub mod identity;
 pub mod ignore;
 #[path = "git_init.rs"]
 pub mod init;
+#[path = "git_push_target.rs"]
+pub mod push_target;
 #[path = "git_tracking.rs"]
 pub mod tracking;
 #[path = "git_write.rs"]

@@ -17,7 +17,7 @@ use uuid::Uuid;
 #[path = "git_fetch_store.rs"]
 mod store;
 #[path = "git_fetch_target.rs"]
-mod target;
+pub(super) mod target;
 pub use target::FetchPreview;
 
 /// 预检、下载和确认共用两分钟预算。本地引用提交开始后不再强制中断。
