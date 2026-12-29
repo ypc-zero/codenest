@@ -458,7 +458,13 @@ fn clone_record_survives_sqlite_failure_and_allows_manual_recovery() {
          END;",
     )
     .unwrap();
-    let result = crate::record_cloned_project(&state, PathBuf::from(&path));
+    let result = crate::record_cloned_project(
+        &state,
+        crate::git::clone::SavedClone {
+            target: PathBuf::from(&path),
+            can_register: true,
+        },
+    );
     assert!(result.added.is_none());
     assert_eq!(result.target, path);
     assert!(result.warning.unwrap().contains("无需重新克隆"));
@@ -470,7 +476,13 @@ fn clone_record_survives_sqlite_failure_and_allows_manual_recovery() {
     db.execute_batch("DROP TRIGGER clone_fail").unwrap();
     let recovered = crate::register_project(&state, &path).unwrap();
     assert!(recovered.created && recovered.snapshot.projects[0].manual);
-    let same = crate::record_cloned_project(&state, PathBuf::from(&path));
+    let same = crate::record_cloned_project(
+        &state,
+        crate::git::clone::SavedClone {
+            target: PathBuf::from(&path),
+            can_register: true,
+        },
+    );
     assert!(same.warning.is_none());
     let added = same.added.unwrap();
     assert!(!added.created);
@@ -480,6 +492,39 @@ fn clone_record_survives_sqlite_failure_and_allows_manual_recovery() {
     let store = Store::open(fixture.root.join("db"), None).unwrap();
     assert_eq!(store.data.projects.len(), 1);
     assert_eq!(store.data.projects[0].path, path);
+}
+
+/// 已落盘但目录或配置与预览不同，必须保留结果、说明核对步骤，并且不能写入项目数据库。
+#[test]
+fn clone_record_requires_review_when_final_settings_cannot_be_verified() {
+    let fixture = Fixture::new();
+    let state = scan_state(&fixture, Vec::new());
+    let target = PathBuf::from(fixture.directory("待核对的副本"));
+    let marker = target.join("说明.md");
+    fs::write(&marker, "已保存").unwrap();
+    let result = crate::record_cloned_project(
+        &state,
+        crate::git::clone::SavedClone {
+            target: target.clone(),
+            can_register: false,
+        },
+    );
+    assert_eq!(PathBuf::from(&result.target), target);
+    assert!(result.added.is_none());
+    let warning = result.warning.unwrap();
+    assert!(
+        warning.contains("origin")
+            && warning.contains("手动添加")
+            && warning.contains("无需重新克隆")
+    );
+    assert!(crate::registered_paths(&state).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "已保存");
+    drop(state);
+    assert!(Store::open(fixture.root.join("db"), None)
+        .unwrap()
+        .data
+        .projects
+        .is_empty());
 }
 
 /// 真正遍历磁盘以验证深度、隐藏目录、排除名、忽略项和取消。

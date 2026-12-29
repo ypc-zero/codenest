@@ -11,6 +11,12 @@ fn job() -> Job {
     Job::register(&Uuid::new_v4().to_string()).unwrap()
 }
 
+/// 正常样本只有在最终位置的配置和工作树都通过复核后才能自动登记。
+fn registered_target(saved: clone::SavedClone) -> PathBuf {
+    assert!(saved.can_register, "正常样本应通过最终目录与配置复核");
+    saved.target
+}
+
 /// 准备一个普通工作树，内容包括多字节路径、指向另一个分支的提交和附注标签。
 fn worktree() -> Fixture {
     let source = Fixture::new();
@@ -65,7 +71,7 @@ fn clone_local_repository_is_independent_and_only_copies_committed_files() {
     assert!(!serde_json::to_string(&preview)
         .unwrap()
         .contains(source.0.file_name().unwrap().to_str().unwrap()));
-    let target = job().run(&input, &[], &preview.token).unwrap();
+    let target = registered_target(job().run(&input, &[], &preview.token).unwrap());
     assert_eq!(target, parent.0.join(FOLDER));
     assert_eq!(names(&parent), [FOLDER]);
     assert_eq!(
@@ -142,7 +148,7 @@ fn add_remote_and_publish_then_clone_link_push_and_advance() {
 
     // 克隆后的 origin 独立于发布端的远端命名。新建异名分支，选择已有的 origin/main。
     let view = input.preview(&[]).unwrap();
-    let copy = job().run(&input, &[], &view.token).unwrap();
+    let copy = registered_target(job().run(&input, &[], &view.token).unwrap());
     parent.git(&[
         "-C",
         copy.to_str().unwrap(),
@@ -214,7 +220,7 @@ fn clone_bare_empty_and_missing_default_branch_are_distinguished() {
         preview.folder,
         bare.0.file_name().unwrap().to_str().unwrap()
     );
-    let empty = job().run(&input, &[], &preview.token).unwrap();
+    let empty = registered_target(job().run(&input, &[], &preview.token).unwrap());
     assert_eq!(repository(&empty).unwrap().head_state, "unborn");
     let work = worktree();
     // 默认样本命令禁止全部传输。这里仅开放文件协议，地址由本测试生成且仅指向临时裸仓。
@@ -226,7 +232,7 @@ fn clone_bare_empty_and_missing_default_branch_are_distinguished() {
     write::execute(seed, None).unwrap();
     input.folder = FOLDER.into();
     let preview = input.preview(&[]).unwrap();
-    let target = job().run(&input, &[], &preview.token).unwrap();
+    let target = registered_target(job().run(&input, &[], &preview.token).unwrap());
     assert_eq!(
         repository(&target).unwrap().head_oid,
         repository(&work.0).unwrap().head_oid
@@ -278,6 +284,31 @@ fn clone_preview_binds_input_and_protects_occupied_and_registered_names() {
     assert_eq!(names(&parent), [FOLDER]);
 }
 
+/// 数十个中文字符仍是合法目录。Git for Windows 会按 UTF-8 字节限制显式 GIT_DIR 的长度，
+/// 预览不能将这种路径误报为未安装 Git，保存后的仓库应能按常规工作树读取。
+#[test]
+fn clone_long_chinese_folder_preserves_the_full_target_and_configuration() {
+    let source = worktree();
+    let parent = Fixture::new();
+    let mut input = request(&source, &parent);
+    input.folder = format!("中文 工作树 {}", "长目录".repeat(17));
+    let target = parent.0.join(&input.folder);
+    assert!(target.join(".git").to_str().unwrap().len() > 225);
+    let view = input.preview(&[]).unwrap();
+    assert!(names(&parent).is_empty());
+    assert_eq!(Path::new(&view.target), target);
+    let saved = registered_target(job().run(&input, &[], &view.token).unwrap());
+    assert_eq!(saved, target);
+    let snapshot = repository(&target).unwrap();
+    assert_eq!(snapshot.head_oid, repository(&source.0).unwrap().head_oid);
+    assert!(snapshot.changes.is_empty());
+    assert_eq!(
+        fs::read_to_string(target.join("中文 文件.md")).unwrap(),
+        "已提交内容\n"
+    );
+    assert_eq!(names(&parent), [input.folder]);
+}
+
 /// 本机来源不接受普通目录或子项目，输出也不能藏入来源仓库或任何 Git 管理目录。
 #[test]
 fn clone_refuses_ancestor_fallback_and_admin_paths() {
@@ -319,7 +350,7 @@ fn clone_ignores_settings_of_an_unrelated_parent_repository() {
     let config = fs::read(parent.0.join(".git/config")).unwrap();
     let input = request(&source, &parent);
     let preview = input.preview(&[]).unwrap();
-    let target = job().run(&input, &[], &preview.token).unwrap();
+    let target = registered_target(job().run(&input, &[], &preview.token).unwrap());
     assert_eq!(
         repository(&target).unwrap().head_oid,
         repository(&source.0).unwrap().head_oid

@@ -58,7 +58,7 @@ pub struct Preview {
 }
 
 /// 目标目录生效的连接与换行选项。只传递固定的配置键及已识别的换行值，不导入钩子、过滤器或用户模板。
-#[derive(Default, Hash)]
+#[derive(Default, Eq, Hash, PartialEq)]
 struct CloneSettings {
     /// 传输阶段所需的有限配置。凭据相关内容不得传入检出后的本机状态检查。
     connection: Vec<(String, String)>,
@@ -198,27 +198,82 @@ pub(super) fn local_identity(root: &Path) -> Result<LocalRepository, String> {
     })
 }
 
-/// 在尚不存在的目标 .git 位置读取系统和用户配置，不继承父仓库的密码、地址或本地钩子。
-/// Git 的地址替换若会将已输入地址指向别处，必须改用最终地址重新确认。
-fn connection(parent: &Path, output: &Path, source: &Source) -> Result<CloneSettings, String> {
-    let mut command = git_command(parent);
-    command.env("GIT_DIR", output.join(".git")).args([
-        "config","--null","--includes","--get-regexp",
+/// 仓库尚未创建时 Git 无法匹配按工作树或分支启用的条件配置。最终保存后必须再按真实位置读一次。
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ConfigPoint {
+    /// 离线预览、确认及保存前复核。此时绝不能读到目标父目录内其他仓库的本地配置。
+    Before,
+    /// 检出目录已交给用户。核对实际 origin 和新位置生效的配置，不能再撤销或重试克隆。
+    Saved,
+}
+
+/// 本机 URL 的盘符大小写和分隔符由 Git 规范化。网络 URL 不允许任何重写。
+fn same_source(source: &Source, url: &str) -> bool {
+    match &source.local {
+        Some(local) => path_key(Path::new(url)) == path_key(local),
+        None => url == source.address,
+    }
+}
+
+/// 只读取与连接和换行直接相关的字段。Git for Windows 会按字节限制显式 GIT_DIR 的长度，
+/// 将完整中文绝对路径放入该变量，可能在仓库本身可正常使用时仍返回 GIT_DIR too big。
+fn connection(
+    mut command: Command,
+    source: &Source,
+    point: ConfigPoint,
+) -> Result<CloneSettings, String> {
+    match point {
+        ConfigPoint::Before => {
+            // 仅指定一个全新的、短的相对名称，隔离父仓库发现。预览不创建任何目录。
+            command.env(
+                "GIT_DIR",
+                format!(".codenest-preview-{}", uuid::Uuid::new_v4()),
+            );
+        }
+        ConfigPoint::Saved => {
+            // 工作目录已经是刚保存的工作树。明确指定 .git，避免目录被移走时回退到其他仓库。
+            command.env("GIT_DIR", ".git");
+        }
+    }
+    command.args([
+        "config","--null","--show-scope","--includes","--get-regexp",
         r"^(credential|http)\..+|^core\.(sshcommand|fsmonitor|autocrlf|eol)$|^ssh\.variant$|^protocol(\..+)?\.allow$|^url\..+\.(insteadof|pushinsteadof)$|^remote\.origin\.(url|pushurl|fetch|mirror|push|vcs|receivepack|uploadpack|promisor|proxy|proxyauthmethod)$|^remotes\.origin$",
     ]);
     // 统一命令总是设置 core.fsmonitor=false，因此缺少结果也是无法核实的异常。
-    let values = read(command, CONFIG)?;
-    let mut options = CloneSettings::default();
-    for item in std::str::from_utf8(&values)
+    let raw = read(command, CONFIG)?;
+    let mut records = std::str::from_utf8(&raw)
         .map_err(|_| CONFIG)?
-        .split_terminator('\0')
-    {
+        .split_terminator('\0');
+    let mut values = Vec::new();
+    let (mut url, mut fetch) = (false, false);
+    let mut options = CloneSettings::default();
+    while let Some(scope) = records.next() {
+        let item = records.next().ok_or(CONFIG)?;
         // Git 把无等号的布尔键视为 true，显式空值则是 false。正文带换行不能成为另一条配置。
         let (key, value) = item.split_once('\n').unwrap_or((item, ""));
+        if point == ConfigPoint::Saved && scope == "local" {
+            // 排除 Git clone 本身创建的唯一地址与获取规则。多余的地址、映射或本地覆盖均需人工核对。
+            match key {
+                "remote.origin.url" if !url && same_source(source, value) => url = true,
+                "remote.origin.fetch"
+                    if !fetch && value == "+refs/heads/*:refs/remotes/origin/*" =>
+                {
+                    fetch = true
+                }
+                _ => return Err(CONFIG.into()),
+            }
+            continue;
+        }
+        if !matches!(scope, "global" | "system" | "command") {
+            return Err(CONFIG.into());
+        }
         if matches!(key, "core.autocrlf" | "core.eol") {
             options.read_line_ending(key, if item == key { "true" } else { value })?;
             continue;
         }
+        // 传输设置解析器接受 Git 原生的“键 LF 值 NUL”，不接收来源字段或本地配置。
+        values.extend_from_slice(item.as_bytes());
+        values.push(0);
         // Git for Windows 会将本机 origin 的分隔符保存为正斜线，同时检查保存前后的两种拼写。
         if key.starts_with("url.")
             && (source.address.starts_with(value)
@@ -237,6 +292,9 @@ fn connection(parent: &Path, output: &Path, source: &Source) -> Result<CloneSett
                 );
             }
         }
+    }
+    if point == ConfigPoint::Saved && !(url && fetch) {
+        return Err(CONFIG.into());
     }
     let mut settings =
         target::connection_settings(&values, "origin", source.protocol, &source.address)
@@ -285,7 +343,7 @@ impl Input {
                 local_identity(root)
             })
             .transpose()?;
-        let settings = connection(canonical, &resolved, &source)?;
+        let settings = connection(git_command(canonical), &source, ConfigPoint::Before)?;
         let hash = VERSIONS.hash_one((
             &self.address,
             &self.parent,
@@ -340,11 +398,7 @@ fn verify(root: &Path, source: &Source, settings: &CloneSettings) -> Result<(), 
         .strip_suffix('\0')
         .filter(|s| !s.contains('\0'))
         .ok_or(INVALID)?;
-    if let Some(local) = &source.local {
-        if path_key(Path::new(url)) != path_key(local) {
-            return Err(INVALID.into());
-        }
-    } else if url != source.address {
+    if !same_source(source, url) {
         return Err(INVALID.into());
     }
     let name = inspect_git(
@@ -389,6 +443,23 @@ fn verify(root: &Path, source: &Source, settings: &CloneSettings) -> Result<(), 
     Ok(())
 }
 
+/// 重新从卷根核对保存后的工作树和管理目录，不能把后来出现在相同路径的另一份仓库登记进总览。
+fn saved_identity(root: &Path) -> Result<(DirectoryId, DirectoryId), String> {
+    Ok((
+        clone_stage::identity(root)?,
+        clone_stage::identity(&root.join(".git"))?,
+    ))
+}
+
+/// 已经保存的仓库。后续读取失败不能把已交付的目录误报成下载失败。
+#[derive(Debug)]
+pub struct SavedClone {
+    /// 实际保存路径。无论是否自动登记，均由用户保管。
+    pub target: PathBuf,
+    /// 只有工作树身份和有效配置仍与确认时一致，才允许自动登记项目。
+    pub can_register: bool,
+}
+
 /// 已登记的独立克隆，整个操作在阻塞池运行，未落盘前可取消。
 pub struct Job(Task);
 
@@ -404,7 +475,7 @@ impl Job {
         input: &Input,
         registered: &[PathBuf],
         token: &str,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<SavedClone, String> {
         let plan = self.0.local(|| input.plan(registered))?;
         if token != plan.view.token {
             return Err(CHANGED.into());
@@ -433,16 +504,32 @@ impl Job {
             .arg(&plan.source.address)
             .arg(output);
         self.0.clone_into(cmd)?;
-        self.0.local(|| {
+        let identity = self.0.local(|| {
             // 检出后重新取得目录，让暂存事务登记刚刚创建的工作树身份，落盘时逐项核对。
+            let identity = stage.checkout_identity()?;
             verify(stage.checkout(), &plan.source, &plan.settings)?;
             if token != input.plan(registered)?.view.token {
                 return Err(CHANGED.into());
             }
-            Ok(())
+            Ok(identity)
         })?;
         self.0.finish()?;
-        stage.publish()
+        let target = stage.publish()?;
+        // 此后任何失败只影响登记。按真实位置重读 includeIf 等条件配置，仍沿用原任务的剩余时间。
+        let can_register = self
+            .0
+            .local(|| {
+                if saved_identity(&target)? != identity {
+                    return Ok(false);
+                }
+                let actual = connection(git_command(&target), &plan.source, ConfigPoint::Saved)?;
+                Ok(actual == plan.settings && saved_identity(&target)? == identity)
+            })
+            .unwrap_or(false);
+        Ok(SavedClone {
+            target,
+            can_register,
+        })
     }
 }
 
@@ -454,6 +541,52 @@ pub fn cancel(operation_id: &str) -> Result<bool, String> {
 #[cfg(test)]
 mod line_ending_tests {
     use super::*;
+
+    /// 新位置有可能首次启用按仓库路径划分的用户配置。只对独立临时 HOME 的配置做验证，
+    /// 确保无关规则不影响登记，真正生效的换行偏好和 URL 重写会使自动登记停止。
+    #[test]
+    fn clone_saved_settings_detect_conditional_overrides_and_origin_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        let root = parent.join("saved-repository");
+        fs::create_dir(&root).unwrap();
+        let source = clone_source::parse("https://example.invalid/team/repo.git").unwrap();
+        let invoke = |args: &[&str]| {
+            let mut cmd = transport::isolated(&root);
+            cmd.args(args);
+            read(cmd, "临时仓库配置失败").unwrap();
+        };
+        invoke(&["init", "--quiet", "--template=", "-b", "main"]);
+        invoke(&["remote", "add", "origin", &source.address]);
+        let global = parent.join("sample-config");
+        let extra = parent.join("extra");
+        fs::write(&global, "[core]\n autocrlf = false\n[includeIf \"gitdir:**/saved-repository/.git\"]\n path = extra\n").unwrap();
+        let config = |root: &Path, point| {
+            let mut cmd = transport::isolated(root);
+            cmd.env("GIT_CONFIG_GLOBAL", &global);
+            connection(cmd, &source, point)
+        };
+        fs::write(&extra, "[user]\n name = Demo\n").unwrap();
+        let preview = config(parent, ConfigPoint::Before).unwrap();
+        assert!(config(&root, ConfigPoint::Saved).unwrap() == preview);
+        fs::write(&extra, "[core]\n autocrlf = true\n").unwrap();
+        assert!(config(parent, ConfigPoint::Before).unwrap() == preview);
+        assert!(config(&root, ConfigPoint::Saved).unwrap() != preview);
+        fs::write(
+            &extra,
+            "[url \"https://changed.invalid/\"]\n insteadOf = https://example.invalid/\n",
+        )
+        .unwrap();
+        assert!(config(&root, ConfigPoint::Saved).is_err());
+        fs::write(&extra, "").unwrap();
+        invoke(&[
+            "remote",
+            "set-url",
+            "origin",
+            "https://changed.invalid/team/repo.git",
+        ]);
+        assert!(config(&root, ConfigPoint::Saved).is_err());
+    }
 
     /// 配置来源可以重复覆盖同名选项，检出时只采用最后一个已知值，不传递外部过滤器或不合法配置。
     #[test]

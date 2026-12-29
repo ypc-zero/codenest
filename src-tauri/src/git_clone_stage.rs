@@ -209,6 +209,19 @@ impl Stage {
         &self.checkout
     }
 
+    /// 在现有父目录保护下记录检出和管理目录的身份。暂存根句柄带有 DELETE 权限，
+    /// 不能从盘根重新按 Pin 打开它。只在其下固定这两个普通目录，仍核对首次观察值。
+    pub(super) fn checkout_identity(&self) -> Result<(DirectoryId, DirectoryId), String> {
+        self.verify()?;
+        let root = open_directory(self.checkout(), Access::Pin)?;
+        let id = platform::identity(&root)?;
+        if self.observed.get() != Some(&Some(id)) {
+            return Err(CHANGED.into());
+        }
+        let admin = open_directory(&self.checkout.join(".git"), Access::Pin)?;
+        Ok((DirectoryId(id), DirectoryId(platform::identity(&admin)?)))
+    }
+
     /// 暂存根目录只由 begin 构造，checkout 永远是其直接子项。
     fn root(&self) -> &Path {
         self.checkout.parent().expect("暂存路径必须包含父目录")

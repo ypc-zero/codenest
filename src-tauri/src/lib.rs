@@ -648,9 +648,16 @@ struct ClonedProject {
     warning: Option<&'static str>,
 }
 
-/// 入库失败不能转成克隆失败，已经落盘的文件只归用户管理。
-fn record_cloned_project(state: &AppState, path: PathBuf) -> ClonedProject {
-    let target = path.to_string_lossy().into_owned();
+/// 只接收已落盘的目录。若真实路径启用了新的条件配置，先请用户核对，不能自动登记或尝试重新下载。
+fn record_cloned_project(state: &AppState, saved: git::clone::SavedClone) -> ClonedProject {
+    let target = saved.target.to_string_lossy().into_owned();
+    if !saved.can_register {
+        return ClonedProject {
+            target,
+            added: None,
+            warning: Some("目录已保存，但无法确认目录身份或 Git 配置与预览一致。请核对目录、origin 地址和换行设置，再手动添加。无需重新克隆。"),
+        };
+    }
     let added = register_project(state, &target).ok();
     let warning = added.is_none().then_some(
         "仓库已克隆，未能加入项目总览。请保留目标目录，稍后通过“添加项目”手动加入，无需重新克隆。",
@@ -702,8 +709,8 @@ async fn git_clone_repository(
     };
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = operation;
-        let path = job.run(&input, &paths, &token)?;
-        Ok(record_cloned_project(&app.state::<AppState>(), path))
+        let saved = job.run(&input, &paths, &token)?;
+        Ok(record_cloned_project(&app.state::<AppState>(), saved))
     })
     .await
     .map_err(|_| "克隆任务意外中断，请先核对目标目录及项目清单。")?
