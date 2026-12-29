@@ -97,7 +97,7 @@ function refresh() {
                   </select>
                 </label>
                 <dl>
-                  <dt>工作树</dt><dd class="mono" dir="ltr">{{ repository.root }}</dd>
+                  <dt>工作树</dt><dd class="mono" dir="ltr" :title="repository.root">{{ repository.root }}</dd>
                   <template v-if="preview">
                     <dt>连接</dt><dd>{{ preview.endpoint }}</dd>
                     <dt>范围</dt><dd>{{ preview.scope }}</dd>
@@ -144,7 +144,7 @@ function refresh() {
 .remote-panel dl, .remote-panel label { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 7px; }
 .remote-panel label { align-items: center; }
 .remote-panel select { min-width: 0; width: 100%; font-size: 12px; }
-.remote-panel dd { user-select: text; max-height: 5em; overflow: auto; }
+.remote-panel dd { user-select: text; max-height: 6lh; overflow: auto; }
 .remote-panel dt, .remote-panel label span, .quiet { color: var(--ink-2); }
 .quiet { font-size: 11.5px; }
 .attention { color: var(--warn-ink); }

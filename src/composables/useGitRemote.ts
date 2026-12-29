@@ -20,7 +20,9 @@ export function trackingSummary(item: GitTracking): string {
   if (item.state === 'unborn') return '尚无首次提交，无法比较上游。'
   if (item.state === 'detached') return '当前处于分离 HEAD，没有检出本地分支。'
   if (item.state === 'none') return item.remotes.length ? '当前分支未设置上游。' : '此仓库尚未配置远端。'
-  if (item.state === 'gone') return '本机找不到上游引用，请获取后再核对跟踪设置。'
+  if (item.state === 'gone') return item.upstreamRemote === '.'
+    ? '跟踪的本地分支已不存在，请恢复该分支或重新设置上游。'
+    : '本机找不到上游引用，请获取后再核对跟踪设置。'
   if (item.state !== 'tracking' || item.ahead === null || item.behind === null) return '无法确定与上游的差异。'
   if (!item.ahead && !item.behind) return '与本地记录的上游一致。'
   const parts: string[] = []

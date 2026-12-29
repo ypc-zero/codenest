@@ -67,6 +67,12 @@ describe('工作台上游与远端获取', () => {
     expect(trackingSummary({ ...local, state })).toContain(expected)
   })
 
+  it('本地上游消失时提示恢复分支，不建议用户连接远端', () => {
+    const message = trackingSummary({ ...local, state: 'gone', upstream: 'local/topic', upstreamRemote: '.' })
+    expect(message).toContain('跟踪的本地分支')
+    expect(message).not.toContain('获取')
+  })
+
   it('后台不查询，前台激活和引用更新只读本地，单纯暂存不会重算提交图', async () => {
     const { menu, active, repository, revision, fetchRemote } = mount(false)
     expect(loadGitTracking).not.toHaveBeenCalled()
