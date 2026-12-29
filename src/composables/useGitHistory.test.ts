@@ -90,6 +90,58 @@ describe('Git 历史页的引用、图和详情', () => {
     expect(loadCommitDetail).toHaveBeenCalledTimes(1)
   })
 
+  it('返回标签时只更新变化的引用，分页起点不变时保留已展开的列表、文件和父提交', async () => {
+    vi.mocked(loadHistoryPage).mockResolvedValueOnce({ commits: [merge], hasMore: true })
+      .mockResolvedValueOnce({ commits: [base, side], hasMore: false })
+    vi.mocked(loadCommitDiff).mockResolvedValue({ kind: 'patch', content: '+保留内容' })
+    const view = useGitHistory()
+    await view.open('A')
+    await view.more()
+    await view.selectCommit(merge, 'side')
+    await view.selectFile(file)
+    const original = view.rows.value
+    vi.mocked(loadHistoryRefs).mockResolvedValueOnce({
+      ...refs, refs: [...refs.refs, { name: 'refs/heads/extra', label: 'extra', kind: 'local', oid: 'base' }],
+    })
+    await view.synchronize()
+    expect(view.labels.value.get('base')?.[0].label).toBe('extra')
+    expect(view.rows.value).toBe(original)
+    expect(view.parent.value).toBe('side')
+    expect(view.diff.value?.content).toBe('+保留内容')
+    expect(loadHistoryPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('外部切换 HEAD 或删除当前筛选分支后从正确起点重建历史', async () => {
+    const view = useGitHistory()
+    await view.open('A')
+    vi.mocked(loadHistoryRefs).mockResolvedValueOnce({ ...refs, head: 'side' })
+    vi.mocked(loadHistoryPage).mockResolvedValue({ commits: [side], hasMore: false })
+    await view.synchronize()
+    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['side'], 0, 60)
+    expect(view.rows.value[0].commit).toEqual(side)
+    await view.filter('refs/heads/topic', false)
+    vi.mocked(loadHistoryRefs).mockResolvedValueOnce({ head: 'base', refs: [] })
+    await view.synchronize()
+    expect(view.scope.value).toBe('current')
+    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['base'], 0, 60)
+  })
+
+  it('同步时引用读取失败会撤下过期历史，较慢的旧引用不能覆盖重试结果', async () => {
+    const view = useGitHistory()
+    await view.open('A')
+    const slow = deferred<HistoryRefs>()
+    vi.mocked(loadHistoryRefs).mockReturnValueOnce(slow.promise).mockRejectedValueOnce(new Error('目录已移动'))
+    const old = view.synchronize()
+    await view.synchronize()
+    expect(view.snapshot.value).toBeNull()
+    expect(view.rows.value).toEqual([])
+    expect(view.listError.value).toContain('目录已移动')
+    await view.open('A')
+    slow.resolve({ head: 'stale', refs: [] })
+    await old
+    expect(view.snapshot.value?.head).toBe('merge')
+  })
+
   it('切分支后忽略旧页，已不可见的选择不会恢复', async () => {
     const slow = deferred<HistoryPage>()
     vi.mocked(loadHistoryPage).mockResolvedValueOnce({ commits: [merge], hasMore: true })

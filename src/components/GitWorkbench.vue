@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import {
   ArrowLeft, CheckCircle2, CodeXml, Copy, FileText, FolderOpen, GitBranch,
@@ -14,8 +14,8 @@ import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
 import type { Project } from '@/lib/types'
 
-/** 每个打开的项目独立保活。只有当前可见的工作台允许键盘提交。 */
-const props = defineProps<{ project: Project; active: boolean }>()
+/** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
+const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
 const emit = defineEmits<{ back: []; draft: [changed: boolean] }>()
 /** 项目覆盖设置优先，缺少可用工具时隐藏相应入口。 */
 const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind => {
@@ -24,30 +24,42 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 }))
 const {
   repository, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
-  writing, feedback, message, stagedCount, conflicted, historyRevision, open, select, toggleStaged, commit, dispose,
-} = useGitWorkbench()
+  writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
+  open, synchronize, select, toggleStaged, commit, dispose,
+} = useGitWorkbench(() => props.visible)
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
 const historyVisited = ref(false)
 const historyView = ref<InstanceType<typeof GitHistory> | null>(null)
-const busy = computed(() => currentView.value === 'changes' ? repositoryLoading.value : historyView.value?.busy)
+/** 自动同步保留屏幕内容。读回完成前停用依赖旧快照的写操作。 */
+const writeDisabled = computed(() => previewGit || repositoryLoading.value || !!writing.value || peerWriting.value)
+const busy = computed(() => repositoryLoading.value || (currentView.value === 'history' && historyView.value?.busy))
+/** 隐藏时仅登记引用可能改变，等用户查看历史再核对。 */
+let historyDirty = false
 
 /** 历史分支筛选不会切换工作树，分支按钮仅跳转到历史页。 */
 function showHistory() {
   historyVisited.value = true
   currentView.value = 'history'
+  if (historyDirty) {
+    historyDirty = false
+    void historyView.value?.synchronize()
+  }
 }
 
-/** 只刷新当前可见页。 */
+/** 在任一页手动刷新都会更新顶栏和工作树状态，历史页还会重新加载首屏。 */
 function refresh() {
+  if (writing.value || peerWriting.value || repositoryLoading.value) return
+  void open(props.project.id, props.project.path)
   if (currentView.value === 'history') void historyView.value?.reload()
-  else void open(props.project.id, props.project.path)
+  else historyDirty = historyVisited.value
 }
 
-/** 新提交或外部变化使历史快照失效，隐藏时等再次打开再查询。 */
+/** 只更新当前正在阅读的历史页。后台标签会在重新激活时统一同步。 */
 watch(historyRevision, () => {
-  if (currentView.value === 'history') void historyView.value?.reload()
-  else historyVisited.value = false
+  if (!historyVisited.value) return
+  historyDirty = !props.visible || currentView.value !== 'history'
+  if (!historyDirty) void historyView.value?.synchronize()
 })
 
 /** 名称直接说明比较两端，避免将两层同路径改动当成重复文件。 */
@@ -88,7 +100,7 @@ const branchLabel = computed(() => {
 const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).length)
 const commitHint = computed(() => conflicted.value ? '请先处理仓库中的冲突。'
   : !stagedCount.value ? '先暂存要提交的文件。' : '提交全部已暂存改动，使用本机 Git 的钩子和签名设置。')
-const canCommit = computed(() => !previewGit && !writing.value && !conflicted.value && !!stagedCount.value && !!message.value.trim())
+const canCommit = computed(() => !writeDisabled.value && !conflicted.value && !!stagedCount.value && !!message.value.trim())
 
 /** 只响应提交框内的快捷键，忽略中文输入法确认、长按和后台标签。 */
 function submit(event: Event) {
@@ -161,10 +173,16 @@ watch(() => !!message.value.trim(), changed => emit('draft', changed), { immedia
 watch([() => props.project.id, () => props.project.path], () => {
   currentView.value = 'changes'
   historyVisited.value = false
+  historyDirty = false
   limits.value = { staged: batchSize, unstaged: batchSize, untracked: batchSize }
   void open(props.project.id, props.project.path)
 }, { immediate: true })
-onUnmounted(dispose)
+// 从外部编辑器或终端返回时，只有前台标签执行同步。无需常驻轮询或扫描其他项目。
+onMounted(() => window.addEventListener('focus', synchronize))
+onUnmounted(() => {
+  window.removeEventListener('focus', synchronize)
+  dispose()
+})
 </script>
 
 <template>
@@ -190,18 +208,20 @@ onUnmounted(dispose)
           </button>
           <button type="button" :class="{ active: currentView === 'history' }" :aria-pressed="currentView === 'history'" @click="showHistory">历史</button>
         </div>
-        <button type="button" class="btn ghost xs icon" title="刷新" aria-label="刷新仓库" :disabled="!!writing || busy" @click="refresh">
+        <button type="button" class="btn ghost xs icon" title="刷新" aria-label="刷新仓库" :disabled="!!writing || peerWriting || busy" @click="refresh">
           <RefreshCw class="ic ic-sm" :class="{ 'animate-spin': busy }" />
         </button>
       </div>
     </header>
 
+    <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
+    <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}</p>
+    <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
     <div v-show="currentView === 'changes'" class="changes-view">
-      <p v-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}</p>
-      <p v-else-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
+      <p v-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
         {{ writing === 'stage' ? '正在暂存文件…' : '正在取消暂存…' }}
       </p>
-      <div v-if="repositoryLoading" class="empty-state" role="status">正在读取 Git 仓库…</div>
+      <div v-if="repositoryLoading && !repository" class="empty-state" role="status">正在读取 Git 仓库…</div>
       <div v-else-if="repositoryError" class="empty-state" role="alert">
         <TriangleAlert class="ic" /><h3>无法读取 Git 仓库</h3><p>{{ repositoryError }}</p>
         <button type="button" class="btn primary" @click="refresh">重新读取</button>
@@ -223,7 +243,7 @@ onUnmounted(dispose)
                     <span class="g-file-name">{{ change.path }}</span>
                     <span v-if="partial.has(change.path)" class="partial-chip" title="该文件另有一层改动，暂存将使用完整的工作区版本">部分</span>
                   </button>
-                  <button type="button" class="stage-btn" :disabled="previewGit || !!writing || change.status === 'U'"
+                  <button type="button" class="stage-btn" :disabled="writeDisabled || change.status === 'U'"
                     :aria-label="(change.layer === 'staged' ? '取消暂存 ' : '暂存 ') + change.path"
                     @click="toggleStaged(change)">{{ change.layer === 'staged' ? '取消' : '暂存' }}</button>
                 </div>
@@ -247,7 +267,7 @@ onUnmounted(dispose)
               <span class="mono" :title="selected.path">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
               <span v-if="partial.has(selected.path)" class="tag warn">部分暂存</span>
               <span class="tag">{{ fileState }}</span>
-              <button type="button" class="btn xs" :disabled="previewGit || !!writing || selected.status === 'U'"
+              <button type="button" class="btn xs" :disabled="writeDisabled || selected.status === 'U'"
                 @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
             </header>
             <div v-if="diffLoading" class="empty-state" role="status">正在读取文件…</div>
@@ -276,7 +296,7 @@ onUnmounted(dispose)
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"
           aria-label="改动文件操作" @focusout="!menu?.contains($event.relatedTarget as Node | null) && dismiss()">
-          <button type="button" class="ctx-item" :disabled="previewGit || !!writing || context.change.status === 'U'" @click="fileAction('stage')">
+          <button type="button" class="ctx-item" :disabled="writeDisabled || context.change.status === 'U'" @click="fileAction('stage')">
             <span class="ctx-l"><GitBranch class="ic ic-xs" />{{ context.change.layer === 'staged' ? '取消暂存' : '暂存此文件' }}</span>
           </button>
           <button type="button" class="ctx-item" :disabled="previewGit || context.change.status === 'D'" @click="fileAction('open')">

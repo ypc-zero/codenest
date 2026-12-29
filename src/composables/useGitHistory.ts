@@ -33,6 +33,8 @@ function revisionTips(snapshot: HistoryRefs, scope: string, remotes: boolean): s
 /** 单个历史页的状态。列表、父提交比较和文件查询各自校验请求序号。 */
 export function useGitHistory() {
   let projectId = ''
+  /** 引用同步独立于翻页与筛选，允许用户在读取引用期间继续查看当前图。 */
+  let refsVersion = 0
   let listVersion = 0
   let detailVersion = 0
   let diffVersion = 0
@@ -122,14 +124,18 @@ export function useGitHistory() {
     }
   }
 
-  /** 在当前快照内应用筛选；被删除的分支或被隐藏的远端筛选回到 HEAD。 */
-  async function firstPage(version: number, previous: HistoryCommit | null, previousParent: string | null) {
-    const refs = snapshot.value
-    if (!refs) return
+  /** 被删除的分支或被隐藏的远端筛选回到 HEAD，避免保留空的筛选值。 */
+  function currentTips(refs: HistoryRefs) {
     if (scope.value !== 'current' && scope.value !== 'all' && !refs.refs.some(item =>
       item.name === scope.value && (item.kind === 'local' || (remotes.value && item.kind === 'remote')),
     )) scope.value = 'current'
-    tips = revisionTips(refs, scope.value, remotes.value)
+    return revisionTips(refs, scope.value, remotes.value)
+  }
+
+  /** 以当前筛选重建图，首屏仍包含原提交时恢复对应父提交。 */
+  async function firstPage(version: number, previous: HistoryCommit | null, previousParent: string | null) {
+    if (!snapshot.value) return
+    tips = currentTips(snapshot.value)
     if (!tips.length) {
       loading.value = false
       return
@@ -142,6 +148,7 @@ export function useGitHistory() {
 
   /** 读取仓库当前引用；刷新期间分支即使发生移动也不会混入旧分页。 */
   async function open(id: string) {
+    ++refsVersion
     const same = id === projectId
     const previous = same ? selected.value : null
     const previousParent = parent.value
@@ -164,6 +171,31 @@ export function useGitHistory() {
         loading.value = false
       }
     }
+  }
+
+  /** 回到已打开的工作树时只读引用。起点不变就复用全部页面、比较结果与滚动位置。 */
+  async function synchronize() {
+    if (!snapshot.value) return open(projectId)
+    const request = ++refsVersion
+    let refs: HistoryRefs
+    try {
+      refs = await loadHistoryRefs(projectId)
+    } catch (error) {
+      if (request !== refsVersion) return
+      clearList()
+      snapshot.value = null
+      loading.value = false
+      listError.value = String(error)
+      return
+    }
+    if (request !== refsVersion) return
+    // 读取期间用户可能修改了筛选，必须根据最新筛选计算遍历起点。
+    snapshot.value = refs
+    const next = currentTips(refs)
+    if (next.length === tips.length && next.every((oid, i) => oid === tips[i]) && !listError.value) return
+    const previous = selected.value
+    const previousParent = parent.value
+    await firstPage(clearList(), previous, previousParent)
   }
 
   /** 仅更改可见提交，筛选不会变更 Git 的分支引用和工作树。 */
@@ -227,11 +259,11 @@ export function useGitHistory() {
   }
 
   /** 离开组件后作废所有在途工作，防止再触发一次下游查询。 */
-  function dispose() { ++listVersion; ++detailVersion; ++diffVersion }
+  function dispose() { ++refsVersion; ++listVersion; ++detailVersion; ++diffVersion }
 
   return {
     snapshot, scope, remotes, labels, rows, lanes, hasMore, loading, listError,
     selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
-    open, filter, more, selectCommit, selectFile, dispose,
+    open, synchronize, filter, more, selectCommit, selectFile, dispose,
   }
 }

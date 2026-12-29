@@ -13,7 +13,7 @@ const props = defineProps<{ projectId: string }>()
 const {
   snapshot, scope, remotes, labels, rows, lanes, hasMore, loading, listError,
   selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
-  open, filter, more, selectCommit, selectFile, dispose,
+  open, synchronize, filter, more, selectCommit, selectFile, dispose,
 } = useGitHistory()
 
 /** 行高与原型的 --hist-h 一致；切换密度时按原来的首条可见记录重算虚拟滚动位置。 */
@@ -74,9 +74,13 @@ function applyFilter(next: string, showRemotes: boolean) {
 }
 
 watch(() => props.projectId, () => { void reload() }, { immediate: true })
+// 只有重新建立提交图才回到第一行，单纯同步引用不打断翻页和阅读位置。
+watch(rows, (next, previous) => {
+  if (!next.length && previous.length) scrollTo(0)
+})
 watch(detail, () => { fileLimit.value = fileBatch })
 onUnmounted(dispose)
-defineExpose({ reload, busy: loading })
+defineExpose({ reload, synchronize, busy: loading })
 </script>
 
 <template>

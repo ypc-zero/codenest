@@ -1,10 +1,14 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 
 /** 应用会话内按项目及其当前路径保存提交草稿，避免切换仓库或修正路径后串用说明。 */
 const drafts = reactive(new Map<string, string>())
 /** 离开工作台不会取消已提交的原生写入；重新进入同一项目时等待它结束后再读状态。 */
 const pendingWrites = new Map<string, Promise<void | string | null>>()
+/** 根目录与其子项目共用一份索引。这里按 Git 给出的工作树根路径协调界面，后端仍需独立复核。 */
+const writingRoots = reactive(new Set<string>())
+/** 只记录最后一次完成的写入，不保留组件实例。不同工作树可能共享分支引用。 */
+const finishedWrite = shallowRef<{ owner: symbol; root: string; refsChanged: boolean }>()
 /** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
 const unreadWriteErrors = new Map<string, string>()
 
@@ -12,7 +16,9 @@ const unreadWriteErrors = new Map<string, string>()
 type WriteKind = 'stage' | 'unstage' | 'commit'
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
-export function useGitWorkbench() {
+export function useGitWorkbench(isVisible?: () => boolean) {
+  /** 排除本标签发出的同步通知，自己的写入还要恢复文件的改动层。 */
+  const owner = Symbol('Git 工作台')
   /** 当前项目标识仅用于调用桌面查询；路径交由后端从项目记录解析。 */
   let projectId = ''
   /** 仅切换项目、修正路径或离开视图会使当前写入的界面归属失效。 */
@@ -33,6 +39,8 @@ export function useGitWorkbench() {
   const diffError = ref('')
   /** 写入与读回期间禁用重复提交；失败提示与读回状态分别显示。 */
   const writing = ref<WriteKind | null>(null)
+  /** 别的项目正在修改同一工作树时，不使用旧内容发起新的写入。 */
+  const peerWriting = computed(() => !writing.value && !!repository.value && writingRoots.has(repository.value.root))
   const feedback = ref<{ text: string; error: boolean } | null>(null)
   /** 提交后或写入被拒后，已访问的历史页应丢弃旧引用快照。 */
   const historyRevision = ref(0)
@@ -48,17 +56,22 @@ export function useGitWorkbench() {
     },
   })
 
-  /** 重读工作树；文件移层后仅在实际执行了文件操作时跟随同路径的新位置。 */
-  async function reload(previous: GitChange | null, followPath = false) {
-    const request = ++repositoryRequest
+  /** 撤下已失效的仓库和补丁，避免读取失败后还能对着旧状态操作。 */
+  function clearRepository() {
     ++diffRequest
     repository.value = null
-    repositoryError.value = ''
-    repositoryLoading.value = true
     selected.value = null
     diff.value = null
     diffLoading.value = false
     diffError.value = ''
+  }
+
+  /** 后台核对时保留输入焦点和列表，只有实际执行文件操作才允许跟随改动层。 */
+  async function reload(previous: GitChange | null, followPath = false, background = false) {
+    const request = ++repositoryRequest
+    if (!background) clearRepository()
+    repositoryError.value = ''
+    repositoryLoading.value = true
     try {
       const key = contextKey.value
       const pending = pendingWrites.get(key)
@@ -74,16 +87,28 @@ export function useGitWorkbench() {
       }
       const result = await loadGitRepository(projectId)
       if (request !== repositoryRequest) return
+      // 后台等待期间用户可能另选了文件。始终以最后一次选择为准，并作废旧补丁。
+      const selection = background ? (repository.value?.root === result.root ? selected.value : null) : previous
+      if (background) {
+        if (!feedback.value?.error && repository.value?.writeToken !== result.writeToken) feedback.value = null
+        clearRepository()
+      }
       repository.value = result
-      if (previous) {
-        const current = result.changes.find(item => item.path === previous.path && item.layer === previous.layer)
-          ?? (followPath ? result.changes.find(item => item.path === previous.path) : undefined)
+      if (selection) {
+        const current = result.changes.find(item => item.path === selection.path && item.layer === selection.layer)
+          ?? (followPath ? result.changes.find(item => item.path === selection.path) : undefined)
         if (current) void select(current)
       }
     } catch (error) {
-      if (request === repositoryRequest) repositoryError.value = String(error)
+      if (request === repositoryRequest) {
+        clearRepository()
+        repositoryError.value = String(error)
+      }
     } finally {
-      if (request === repositoryRequest) repositoryLoading.value = false
+      if (request === repositoryRequest) {
+        repositoryLoading.value = false
+        if (background) historyRevision.value++
+      }
     }
   }
 
@@ -101,10 +126,33 @@ export function useGitWorkbench() {
     await reload(same ? selected.value : null)
   }
 
+  /** 仅前台工作树在重新激活时重读。进行中的写入会在结束后主动触发读回。 */
+  async function synchronize() {
+    if (!projectId || writing.value || peerWriting.value || (isVisible && !isVisible())) return
+    await reload(selected.value, false, true)
+  }
+
+  /** 标签在总览和其他项目背后保持挂载，恢复可见后再支付查询成本。 */
+  const stopVisibility = isVisible && watch(isVisible, visible => {
+    if (visible) void synchronize()
+  })
+  /** 切到同树子项目时可能正好等候提交钩子。写入结束后通知前台，隐藏标签留待激活。 */
+  const stopUpdates = isVisible && watch(finishedWrite, event => {
+    if (!event || event.owner === owner || !isVisible() || !projectId) return
+    if (repository.value?.root === event.root || (!repository.value && repositoryLoading.value)) {
+      void synchronize()
+    } else if (event.refsChanged) {
+      // 关联工作树不共享索引和 HEAD，但已打开的历史需要检查新增或移动的引用。
+      historyRevision.value++
+    }
+  }, { flush: 'sync' })
+
   /** 在当前状态生成的版本上执行一次写入，随后重读磁盘。失败时同样刷新，便于核对外部变化再重试。 */
   async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: string, change?: GitChange) {
     const key = contextKey.value
-    if (!repository.value || repositoryLoading.value || writing.value || pendingWrites.has(key)) return
+    if (!repository.value || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return
+    const root = repository.value.root
+    writingRoots.add(root)
     const version = contextVersion
     const submitted = message.value
     writing.value = kind
@@ -126,11 +174,12 @@ export function useGitWorkbench() {
       result = String(error)
     } finally {
       pendingWrites.delete(key)
+      writingRoots.delete(root)
     }
-    if (version !== contextVersion) {
-      if (attention) unreadWriteErrors.set(key, result)
-      return
-    }
+    // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
+    if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
+    finishedWrite.value = { owner, root, refsChanged: kind === 'commit' || attention }
+    if (version !== contextVersion) return
     feedback.value = { text: result, error: attention }
     if (kind === 'commit' || attention) historyRevision.value++
     await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
@@ -177,6 +226,8 @@ export function useGitWorkbench() {
 
   /** 离开视图时使在途查询失效，避免销毁后触发刷新选中文件的后续查询。 */
   function dispose() {
+    stopVisibility?.()
+    stopUpdates?.()
     ++contextVersion
     ++repositoryRequest
     ++diffRequest
@@ -184,6 +235,7 @@ export function useGitWorkbench() {
 
   return {
     repository, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
-    writing, feedback, message, stagedCount, conflicted, historyRevision, open, select, toggleStaged, commit, dispose,
+    writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
+    open, synchronize, select, toggleStaged, commit, dispose,
   }
 }

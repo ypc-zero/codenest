@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick, ref } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { useGitWorkbench } from './useGitWorkbench'
 
@@ -312,5 +313,118 @@ describe('按文件暂存与本地提交', () => {
     expect(setGitStaged).not.toHaveBeenCalled()
     await view.toggleStaged(unstaged)
     expect(setGitStaged).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('标签再次显示与同一工作树同步', () => {
+  beforeEach(() => { vi.resetAllMocks() })
+
+  it('回到标签后刷新分支与选中补丁，保留草稿，读回前阻止基于旧界面的写入', async () => {
+    const active = ref(false)
+    const pending = deferred<GitRepository>()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('tree')).mockReturnValueOnce(pending.promise)
+    vi.mocked(loadGitDiff).mockResolvedValueOnce({ kind: 'patch', content: '旧' }).mockResolvedValueOnce({ kind: 'patch', content: '新' })
+    const view = useGitWorkbench(() => active.value)
+    await view.open('root')
+    view.message.value = '属于根目录'
+    await view.select(staged)
+    active.value = true
+    await nextTick()
+    expect(view.repositoryLoading.value).toBe(true)
+    expect(view.repository.value?.branch).toBe('tree')
+    await view.commit()
+    expect(commitGitStaged).not.toHaveBeenCalled()
+    pending.resolve({ ...repository('tree'), branch: 'feature', writeToken: 'updated' })
+    await vi.waitFor(() => expect(view.diff.value?.content).toBe('新'))
+    expect(view.repository.value?.branch).toBe('feature')
+    expect(view.message.value).toBe('属于根目录')
+    expect(view.historyRevision.value).toBe(1)
+    view.dispose()
+  })
+
+  it('同工作树的子目录等待原标签写入完成，其他工作树不重读改动，已关闭标签不再响应', async () => {
+    const pending = deferred<void>()
+    const active = ref('parent')
+    const parent = useGitWorkbench(() => active.value === 'parent')
+    const child = useGitWorkbench(() => active.value === 'child')
+    const other = useGitWorkbench(() => true)
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id === 'other' ? 'linked' : 'same'))
+    vi.mocked(setGitStaged).mockReturnValueOnce(pending.promise)
+    await parent.open('parent')
+    await child.open('child')
+    await other.open('other')
+    child.message.value = '子项目的草稿'
+    const write = parent.toggleStaged(unstaged)
+    active.value = 'child'
+    await nextTick()
+    expect(child.peerWriting.value).toBe(true)
+    await child.toggleStaged(staged)
+    expect(setGitStaged).toHaveBeenCalledTimes(1)
+    expect(loadGitRepository).toHaveBeenCalledTimes(3)
+    pending.resolve()
+    await write
+    await nextTick()
+    expect(child.peerWriting.value).toBe(false)
+    expect(child.message.value).toBe('子项目的草稿')
+    expect(vi.mocked(loadGitRepository).mock.calls.filter(([id]) => id === 'child')).toHaveLength(2)
+    expect(vi.mocked(loadGitRepository).mock.calls.filter(([id]) => id === 'other')).toHaveLength(1)
+    expect(other.historyRevision.value).toBe(0)
+    parent.dispose()
+    child.dispose()
+    other.dispose()
+    active.value = 'parent'
+    await nextTick()
+    expect(loadGitRepository).toHaveBeenCalledTimes(5)
+  })
+
+  it('后台提交结束时当前关联工作树只检查历史引用，保持自己的分支与选择', async () => {
+    const first = useGitWorkbench(() => false)
+    const second = useGitWorkbench(() => true)
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id))
+    await first.open('main-worktree')
+    await second.open('linked-worktree')
+    first.message.value = '完成修改'
+    vi.mocked(commitGitStaged).mockResolvedValueOnce(null)
+    await first.commit()
+    expect(second.historyRevision.value).toBe(1)
+    expect(second.repository.value?.branch).toBe('linked-worktree')
+    expect(loadGitRepository).toHaveBeenCalledTimes(3)
+    first.dispose()
+    second.dispose()
+  })
+
+  it('窗口恢复时读回失败撤销旧快照，保留之前的写入错误供用户核对', async () => {
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('ready')).mockResolvedValueOnce(repository('ready'))
+      .mockRejectedValueOnce('目录离线')
+    vi.mocked(commitGitStaged).mockRejectedValueOnce('钩子拒绝')
+    await view.open('offline')
+    view.message.value = '失败后保留'
+    await view.commit()
+    await view.synchronize()
+    expect(view.repository.value).toBeNull()
+    expect(view.repositoryError.value).toContain('目录离线')
+    expect(view.feedback.value?.text).toContain('钩子拒绝')
+    expect(view.message.value).toBe('失败后保留')
+    view.dispose()
+  })
+
+  it('重新打开正在提交的标签时，写入完成通知不会吞掉钩子的错误', async () => {
+    const pending = deferred<string | null>()
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('reopened'))
+    vi.mocked(commitGitStaged).mockReturnValueOnce(pending.promise)
+    const original = useGitWorkbench(() => true)
+    await original.open('reopened')
+    original.message.value = '原始说明'
+    const write = original.commit()
+    original.dispose()
+    const reopened = useGitWorkbench(() => true)
+    const read = reopened.open('reopened')
+    pending.reject(new Error('钩子拒绝了本次提交'))
+    await Promise.all([write, read])
+    expect(reopened.feedback.value?.text).toContain('钩子拒绝了本次提交')
+    expect(reopened.message.value).toBe('原始说明')
+    expect(loadGitRepository).toHaveBeenCalledTimes(2)
+    reopened.dispose()
   })
 })
