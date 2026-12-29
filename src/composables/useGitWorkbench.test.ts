@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { useGitWorkbench } from './useGitWorkbench'
+import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 
 // 这里控制桌面命令完成的顺序，复现切仓及连续选择文件时无法靠计时稳定复现的竞态。
 vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn() }))
+vi.mock('@/lib/gitBranches', () => ({ switchGitBranch: vi.fn() }))
 
 /** 一份文件同时有暂存和未暂存改动，二者必须通过层和路径一起区分。 */
 const staged: GitChange = { path: 'src/入口.ts', originalPath: null, layer: 'staged', status: 'M' }
@@ -313,6 +315,75 @@ describe('按文件暂存与本地提交', () => {
     expect(setGitStaged).not.toHaveBeenCalled()
     await view.toggleStaged(unstaged)
     expect(setGitStaged).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('分支面板交给工作台统一写入', () => {
+  /** 快照和目标标识分别绑定当前工作树与列表里看到的分支提交。 */
+  const request: BranchRequest = { name: 'feature/ui', create: false, targetOid: '1'.repeat(40), expected: 'snapshot-branch' }
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('branch')).mockResolvedValue({
+      ...repository('branch'), branch: request.name, writeToken: 'switched',
+    })
+  })
+
+  it('切换期间阻止重复写入，读回实际分支并保留独立草稿与文件层', async () => {
+    const pending = deferred<string | null>()
+    vi.mocked(switchGitBranch).mockReturnValueOnce(pending.promise)
+    vi.mocked(loadGitDiff).mockResolvedValue({ kind: 'patch', content: '+文件' })
+    const view = useGitWorkbench()
+    await view.open('switch')
+    await view.select(staged)
+    view.message.value = '待核对的提交'
+    const change = view.switchBranch(request)
+    expect(view.writing.value).toBe('branch')
+    expect(await view.switchBranch(request)).toBe(false)
+    await view.toggleStaged(staged)
+    await view.commit()
+    expect(setGitStaged).not.toHaveBeenCalled()
+    expect(commitGitStaged).not.toHaveBeenCalled()
+    pending.resolve(null)
+    expect(await change).toBe(true)
+    expect(switchGitBranch).toHaveBeenCalledExactlyOnceWith('switch', request)
+    expect(view.repository.value?.branch).toBe(request.name)
+    expect(view.feedback.value?.text).toContain(request.name)
+    expect(view.message.value).toBe('待核对的提交')
+    expect(view.selected.value?.layer).toBe('staged')
+    expect(loadGitDiff).toHaveBeenLastCalledWith('switch', staged, 'switched')
+    expect(view.historyRevision.value).toBe(1)
+    expect(await view.switchBranch(request)).toBe(false)
+    expect(switchGitBranch).toHaveBeenCalledTimes(1)
+  })
+
+  it('拒绝隐藏标签和过期请求，原生拒绝切换后保留反馈并读回外部变化', async () => {
+    let visible = false
+    const view = useGitWorkbench(() => visible)
+    await view.open('stale-branch')
+    expect(await view.switchBranch(request)).toBe(false)
+    visible = true
+    expect(await view.switchBranch({ ...request, expected: 'expired' })).toBe(false)
+    expect(switchGitBranch).not.toHaveBeenCalled()
+    vi.mocked(switchGitBranch).mockRejectedValueOnce('目标分支已移动')
+    view.message.value = '保留说明'
+    expect(await view.switchBranch(request)).toBe(false)
+    expect(view.feedback.value).toEqual({ text: '目标分支已移动', error: true })
+    expect(view.repository.value?.writeToken).toBe('switched')
+    expect(view.message.value).toBe('保留说明')
+    expect(view.historyRevision.value).toBe(1)
+    view.dispose()
+  })
+
+  it('新建分支后即使钩子报错也按实际 HEAD 更新，保留警告且不重试', async () => {
+    const view = useGitWorkbench()
+    await view.open('hook-warning')
+    const create = { ...request, create: true, targetOid: null }
+    vi.mocked(switchGitBranch).mockResolvedValueOnce('分支已创建，post-checkout 钩子返回异常')
+    await view.switchBranch(create)
+    expect(switchGitBranch).toHaveBeenCalledExactlyOnceWith('hook-warning', create)
+    expect(view.feedback.value?.text).toContain('post-checkout')
+    expect(view.repository.value?.branch).toBe(request.name)
+    expect(view.writing.value).toBeNull()
   })
 })
 

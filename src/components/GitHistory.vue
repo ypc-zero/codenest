@@ -87,7 +87,7 @@ defineExpose({ reload, synchronize, busy: loading })
   <section class="hist-split" aria-label="提交历史">
     <section class="hist-list" aria-label="提交列表">
       <div class="hist-filt">
-        <label>分支
+        <label>历史范围
           <select :value="scope" :disabled="!snapshot" aria-label="历史分支" @change="applyFilter(($event.target as HTMLSelectElement).value, remotes)">
             <option value="current">当前检出（HEAD）</option>
             <option value="all">全部分支</option>

@@ -1,5 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
+import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 
 /** 应用会话内按项目及其当前路径保存提交草稿，避免切换仓库或修正路径后串用说明。 */
 const drafts = reactive(new Map<string, string>())
@@ -12,8 +13,8 @@ const finishedWrite = shallowRef<{ owner: symbol; root: string; refsChanged: boo
 /** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
 const unreadWriteErrors = new Map<string, string>()
 
-/** 区分影响暂存区与产生提交的操作，用于反馈和历史刷新。 */
-type WriteKind = 'stage' | 'unstage' | 'commit'
+/** 暂存与取消只改索引，提交与切换分支还会改变 HEAD 或共享引用。 */
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch'
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
 export function useGitWorkbench(isVisible?: () => boolean) {
@@ -150,7 +151,7 @@ export function useGitWorkbench(isVisible?: () => boolean) {
   /** 在当前状态生成的版本上执行一次写入，随后重读磁盘。失败时同样刷新，便于核对外部变化再重试。 */
   async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: string, change?: GitChange) {
     const key = contextKey.value
-    if (!repository.value || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return
+    if (!repository.value || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return false
     const root = repository.value.root
     writingRoots.add(root)
     const version = contextVersion
@@ -178,12 +179,22 @@ export function useGitWorkbench(isVisible?: () => boolean) {
     }
     // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
     if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
-    finishedWrite.value = { owner, root, refsChanged: kind === 'commit' || attention }
-    if (version !== contextVersion) return
+    const refsChanged = kind === 'branch' || kind === 'commit' || attention
+    finishedWrite.value = { owner, root, refsChanged }
+    if (version !== contextVersion) return false
     feedback.value = { text: result, error: attention }
-    if (kind === 'commit' || attention) historyRevision.value++
+    if (refsChanged) historyRevision.value++
     await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
     if (version === contextVersion) writing.value = null
+    return version === contextVersion && !attention
+  }
+
+  /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
+  async function switchBranch(request: BranchRequest): Promise<boolean> {
+    if ((isVisible && !isVisible()) || request.expected !== repository.value?.writeToken) return false
+    const id = projectId
+    const result = request.create ? '已新建并切换到分支' : '已切换到分支'
+    return write('branch', () => switchGitBranch(id, request), result + '“' + request.name + '”。')
   }
 
   /** 使用界面中的原始层和旧路径处理一个文件，包括暂存的重命名。 */
@@ -236,6 +247,6 @@ export function useGitWorkbench(isVisible?: () => boolean) {
   return {
     repository, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, select, toggleStaged, commit, dispose,
+    open, synchronize, switchBranch, select, toggleStaged, commit, dispose,
   }
 }

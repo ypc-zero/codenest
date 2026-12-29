@@ -11,6 +11,7 @@ import { copyPath, defaultTool, launch, launching, notify } from '@/composables/
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitHistory from './GitHistory.vue'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
+import GitBranchMenu from './GitBranchMenu.vue'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
 import type { Project } from '@/lib/types'
 
@@ -25,19 +26,21 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, select, toggleStaged, commit, dispose,
+  open, synchronize, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible)
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
 const historyVisited = ref(false)
 const historyView = ref<InstanceType<typeof GitHistory> | null>(null)
 /** 自动同步保留屏幕内容。读回完成前停用依赖旧快照的写操作。 */
-const writeDisabled = computed(() => previewGit || repositoryLoading.value || !!writing.value || peerWriting.value)
+const updating = computed(() => repositoryLoading.value || !!writing.value || peerWriting.value)
+/** 演示允许查看分支和确认页面，但不能写入。 */
+const writeDisabled = computed(() => previewGit || updating.value)
 const busy = computed(() => repositoryLoading.value || (currentView.value === 'history' && historyView.value?.busy))
 /** 隐藏时仅登记引用可能改变，等用户查看历史再核对。 */
 let historyDirty = false
 
-/** 历史分支筛选不会切换工作树，分支按钮仅跳转到历史页。 */
+/** 历史页只改变可见范围，实际检出统一从顶栏的本地分支菜单进入。 */
 function showHistory() {
   historyVisited.value = true
   currentView.value = 'history'
@@ -87,14 +90,6 @@ const partial = computed(() => {
   const changes = repository.value?.changes ?? []
   const staged = new Set(changes.filter(c => c.layer === 'staged').map(c => c.path))
   return new Set(changes.filter(c => c.layer === 'unstaged' && staged.has(c.path)).map(c => c.path))
-})
-/** 分离 HEAD 和初始仓库需要不同的分支说明。 */
-const branchLabel = computed(() => {
-  const repo = repository.value
-  if (!repo) return ''
-  if (repo.headState === 'detached') return `分离 HEAD · ${repo.branch}`
-  if (repo.headState === 'unborn') return `${repo.branch} · 尚无提交`
-  return repo.branch
 })
 /** 首行 50 字是写作提示，不强制截断说明。 */
 const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).length)
@@ -191,9 +186,8 @@ onUnmounted(() => {
       <div class="git-bar-l">
         <button type="button" class="btn ghost xs" @click="emit('back')"><ArrowLeft class="ic ic-sm" />返回</button>
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
-        <button v-if="repository" class="btn xs branch" type="button" title="查看历史与分支筛选" @click="showHistory">
-          <GitBranch class="ic ic-xs" /><span class="mono">{{ branchLabel }}</span>
-        </button>
+        <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
+          :active="active" :disabled="updating" :switch-branch="switchBranch" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
@@ -215,6 +209,7 @@ onUnmounted(() => {
     </header>
 
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
+    <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}</p>
     <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
     <div v-show="currentView === 'changes'" class="changes-view">
@@ -316,8 +311,7 @@ onUnmounted(() => {
 /* Git 工作台在保留左侧项目导航的情况下，按自身宽度调整分栏。 */
 .git-workbench { container-type: inline-size; min-width: 0; }
 .git-bar-l { flex: 1; min-width: 0; }
-.git-bar-l strong, .branch span, .diff-hd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.branch { min-width: 0; max-width: 50%; }
+.git-bar-l strong, .diff-hd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .changes-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .git-split { grid-template-columns: min(var(--git-left), 50%) 5px minmax(0, 1fr); }
 .split-handle { touch-action: none; }
