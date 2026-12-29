@@ -72,7 +72,7 @@ pub(super) fn validate_folder(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 检查已转为小写的文本中是否存在已知令牌前缀。主机、SSH 用户与目录推荐值共用这一规则。
+/// 检查已转为小写的文本中是否存在常见令牌前缀。主机、SSH 用户、解码后的路径和目录推荐值共用。
 fn token_marker(lower: &str) -> bool {
     [
         "ghp_",
@@ -318,7 +318,22 @@ fn remote_name(address: &str) -> Result<String, String> {
         path.strip_prefix('/').unwrap_or(path).to_owned()
     };
     let path = path.strip_suffix('/').unwrap_or(&path);
-    if path.contains(['\\', ':', '#', '?'])
+    // Git 会把来源完整写入 origin。即使错误地把令牌填在仓库路径中，也不能只隐藏预览后继续执行。
+    let lower = path.to_ascii_lowercase();
+    if token_marker(&lower)
+        || [
+            "token=",
+            "password=",
+            "passwd=",
+            "secret=",
+            "apikey=",
+            "api_key=",
+            "api-key=",
+            "bearer ",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+        || path.contains(['\\', ':', '#', '?'])
         || path.chars().any(hidden)
         || path
             .split('/')
@@ -563,6 +578,23 @@ mod tests {
         }
     }
 
+    /// 误贴在路径中的常见令牌和明文凭据在写入 Git 配置前拒绝。解码和错误消息都不能泄露原值。
+    #[test]
+    fn rejects_known_secrets_in_remote_path_before_origin_can_store_them() {
+        for address in [
+            "https://example.invalid/private/ghp_sample.git",
+            "https://example.invalid/github_pat_sample/project",
+            "https://example.invalid/private/%67hp_sample",
+            "https://example.invalid/token%3Dsample/project.git",
+            "https://example.invalid/private/Password%3dsample",
+            "https://example.invalid/private/bearer%20sample",
+            "git@example.invalid:private/glpat-sample",
+            "ssh://git@example.invalid/private/api_key=sample",
+        ] {
+            assert_eq!(parse(address).err().as_deref(), Some(ADDRESS));
+        }
+    }
+
     /// 不合法的末级名称和像凭据的内容均回退到固定的安全名称，不回溯到可能含有隐私的上级路径。
     #[test]
     fn suggestions_hide_sensitive_or_invalid_names() {
@@ -573,9 +605,6 @@ mod tests {
             "a*.git",
             "repo..git",
             "a%40b.git",
-            "ghp_sample.git",
-            "github_pat_sample",
-            "glpat-sample",
             "eyJexample.payload.signature.git",
             "API_key-sample.git",
             "%74oken-sample.git",
