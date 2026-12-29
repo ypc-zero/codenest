@@ -1,9 +1,8 @@
 import { computed, ref, shallowRef } from 'vue'
 import { createCommitGraph, type CommitGraphRow } from '@/lib/commitGraph'
-import type { GitDiff } from '@/lib/git'
+import { useGitCommitDetail } from './useGitCommitDetail'
 import {
-  loadCommitDetail, loadCommitDiff, loadHistoryPage, loadHistoryRefs,
-  type CommitDetail, type HistoryCommit, type HistoryFile, type HistoryRef, type HistoryRefs,
+  loadHistoryPage, loadHistoryRefs, type HistoryCommit, type HistoryRef, type HistoryRefs,
 } from '@/lib/gitHistory'
 
 /** 每个分页固定读取的提交数，首屏无需等待整仓历史。 */
@@ -37,8 +36,6 @@ export function useGitHistory() {
   /** 引用同步独立于翻页与筛选，允许用户在读取引用期间继续查看当前图。 */
   let refsVersion = 0
   let listVersion = 0
-  let detailVersion = 0
-  let diffVersion = 0
   let graph = createCommitGraph()
   let tips: string[] = []
   /** 引用只在进入或刷新时读取，之后可以在本地切换筛选条件。 */
@@ -50,16 +47,10 @@ export function useGitHistory() {
   const hasMore = ref(false)
   const loading = ref(false)
   const listError = ref('')
-  /** 点击提交后建立独立详情；只有点选其中的文件才读取补丁。 */
-  const selected = shallowRef<HistoryCommit | null>(null)
-  const parent = ref<string | null>(null)
-  const detail = shallowRef<CommitDetail | null>(null)
-  const detailLoading = ref(false)
-  const detailError = ref('')
-  const file = shallowRef<HistoryFile | null>(null)
-  const diff = shallowRef<GitDiff | null>(null)
-  const diffLoading = ref(false)
-  const diffError = ref('')
+  const {
+    selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
+    clearCommit, selectCommit, selectFile,
+  } = useGitCommitDetail(() => projectId)
 
   /** 对标签建索引，分页和虚拟列表滚动均不需要反复遍历整个引用表。 */
   const labels = computed(() => {
@@ -72,26 +63,6 @@ export function useGitHistory() {
     }
     return indexed
   })
-
-  /** 切换父提交或仓库时清除先前文件的内容并作废在途响应。 */
-  function clearFile() {
-    ++diffVersion
-    file.value = null
-    diff.value = null
-    diffError.value = ''
-    diffLoading.value = false
-  }
-
-  /** 清空上一个节点的详情、父提交和文件选择。 */
-  function clearCommit() {
-    ++detailVersion
-    selected.value = null
-    parent.value = null
-    detail.value = null
-    detailLoading.value = false
-    detailError.value = ''
-    clearFile()
-  }
 
   /** 新的筛选或引用快照重新建立图形上下文，不能接上旧图的轨道。 */
   function clearList() {
@@ -214,53 +185,8 @@ export function useGitHistory() {
     if (hasMore.value && !loading.value) await readPage(listVersion)
   }
 
-  /** 按真实父提交读取文件清单；根提交用空父标识与空树比较。 */
-  async function selectCommit(commit: HistoryCommit, comparison?: string | null) {
-    const current = selected.value?.oid === commit.oid
-    const base = comparison === undefined ? (current ? parent.value : commit.parents[0] ?? null) : comparison
-    // 连点当前节点保留已打开的文件。失败后的重试和刷新后的首次读取仍会执行。
-    if (current && parent.value === base && (detailLoading.value || detail.value)) return
-    const version = ++detailVersion
-    clearFile()
-    selected.value = commit
-    parent.value = base
-    detail.value = null
-    detailError.value = ''
-    detailLoading.value = true
-    try {
-      const value = await loadCommitDetail(projectId, commit.oid, base)
-      if (version !== detailVersion) return
-      detail.value = value
-      parent.value = value.parent
-    } catch (error) {
-      if (version === detailVersion) detailError.value = String(error)
-    } finally {
-      if (version === detailVersion) detailLoading.value = false
-    }
-  }
-
-  /** 文件与确定的提交、父提交一起提交查询，迟到的补丁不会覆盖新的选择。 */
-  async function selectFile(change: HistoryFile) {
-    const current = detail.value
-    if (!current) return
-    if (file.value?.path === change.path && (diffLoading.value || diff.value)) return
-    const version = ++diffVersion
-    file.value = change
-    diff.value = null
-    diffError.value = ''
-    diffLoading.value = true
-    try {
-      const result = await loadCommitDiff(projectId, current.oid, current.parent, change)
-      if (version === diffVersion) diff.value = result
-    } catch (error) {
-      if (version === diffVersion) diffError.value = String(error)
-    } finally {
-      if (version === diffVersion) diffLoading.value = false
-    }
-  }
-
   /** 离开组件后作废所有在途工作，防止再触发一次下游查询。 */
-  function dispose() { ++refsVersion; ++listVersion; ++detailVersion; ++diffVersion }
+  function dispose() { ++refsVersion; ++listVersion; clearCommit() }
 
   return {
     snapshot, scope, remotes, labels, rows, lanes, hasMore, loading, listError,
