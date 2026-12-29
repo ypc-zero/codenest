@@ -6,7 +6,7 @@ import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile 
 import {
   previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
 } from '@/lib/gitAdvance'
-import { cancelGitPush, previewGitPush, type PushPreview, type PushRequest } from '@/lib/gitPush'
+import { cancelGitPush, previewGitPublish, previewGitPush, type PublishRequest, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitAdvance } from './useGitAdvance'
 
 /** 屏蔽所有原生接口，精确控制每个请求的返回顺序。 */
@@ -16,7 +16,7 @@ vi.mock('@/lib/gitAdvance', () => ({
   previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
 }))
 vi.mock('@/lib/gitHistory', () => ({ loadCommitDetail: vi.fn(), loadCommitDiff: vi.fn() }))
-vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn(), cancelGitPush: vi.fn() }))
+vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn(), previewGitPublish: vi.fn(), cancelGitPush: vi.fn() }))
 
 /** 第一页含合并提交。两侧用相同文件名，便于发现旧补丁错误复用。 */
 const tip: HistoryCommit = { oid: '新', subject: '新提交', author: '甲', parents: ['一', '二'], date: '' }
@@ -37,6 +37,12 @@ const outgoing: PushPreview = {
   ...preview, upstream: 'mirror/release', remote: 'mirror', destination: 'refs/heads/release', endpoint: 'SSH · git.example',
   ahead: 2, behind: 0, comparison: { head: upstreamOid, target: localTip.oid, base: upstreamOid, version: '推送比较版本' },
 }
+/** 首次发布与普通推送使用同一本地分支，但没有上游排除项，文件从空树比较。 */
+const initial: PushPreview = {
+  ...outgoing, upstream: 'mirror/main', destination: 'refs/heads/main', token: '仅限发布的令牌',
+  comparison: { initial: true, head: '0'.repeat(40), base: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+    target: localTip.oid, version: '首次发布比较版本' },
+}
 
 /** 每个用例单独管理项目、标签和焦点事件，退出时停止观察。 */
 function setup() {
@@ -49,11 +55,19 @@ function setup() {
   const fastForward = vi.fn(async () => {})
   /** 只记录经两次点击交给工作台的推送请求，不触发真实进程。 */
   const pushCurrent = vi.fn<(request: PushRequest) => Promise<void>>().mockResolvedValue(undefined)
+  /** 两个配置远端必须先选择一个，模拟工作台重新读取后候选名单改变。 */
+  const publishRemotes = ref(['origin', 'mirror'])
+  /** 刷新仓库时复用已有的跟踪查询，在其完成前不能按旧选择预检。 */
+  const waitForTracking = vi.fn(async () => {})
+  /** 单独记录发布入口，检测令牌是否串用到普通推送或快进。 */
+  const publishBranch = vi.fn<(request: PublishRequest) => Promise<void>>().mockResolvedValue(undefined)
   const synchronize = vi.fn(async () => { ++revision.value })
   const state = scope.run(() => useGitAdvance({
     project: () => project.value, active: () => active.value, repository, updating, revision, synchronize, fastForward, pushCurrent,
+    publishRemotes, waitForTracking, publishBranch,
   }))!
-  return { state, project, active, repository, updating, revision, synchronize, fastForward, pushCurrent, dispose: () => scope.stop() }
+  return { state, project, active, repository, updating, revision, synchronize, fastForward, pushCurrent,
+    publishRemotes, waitForTracking, publishBranch, dispose: () => scope.stop() }
 }
 
 /** 在不使用计时器的情况下分别控制推送、取消和加载的返回顺序，复现迟到的响应。 */
@@ -74,6 +88,7 @@ describe('上游与推送预览和确认', () => {
     vi.mocked(cancelGitPush).mockResolvedValue(true)
     vi.mocked(previewGitAdvance).mockResolvedValue(preview)
     vi.mocked(previewGitPush).mockResolvedValue(outgoing)
+    vi.mocked(previewGitPublish).mockResolvedValue(initial)
     vi.mocked(loadIncomingPage).mockImplementation(async (_, comparison) => ({
       commits: [comparison.target === localTip.oid ? localTip : tip, older], hasMore: false,
     }))
@@ -83,6 +98,144 @@ describe('上游与推送预览和确认', () => {
       oid, parent, parents: tip.parents, files: [file], message: '详情',
     }))
     vi.mocked(loadCommitDiff).mockResolvedValue({ kind: 'patch', content: '逐次变化' })
+  })
+
+  it('首次发布从空树展示整批文件，翻页、查看详情和返回均不写入，确认只使用本次发布选择', async () => {
+    /** 同一比较快照在首次发布中包括根提交，实际传输数量由远端协商。 */
+    const { state, publishBranch, pushCurrent, fastForward, dispose } = setup()
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [localTip], hasMore: true })
+      .mockResolvedValueOnce({ commits: [older], hasMore: false })
+    await state.inspect(false, 'publish', 'mirror')
+    expect(previewGitPublish).toHaveBeenCalledExactlyOnceWith('甲', repo.writeToken, 'mirror')
+    expect(state.total.value).toBe(initial.ahead)
+    expect(state.canAdvance.value || state.canPush.value).toBe(false)
+    expect(state.canPublish.value).toBe(true)
+    await state.more()
+    expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', initial.comparison, 1, 60)
+    expect(loadIncomingFiles).toHaveBeenCalledExactlyOnceWith('甲', initial.comparison)
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenCalledExactlyOnceWith('甲', initial.comparison, file)
+    await state.commit.selectCommit(localTip, '二')
+    await state.showFile(file)
+    expect(loadCommitDiff).toHaveBeenCalledExactlyOnceWith('甲', localTip.oid, '二', file)
+    await state.confirm()
+    state.review()
+    state.back()
+    await state.confirm()
+    expect(publishBranch).not.toHaveBeenCalled()
+    state.review()
+    await Promise.all([state.confirm(), state.confirm()])
+    expect(publishBranch).toHaveBeenCalledExactlyOnceWith({ expected: repo.writeToken, remote: 'mirror',
+      token: initial.token, operationId: expect.any(String) })
+    expect(pushCurrent).not.toHaveBeenCalled()
+    expect(fastForward).not.toHaveBeenCalled()
+    expect(previewGitPush).not.toHaveBeenCalled()
+    expect(previewGitAdvance).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('未选择、任意输入、发布前远端被移除或由唯一变为多个时均不允许发布', async () => {
+    /** 候选仅来自跟踪状态，刷新后必须重新核对原选择及手选条件。 */
+    const { state, publishRemotes, publishBranch, dispose } = setup()
+    for (const remote of ['', '未配置', 'https://example.invalid/仓库']) {
+      await state.inspect(false, 'publish', remote)
+      expect(state.problem.value).toContain('重新选择')
+    }
+    expect(previewGitPublish).not.toHaveBeenCalled()
+    publishRemotes.value = ['mirror']
+    await state.inspect(false, 'publish', 'mirror')
+    state.review()
+    expect(state.confirming.value).toBe(true)
+    publishRemotes.value = ['mirror', 'origin']
+    await state.confirm()
+    expect(state.canPublish.value).toBe(false)
+    await state.inspect(true)
+    expect(previewGitPublish).toHaveBeenCalledOnce()
+    await state.inspect(false, 'publish', 'mirror')
+    state.review()
+    publishRemotes.value = ['origin']
+    await state.confirm()
+    expect(publishBranch).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('发布预检失败后重读本地跟踪，等待期间改换分支不能沿用旧选择或令牌', async () => {
+    /** 手动控制跟踪读取完成时间，避免靠等待时长推测 Vue 的更新顺序。 */
+    const waiting = deferred<void>()
+    /** 即使新分支仍能使用原远端，发布确认也只属于用户开窗时的分支。 */
+    const { state, repository, waitForTracking, publishBranch, dispose } = setup()
+    vi.mocked(previewGitPublish).mockRejectedValueOnce('发布目标不可用，请重新预览。')
+    await state.inspect(false, 'publish', 'mirror')
+    expect(state.problem.value).toBe('发布目标不可用，请重新预览。')
+    waitForTracking.mockReturnValueOnce(waiting.promise)
+    /** 重试只复核本机状态，不因预检恢复而自动写入。 */
+    const refreshing = state.inspect(true)
+    await nextTick()
+    expect(waitForTracking).toHaveBeenCalledOnce()
+    expect(previewGitPublish).toHaveBeenCalledOnce()
+    waiting.finish()
+    await refreshing
+    expect(state.canPublish.value).toBe(true)
+    expect(state.confirming.value).toBe(false)
+    state.review()
+    repository.value = { ...repo, branch: '其他分支' }
+    await state.confirm()
+    await state.inspect(true)
+    expect(state.problem.value).toContain('重新选择')
+    expect(previewGitPublish).toHaveBeenCalledTimes(2)
+    expect(publishBranch).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each([
+    ['普通令牌', { comparison: { ...initial.comparison, initial: false } }],
+    ['无初始标志', { comparison: { ...initial.comparison, initial: undefined } }],
+    ['非零排除项', { comparison: { ...initial.comparison, head: upstreamOid } }],
+    ['非空树基点', { comparison: { ...initial.comparison, base: upstreamOid } }],
+    ['全零本地标识', { comparison: { ...initial.comparison, target: '0'.repeat(40) } }],
+    ['缩略本地标识', { comparison: { ...initial.comparison, target: '12345678' } }],
+    ['目标远端被替换', { remote: 'origin', upstream: 'origin/main' }],
+    ['非同名目标', { destination: 'refs/heads/other' }], ['上游不符', { upstream: 'mirror/other' }],
+    ['没有主机', { endpoint: '' }], ['没有令牌', { token: null }], ['后端阻止', { blockedReason: '已存在本地跟踪记录。' }],
+    ['上游独有提交', { behind: 1 }], ['没有本地提交', { ahead: 0 }],
+  ] as const)('首次发布收到%s时不能进入二次确认', async (_, invalid) => {
+    /** 不完整响应即使附带有效令牌也不可写，不能切换到另一个方向兜底。 */
+    const { state, publishBranch, pushCurrent, fastForward, dispose } = setup()
+    vi.mocked(previewGitPublish).mockResolvedValueOnce({ ...initial, ...invalid })
+    await state.inspect(false, 'publish', 'mirror')
+    expect(state.problem.value || state.pushBlock.value).toBeTruthy()
+    if (state.problem.value) expect(loadIncomingPage).not.toHaveBeenCalled()
+    state.review()
+    expect(state.confirming.value).toBe(false)
+    await state.confirm()
+    expect(publishBranch).not.toHaveBeenCalled()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('普通推送和快进拒绝带 initial 标志的令牌，发布确认时再次核对标志', async () => {
+    /** 给可写的普通预检混入发布标志，避免其他字段不符掩盖方向校验问题。 */
+    const { state, publishBranch, pushCurrent, fastForward, dispose } = setup()
+    vi.mocked(previewGitPush).mockResolvedValueOnce({ ...outgoing, comparison: { ...outgoing.comparison, initial: true } })
+    vi.mocked(previewGitAdvance).mockResolvedValueOnce({ ...preview, comparison: { ...preview.comparison, initial: true } })
+    for (const mode of ['push', 'advance'] as const) {
+      await state.inspect(false, mode)
+      expect(state.problem.value).toContain('不符')
+      state.review()
+      await state.confirm()
+    }
+    expect(loadIncomingPage).not.toHaveBeenCalled()
+    vi.mocked(previewGitPublish).mockResolvedValueOnce({ ...initial, comparison: { ...initial.comparison } })
+    await state.inspect(false, 'publish', 'mirror')
+    state.review()
+    expect(state.confirming.value).toBe(true)
+    state.preview.value!.comparison.initial = false
+    await state.confirm()
+    expect(publishBranch).not.toHaveBeenCalled()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
   })
 
   it('推送只按本地独有总数分页，复用净变化与父提交查询，重新预览不切换方向', async () => {

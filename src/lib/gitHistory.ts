@@ -68,14 +68,14 @@ export function loadCommitDetail(projectId: string, oid: string, parent: string 
     const incoming = incomingCommits.findIndex(item => item.oid === oid)
     const commit = incoming >= 0 ? incomingCommits[incoming] : commits.find(item => item.oid === oid)!
     return { oid, parent: parent ?? commit.parents[0] ?? null, parents: commit.parents, message: commit.subject,
-      files: incoming >= 0 ? [incomingFiles[incoming]] : [{ path: 'src/theme.css', status: 'M', originalPath: null }] }
+      files: incoming >= 0 ? [incomingFiles[incoming]] : [{ path: 'src/theme.css', status: commit.parents.length ? 'M' : 'A', originalPath: null }] }
   })
   return invoke('git_commit_detail', { projectId, oid, parent })
 }
 
 /** 仅在点击变更文件时读取该文件相对于所选父提交的补丁。 */
 export function loadCommitDiff(projectId: string, oid: string, parent: string | null, file: HistoryFile): Promise<GitDiff> {
-  if (previewGit) return import('./gitPreview').then(({ patch, commits, incomingCommits, incomingDiff }) =>
-    incomingCommits.some(item => item.oid === oid) ? incomingDiff(file) : patch(parent === commits[1].oid))
+  if (previewGit) return import('./gitPreview').then(({ committedTheme, incomingCommits, incomingDiff }) =>
+    incomingCommits.some(item => item.oid === oid) ? incomingDiff(file) : committedTheme(oid, parent))
   return invoke('git_commit_diff', { projectId, oid, parent, path: file.path, originalPath: file.originalPath })
 }

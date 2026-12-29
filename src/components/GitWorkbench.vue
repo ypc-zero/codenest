@@ -34,7 +34,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, switchBranch, select, toggleStaged, commit, dispose,
+  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -51,9 +51,13 @@ const remoteMenu = ref<InstanceType<typeof GitRemoteMenu> | null>(null)
 const remoteState = useGitRemote({
   project: () => props.project, active: () => props.active, repository, updating, revision, fetchRemote,
 })
-/** 比较当前分支自己的上游，与用户在获取面板选择的远端相互独立。 */
+/** 已有上游按跟踪关系比较，首次发布只使用单独选择的目标，二者都不沿用获取目标。 */
 const advanceState = useGitAdvance({
-  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, pushCurrent,
+  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, pushCurrent, publishBranch,
+  /** 预览与确认共用当前分支允许发布的远端清单。 */
+  publishRemotes: remoteState.publishRemotes,
+  /** 重读仓库后等待新跟踪状态，禁止在旧清单上重新预览。 */
+  waitForTracking: remoteState.waitForTracking,
 })
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
@@ -241,7 +245,8 @@ onUnmounted(() => {
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
-          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')" />
+          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')"
+          @publish="advanceState.inspect(false, 'publish', $event)" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
@@ -268,6 +273,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
+    <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>

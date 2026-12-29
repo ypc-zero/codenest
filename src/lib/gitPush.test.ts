@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { cancelGitPush, previewGitPush, pushGitCurrent } from './gitPush'
+import { cancelGitPush, previewGitPublish, previewGitPush, publishGitBranch, pushGitCurrent } from './gitPush'
 
 /** 精确记录命令边界，所有场景都禁止启动真实 Git 或连接远端。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
@@ -40,6 +40,71 @@ describe('推送预览与只读演示', () => {
       ['git_push_current', { projectId: '甲', expected, token, operationId }],
       ['git_cancel_push', { projectId: '甲', operationId }],
     ])
+  })
+
+  it('首次发布仅增加选定远端，排除额外地址和引用，普通浏览器不能访问命令', async () => {
+    /** 显式选择的远端与普通推送的无目标接口分开验证。 */
+    const { expected, remote, token, operationId } = request
+    /** 警告已包含成功提示，不能在 IPC 封装中改写成失败或重复包装。 */
+    const warning = '发布已成功，但未能设置上游。'
+    await previewGitPublish('甲', expected, remote)
+    vi.mocked(invoke).mockResolvedValueOnce(warning)
+    /** 多余的 URL、目标引用与命令选项不会透传给桌面端。 */
+    const extra = { ...request, url: '未授权的地址' }
+    await expect(publishGitBranch('甲', extra)).resolves.toBe(warning)
+    vi.mocked(isTauri).mockReturnValue(false)
+    await expect(previewGitPublish('甲', expected, remote)).rejects.toThrow('桌面')
+    await expect(publishGitBranch('甲', request)).rejects.toThrow('桌面')
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ['git_publish_preview', { projectId: '甲', expected, remote }],
+      ['git_publish_branch', { projectId: '甲', expected, remote, token, operationId }],
+    ])
+  })
+
+  it('发布演示按手选远端展示完整本地历史、空树补丁与父提交，始终只读', async () => {
+    vi.mocked(isTauri).mockReturnValue(false)
+    vi.stubGlobal('window', { location: { search: '?previewGit=1&setup=publish' } })
+    vi.resetModules()
+    /** 只在显式浏览器演示参数生效后加载模块，保证取到同一份隔离样例。 */
+    const [push, remote, compare, history] = await Promise.all([
+      import('./gitPush'), import('./gitRemote'), import('./gitAdvance'), import('./gitHistory'),
+    ])
+    expect(await remote.loadGitTracking('甲')).toMatchObject({ state: 'none', headState: 'branch', remotes: ['origin', 'backup'] })
+    await remote.previewGitFetch('甲', 'origin', '')
+    await expect(push.previewGitPublish('甲', '', '其他')).rejects.toThrow('不可用')
+    /** 发布预览只展示选定的 backup，排除项为占位符且没有写令牌。 */
+    const view = await push.previewGitPublish('甲', '', 'backup')
+    expect(view).toMatchObject({ remote: 'backup', destination: 'refs/heads/main', upstream: 'backup/main', token: null,
+      ahead: 3, behind: 0, comparison: { initial: true, head: '0'.repeat(40), base: '4b825dc642cb6eb9a060e54bf8d69288fbee4904' } })
+    expect(view.endpoint).toContain('backup.example')
+    expect(view.comparison.target).toMatch(/^[0-9a-f]{40}$/)
+    /** 分页可追溯到根提交，最终文件只包含已提交的样式表。 */
+    const first = await compare.loadIncomingPage('甲', view.comparison, 0, 2)
+    /** 最后一页包含初始化提交，普通推送演示会将其排除。 */
+    const last = await compare.loadIncomingPage('甲', view.comparison, 2, 2)
+    expect(first.hasMore).toBe(true)
+    expect(first.commits[0].oid).toBe(view.comparison.target)
+    expect(last.hasMore).toBe(false)
+    expect(last.commits[0].parents).toEqual([])
+    /** 空树比较必须使用新增补丁，不能混入改动列表中的同路径未提交内容。 */
+    const files = await compare.loadIncomingFiles('甲', view.comparison)
+    expect(files).toEqual([{ path: 'src/theme.css', status: 'A', originalPath: null }])
+    /** 整批文件及合并节点相对两个父提交的补丁必须指向同一最终版本。 */
+    const changes = await compare.loadIncomingDiff('甲', view.comparison, files[0])
+    expect(changes.content).toContain('@@ -0,0')
+    expect(changes.content).toContain('+  --row-height: 40px')
+    for (const parent of first.commits[0].parents) {
+      /** 首次发布既能检查合并节点，也能沿用原历史详情切换比较父提交。 */
+      const diff = await history.loadCommitDiff('甲', view.comparison.target, parent, files[0])
+      expect(diff.content).toContain('+  --row-height: 40px')
+    }
+    /** 第一次提交的主题与最终版本不同，查看详情不会改变最终文件。 */
+    const root = await history.loadCommitDetail('甲', last.commits[0].oid, null)
+    expect(root.files[0].status).toBe('A')
+    expect((await history.loadCommitDiff('甲', root.oid, root.parent, root.files[0])).content).toContain('48px')
+    vi.mocked(isTauri).mockReturnValue(true)
+    await expect(push.publishGitBranch('甲', request)).rejects.toThrow('桌面')
+    expect(invoke).not.toHaveBeenCalled()
   })
 
   it.each([

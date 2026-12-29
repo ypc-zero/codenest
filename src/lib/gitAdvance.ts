@@ -4,9 +4,10 @@ import type { HistoryFile, HistoryPage } from './gitHistory'
 
 /** 同一次预览的固定比较范围。分页、文件清单和补丁都使用这份原生快照。 */
 export interface IncomingComparison {
-  /** 比较时排除的历史。快进取本地 HEAD，推送取本机记录的上游提交。 */ head: string
+  /** 比较时排除的历史。首次发布没有排除项，原生端以全零标识占位，不能显示为上游提交。 */ head: string
   /** 本次查询的唯一提交起点。快进取上游提交，推送取本地 HEAD。 */ target: string
-  /** 文件比较起点，已分叉时为唯一共同祖先，不能确定则为空。 */ base: string | null
+  /** 文件比较起点。首次发布使用空树，分叉时为唯一共同祖先，不能确定则为空。 */ base: string | null
+  /** 仅首次发布为 true，普通推送和快进允许省略或返回 false。 */ initial?: boolean
   /** 与项目、工作树和比较端点绑定的只读版本。 */ version: string
 }
 
@@ -14,8 +15,8 @@ export interface IncomingComparison {
 export interface AdvancePreview {
   /** 本次操作覆盖的完整工作树。 */ root: string
   /** 当前检出的本地分支。 */ branch: string
-  /** 根据分支跟踪配置得到的上游显示名称。 */ upstream: string
-  /** 本地独有提交数量。 */ ahead: number
+  /** 当前上游的显示名称，首次发布时为成功后拟设置的上游。 */ upstream: string
+  /** 本地独有提交数量。首次发布为本地分支全部可达提交数，不能据此推断传输量。 */ ahead: number
   /** 上游独有提交数量。 */ behind: number
   /** 固定的比较端点和只读版本。 */ comparison: IncomingComparison
   /** 当前操作受阻的原因，仍可使用只读比较版本查看变化。 */ blockedReason: string | null
@@ -41,7 +42,7 @@ export async function previewGitAdvance(projectId: string, expected: string): Pr
   return invoke('git_advance_preview', { projectId, expected })
 }
 
-/** 两个方向都从 target 继续分页，排除 head 已包含的历史。 */
+/** 从固定的 target 继续分页，首次发布沿用 initial 标志以保留全部可达历史。 */
 export async function loadIncomingPage(projectId: string, comparison: IncomingComparison, offset: number, limit: number): Promise<HistoryPage> {
   if (previewGit) {
     /** 演示也从固定的比较方向取分页，避免推送预览混入上游独有历史。 */

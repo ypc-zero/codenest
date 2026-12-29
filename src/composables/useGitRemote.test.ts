@@ -154,6 +154,54 @@ describe('工作台上游与远端获取', () => {
     if (!names.length) expect(menu.summary.value).toContain('未配置远端')
   })
 
+  it('首次发布仅自动选择唯一可用远端，多个目标必须手选且与获取默认值相互独立', async () => {
+    /** 无上游但获取配置已有默认远端时，发布仍需在两个目标中单独手选。 */
+    const untracked: GitTracking = { ...local, state: 'none', upstream: null, ahead: null, behind: null }
+    vi.mocked(loadGitTracking).mockResolvedValue(untracked)
+    /** 使用真实的面板状态切换，确保用户收起再打开时不会沿用此前的手选结果。 */
+    const { menu, fetchRemote } = mount()
+    menu.open()
+    await menu.waitForTracking()
+    expect(menu.selected.value).toBe('origin')
+    expect(menu.publishRemote.value).toBe('')
+    menu.choosePublish('未配置的远端')
+    expect(menu.publishRemote.value).toBe('')
+    menu.choosePublish('backup')
+    expect(menu.publishRemote.value).toBe('backup')
+    expect(menu.selected.value).toBe('origin')
+    expect(previewGitFetch).toHaveBeenCalledOnce()
+    menu.close()
+    menu.open()
+    await menu.waitForTracking()
+    expect(menu.publishRemote.value).toBe('')
+    vi.mocked(loadGitTracking).mockResolvedValue({ ...untracked, upstreamRemote: null, remotes: ['backup'] })
+    menu.retry()
+    await menu.waitForTracking()
+    expect(menu.publishRemote.value).toBe('backup')
+    expect(menu.selected.value).toBe('backup')
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['已跟踪', { state: 'tracking' }], ['上游缺失', { state: 'gone' }], ['无法确定', { state: 'unknown' }],
+    ['未提交', { state: 'unborn', headState: 'unborn' }], ['分离', { state: 'detached', headState: 'detached' }],
+    ['未检出分支', { headState: 'detached' }], ['未创建首个提交', { headState: 'unborn' }],
+    ['仍有上游', { upstream: 'origin/main' }], ['无远端', { remotes: [] }], ['仅本地占位', { remotes: ['.', ''] }],
+  ] as [string, Partial<GitTracking>][])('%s 时不提供首次发布候选', async (_, fields) => {
+    /** 即使上游字段为空也必须同时检查实际跟踪枚举和仓库的检出状态。 */
+    const item: GitTracking = { ...local, state: 'none', upstream: null, upstreamRemote: null, ahead: null, behind: null, ...fields }
+    vi.mocked(loadGitTracking).mockResolvedValue(item)
+    /** 分离和无提交场景使用一致的仓库与跟踪状态，避免仅靠身份不匹配挡住错误入口。 */
+    const { menu, repository } = mount()
+    repository.value = { ...snapshot, headState: item.headState }
+    menu.open()
+    await settle()
+    expect(menu.tracking.value?.state).toBe(item.state)
+    expect(menu.publishRemotes.value).toEqual([])
+    menu.choosePublish('origin')
+    expect(menu.publishRemote.value).toBe('')
+  })
+
   it('连续点击只获取一次，隐藏后可返回原任务取消，等待命令结束才恢复确认入口', async () => {
     const task = deferred<void>()
     const { menu, fetchRemote, active } = mount()

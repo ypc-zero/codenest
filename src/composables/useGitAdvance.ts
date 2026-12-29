@@ -6,7 +6,7 @@ import {
   type AdvancePreview, type AdvanceRequest,
 } from '@/lib/gitAdvance'
 import type { HistoryCommit, HistoryFile } from '@/lib/gitHistory'
-import { cancelGitPush, previewGitPush, type PushPreview, type PushRequest } from '@/lib/gitPush'
+import { cancelGitPush, previewGitPublish, previewGitPush, type PublishRequest, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitCommitDetail } from './useGitCommitDetail'
 
 /** 由工作台提供标签归属、当前版本与写入互斥，预览本身不持有跨项目缓存。 */
@@ -19,6 +19,9 @@ interface AdvanceContext {
   /** 主动重新预览时先重读工作台，保证使用新的索引版本。 */ synchronize: () => Promise<void>
   /** 由工作台核对互斥、执行快进、刷新历史并保留草稿。 */ fastForward: (request: AdvanceRequest) => Promise<void>
   /** 仅在用户二次确认后交由工作台执行普通推送，返回前完成本机状态读回。 */ pushCurrent: (request: PushRequest) => Promise<void>
+  /** 已检出且未设置上游的普通分支可选的远端名，其他跟踪状态一律为空。 */ publishRemotes: Readonly<Ref<readonly string[]>>
+  /** 等待工作台刷新触发的跟踪查询完成，不重复读取或发起获取。 */ waitForTracking: () => Promise<void>
+  /** 仅首次发布确认后调用，复用普通推送的互斥和取消机制。 */ publishBranch: (request: PublishRequest) => Promise<void>
 }
 
 /** 与提交历史相同的分页大小，每次只向原生端请求一页。 */
@@ -26,8 +29,22 @@ const pageSize = 60
 /** Git 可使用 SHA-1 或 SHA-256 仓库。确认页必须展示完整提交标识，不能拿短标识充当精确范围。 */
 const fullOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i
 
-/** 只读比较的方向。快进查看上游独有提交，推送查看本地独有提交。 */
-type PreviewDirection = 'advance' | 'push'
+/** Git 两种对象格式下的空树标识。首次发布必须从空树比较，才能展示最终文件全貌。 */
+const emptyTrees = new Set([
+  '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+  '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
+])
+
+/** 快进展示上游独有提交，普通推送展示本地独有提交，首次发布展示本地全部可达历史。 */
+type PreviewDirection = 'advance' | 'push' | 'publish'
+
+/** 单独保存进入发布预览时的选择。状态刷新不能把旧选择转交给其他工作树或分支。 */
+interface PublishChoice {
+  /** 选择发布远端时显示的工作树根目录。 */ root: string
+  /** 选择发布远端时实际检出的本地分支。 */ branch: string
+  /** 从可用远端名单选出的名称，不允许读取获取选择或由预检响应反填。 */ remote: string
+  /** 当时有多个远端时必经手选，单远端自动选择不能在新增远端后继续沿用。 */ explicit: boolean
+}
 
 /** 预览时锁定两个本地版本，即使 HEAD 不变，刷新引用也会使原确认失效。 */
 interface PreviewStamp {
@@ -65,8 +82,14 @@ export function useGitAdvance(ctx: AdvanceContext) {
   const cancelProblem = ref('')
   /** 读取失败或刷新等待时也保留方向，不能把推送重试误作快进预览。 */
   const direction = ref<PreviewDirection>('advance')
-  /** 只有用户点选预览推送时，才按本地独有提交计数并显示远端目标。 */
-  const outgoing = computed(() => direction.value === 'push')
+  /** 发布与普通推送共用本地历史列表和取消入口，写入命令仍须分开。 */
+  const outgoing = computed(() => direction.value !== 'advance')
+  /** 由用户点击的入口决定方向，绝不根据返回的令牌或标志自动切换。 */
+  const publishing = computed(() => direction.value === 'publish')
+  /** 刷新和失败后保留原选择，关闭或切换方向即清除。 */
+  const publishChoice = shallowRef<PublishChoice | null>(null)
+  /** 预览与确认共同使用的操作名，取消反馈也要匹配实际命令。 */
+  const action = computed(() => publishing.value ? '发布' : outgoing.value ? '推送' : '快进')
   /** 对比端点与写入令牌属于同一份原生快照，禁止用后续刷新结果替换其中任何一项。 */
   const preview = shallowRef<((AdvancePreview | PushPreview) & PreviewStamp) | null>(null)
   /** 推送预览单独列出真实目标，绝不借用获取面板的下拉选择或地址。 */
@@ -75,13 +98,14 @@ export function useGitAdvance(ctx: AdvanceContext) {
     const view = preview.value
     return outgoing.value && view && 'remote' in view ? view : null
   })
-  /** 分页与标题共用独有提交总数，分叉时两个方向的数量可能不同。 */
+  /** 分页与标题共用当前方向的历史总数。首次发布的 ahead 不能作为实际上传数。 */
   const total = computed(() => (outgoing.value ? preview.value?.ahead : preview.value?.behind) ?? 0)
   /** 独立说明两侧提交的关系。桌面端若额外限制推送，弹窗会同时保留原始原因。 */
   const pushSummary = computed(() => {
     /** 分支关系只取当前预览，避免使用先前跟踪查询中的旧计数。 */
     const view = pushPreview.value
     if (!view) return ''
+    if (publishing.value) return '包含本分支可达的全部历史和最终文件，实际传输会复用已有对象。未提交的改动不会发布。'
     if (view.ahead && view.behind) return '双方已分叉，请先整合上游提交。这里仅展示本地独有的历史。'
     if (view.behind) return '本地落后，没有可推送的提交。可在「预览上游」中查看差异。'
     if (!view.ahead) return '与本机记录的上游已同步，无需推送。'
@@ -107,6 +131,29 @@ export function useGitAdvance(ctx: AdvanceContext) {
   watch([net, commit.selected], ([changes, selected]) => {
     if (outgoing.value && changes && !selected) netShown.value = true
   }, { flush: 'post' })
+
+  /** 首次发布只能复用同一分支、同一组有效候选中的选择，不能在目标消失时自动改投其他远端。 */
+  function matchesChoice(repo: GitRepository | null, remote: string) {
+    /** 对照用户进入预览前的选择，不能用预检返回值本身证明已经手选。 */
+    const choice = publishChoice.value
+    /** 跟踪状态刷新后，已设置上游、上游缺失或分离 HEAD 的候选清单都会变空。 */
+    const names = ctx.publishRemotes.value
+    return !!choice && repo?.headState === 'branch' && repo.root === choice.root && repo.branch === choice.branch
+      && !!remote && remote === choice.remote && names.includes(remote) && (choice.explicit || names.length === 1)
+  }
+
+  /** 在显示、分页和写入前区分普通比较和首次发布，避免把占位标识显示成上游或展示错误的文件范围。 */
+  function matchesDirection(view: AdvancePreview | PushPreview) {
+    /** 首次发布从空树到本地 HEAD 比较，排除项必须是对应对象格式的全零占位符。 */
+    const { initial, head, base, target } = view.comparison
+    if (!publishing.value) return (initial === undefined || initial === false) && !/^0+$/.test(head)
+    return initial === true && 'remote' in view && matchesChoice(ctx.repository.value, view.remote)
+      && view.upstream === view.remote + '/' + view.branch && view.destination === 'refs/heads/' + view.branch
+      && Number.isSafeInteger(view.ahead) && view.ahead > 0 && view.behind === 0
+      && fullOid.test(target) && !/^0+$/.test(target) && head === '0'.repeat(target.length)
+      && !!base && base.length === target.length && emptyTrees.has(base) && base !== target
+  }
+
   /** 工作树、引用、写入令牌和完整净变化均须有效。空清单代表两端内容一致，尚未读完则为 null。 */
   const ready = computed(() => {
     /** 精确绑定用户查看的比较快照。 */
@@ -117,7 +164,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
       && !previewGit && !problem.value && !view?.blockedReason && !!view?.token?.trim() && !!view.expected
       && repo?.headState === 'branch' && repo.root === view.root && repo.branch === view.branch
       && repo.writeToken === view.expected && ctx.revision.value === view.revision
-      && view.comparison.base === view.comparison.head && view.comparison.head !== view.comparison.target
+      && matchesDirection(view) && (publishing.value || view.comparison.base === view.comparison.head)
+      && view.comparison.head !== view.comparison.target
       && Array.isArray(net.value) && !listing.value && !listError.value && !pageError.value && commits.value.length > 0 && !paging.value
   })
   /** 快进只接受上游单向领先的快照，不能把推送令牌传给快进命令。 */
@@ -126,25 +174,34 @@ export function useGitAdvance(ctx: AdvanceContext) {
   const pushBlock = computed(() => {
     /** 对没有本地独有提交或已经分叉的情况，由关系摘要和后端原因解释。 */
     const view = pushPreview.value
-    if (!view || view.blockedReason || !view.ahead || view.behind) return view?.blockedReason ?? ''
-    if (previewGit || !isTauri()) return '浏览器仅支持预览，请在桌面应用中推送。'
-    if (!view.token?.trim() || !view.expected || !view.comparison.version) return '推送预检未通过，请重新预览。'
+    if (!view || view.blockedReason) return view?.blockedReason ?? ''
+    if (!matchesDirection(view)) return '分支或远端已变化，请关闭后重新选择。'
+    if (!publishing.value && (!view.ahead || view.behind)) return ''
+    if (previewGit || !isTauri()) return '浏览器仅支持预览，请在桌面应用中' + action.value + '。'
+    if (!view.token?.trim() || !view.expected || !view.comparison.version?.trim()) return action.value + '预检未通过，请重新预览。'
     if (!view.remote?.trim() || view.remote === '.' || !view.upstream || !view.endpoint?.trim()
       || !/^refs\/heads\/.+/.test(view.destination)) return '远端或目标分支不完整，请重新预览。'
-    /** 单向领先的净变化必须从已知上游到当前 HEAD，不能以另一共同祖先代替。 */
+    /** 普通推送从已知上游比较。首次发布的空树范围已随发布方向独立核对。 */
     const { head, target, base } = view.comparison
-    if (!fullOid.test(head) || !fullOid.test(target) || head.length !== target.length || base !== head || head === target) {
+    if (!publishing.value && (!fullOid.test(head) || !fullOid.test(target) || head.length !== target.length
+      || /^0+$/.test(target) || head === target || base !== head)) {
       return '推送范围与本地记录不符，请重新预览。'
     }
-    if (net.value && !netShown.value) return '请先选择「全部变化」，核对本次推送的完整文件清单。'
+    if (net.value && !netShown.value) {
+      return publishing.value ? '请先选择「最终文件」，核对发布清单。' : '请先选择「全部变化」，核对本次推送的完整文件清单。'
+    }
     return ''
   })
-  /** 只有本地单向领先才允许推送。读取详情或补丁出错时先恢复预览，避免带着未解决的错误确认。 */
-  const canPush = computed(() => ready.value && netShown.value && !!pushPreview.value && pushPreview.value.ahead > 0
+  /** 两种远端写入都要求先展示整批文件，读取详情或补丁出错时必须先恢复预览。 */
+  const canSend = computed(() => ready.value && netShown.value && !!pushPreview.value && pushPreview.value.ahead > 0
     && pushPreview.value.behind === 0 && !pushBlock.value && !operation.value
     && !commit.detailLoading.value && !commit.diffLoading.value && !commit.detailError.value && !commit.diffError.value)
-  /** 两个确认按钮和最终写入口都直接使用同一套实时校验结果。 */
-  const canConfirm = computed(() => outgoing.value ? canPush.value : canAdvance.value)
+  /** 普通推送只允许本地单向领先，不能拿首次发布的令牌调用。 */
+  const canPush = computed(() => direction.value === 'push' && canSend.value)
+  /** 首次发布须同时满足用户选择、同名分支和全历史比较条件。 */
+  const canPublish = computed(() => publishing.value && canSend.value)
+  /** 两个确认按钮和最终写入口都使用同一套实时校验结果。 */
+  const canConfirm = computed(() => canAdvance.value || canPush.value || canPublish.value)
 
   /** 清空整批数据和单提交选择，保留外层开关，允许错误页原地重读。 */
   function clear() {
@@ -164,6 +221,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
   /** 弹窗消失不能撤销已交给原生端的命令，后续结果由原工作台负责显示。 */
   function reset() {
     opened.value = applying.value = false
+    publishChoice.value = null
     clear()
   }
 
@@ -223,22 +281,40 @@ export function useGitAdvance(ctx: AdvanceContext) {
   }
 
   /** 只读本机。首次打开指定方向，重新预览保留方向并先让工作台读回当前状态。 */
-  async function inspect(refresh = false, mode: PreviewDirection = 'advance') {
+  async function inspect(refresh = false, mode: PreviewDirection = 'advance', remote = '') {
     if (!ctx.active() || ctx.updating.value || applying.value || checking.value) return
     clear()
-    if (!refresh) direction.value = mode
+    if (!refresh) {
+      direction.value = mode
+      /** 初次进入时固定用户看到的分支和远端，手动重新预览时不能替换任何一项。 */
+      const repo = ctx.repository.value
+      publishChoice.value = publishing.value && repo && ctx.publishRemotes.value.includes(remote) ? {
+        root: repo.root, branch: repo.branch, remote, explicit: ctx.publishRemotes.value.length > 1,
+      } : null
+    }
     opened.value = checking.value = true
+    /** 同一弹窗每次重新预览都会创建新序号，防止等待中的读取覆盖后来选择。 */
     const request = sequence
     try {
       if (refresh) await ctx.synchronize()
+      if (refresh && publishing.value && request === sequence) await ctx.waitForTracking()
       if (request !== sequence) return
+      /** 重新预览可能已经更新本地状态，后续所有查询必须绑定这一份版本。 */
       const repo = ctx.repository.value
       if (!repo || ctx.updating.value) throw new Error('工作树状态不可用，请刷新后重新预览。')
+      /** 与仓库版本分开核对本地引用的刷新序号。 */
       const revision = ctx.revision.value
-      /** 原生端从当前分支独立解析跟踪关系，两个入口都只接受项目和工作树版本。 */
-      const read = outgoing.value ? previewGitPush : previewGitAdvance
+      /** 首次发布没有现成上游，必须把开窗前的选择交给独立的原生预检。 */
+      const selected = publishChoice.value?.remote ?? ''
+      if (publishing.value && !matchesChoice(repo, selected)) {
+        throw new Error('当前分支或发布远端已变化，请关闭后重新选择。')
+      }
       readingSnapshot = true
-      const view = await read(ctx.project().id, repo.writeToken)
+      /** 只从当前标签取得项目标识，普通推送与快进从不传入手选的远端。 */
+      const projectId = ctx.project().id
+      /** 预览、只读分页和最终确认使用同一方向，禁止在某一预检失败后自动换用其他命令。 */
+      const view = publishing.value ? await previewGitPublish(projectId, repo.writeToken, selected)
+        : outgoing.value ? await previewGitPush(projectId, repo.writeToken) : await previewGitAdvance(projectId, repo.writeToken)
       if (request !== sequence) return
       /** 预检期间即使项目未变，窗口激活也可能读到另一条分支或更新后的同名引用。 */
       const current = ctx.repository.value
@@ -246,6 +322,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
         || current?.writeToken !== repo.writeToken || current.root !== view.root || current.branch !== view.branch) {
         throw new Error('当前分支已变化，请重新预览。')
       }
+      if (!matchesDirection(view)) throw new Error(view.blockedReason || action.value + '预览与所选目标不符，请重新预览。')
       preview.value = { ...view, expected: repo.writeToken, revision }
       hasMore.value = total.value > 0
       if (!hasMore.value) net.value = []
@@ -279,19 +356,27 @@ export function useGitAdvance(ctx: AdvanceContext) {
       const accepted = await cancelGitPush(current.projectId, current.operationId)
       if (current === operation.value && !accepted) {
         cancelling.value = false
-        cancelProblem.value = '推送正在启动或已结束。请稍后重试取消或等待结果。'
+        cancelProblem.value = action.value + '正在启动或已结束。请稍后重试取消或等待结果。'
       }
     } catch {
       if (current !== operation.value) return
       cancelling.value = false
-      cancelProblem.value = '未能发送取消请求，请重试取消或等待推送结束。'
+      cancelProblem.value = '未能发送取消请求，请重试取消或等待' + action.value + '结束。'
     }
   }
 
   /** 只发送用户亲自核对过的版本。失败必须从新预览开始，不能用刷新后的值隐式重试。 */
   async function confirm() {
+    /** 二次确认时仍要核对原生初始标志和原始远端，禁止混用普通推送、快进和发布令牌。 */
     const view = preview.value
-    if (!confirming.value || !canConfirm.value || !view?.token) return
+    if (!confirming.value || applying.value || !view?.token) return
+    if (!matchesDirection(view)) {
+      clear()
+      problem.value = action.value + '目标或范围已变化，请重新预览。'
+      return
+    }
+    if (!canConfirm.value) return
+    /** 原项目已关闭或切换时，不再把结果写回这个弹窗。 */
     const request = sequence
     applying.value = true
     try {
@@ -299,7 +384,12 @@ export function useGitAdvance(ctx: AdvanceContext) {
         /** 同步置忙后才生成标识，连续双击只会产生一个 UUID 和一次写入。 */
         const operationId = crypto.randomUUID()
         operation.value = { projectId: ctx.project().id, operationId }
-        await ctx.pushCurrent({ expected: view.expected, token: view.token, operationId })
+        /** 只有通过首次发布校验的显式选择才能进入发布命令，不能回退到普通推送。 */
+        const payload = { expected: view.expected, token: view.token, operationId }
+        if (publishing.value) {
+          if (!publishChoice.value) throw new Error('请重新选择发布远端。')
+          await ctx.publishBranch({ ...payload, remote: publishChoice.value.remote })
+        } else await ctx.pushCurrent(payload)
       } else {
         await ctx.fastForward({ expected: view.expected, token: view.token, target: view.comparison.target })
       }
@@ -327,8 +417,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
   }, { flush: 'sync' })
 
   return {
-    opened, checking, confirming, applying, preview, outgoing, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
-    net, files, listing, listError, commit, canAdvance, canPush, canConfirm, inspect, more, listFiles, showFile,
+    opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem,
+    commits, hasMore, paging, pageError, net, files, listing, listError, commit, canAdvance, canPush, canPublish, canConfirm, inspect, more, listFiles, showFile,
     pushBlock, cancelling, cancelProblem, cancelPush, review, back, confirm, close, reset,
   }
 }
