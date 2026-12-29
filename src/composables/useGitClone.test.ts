@@ -305,6 +305,22 @@ describe('克隆取消与失败恢复', () => {
     expect(dialog.cancellation.value).toBe('')
   })
 
+  it.each([
+    ['远端认证失败，请检查登录凭据或 SSH 密钥。', '认证失败'],
+    ['无法连接远端，请检查网络、代理和证书设置。', '检查网络'],
+    ['无法访问仓库或保存文件，请检查仓库地址和目录权限。', '访问权限'],
+    ['克隆来源、目标目录或连接设置已变化，请重新预览。', '已变化'],
+    ['目标路径已经登记在工作台中，请选择其他文件夹或先核对原项目。', '项目清单'],
+    ['Git 配置会重写这个仓库地址，请改用最终地址并重新预览。', '重写设置'],
+  ])('区分桌面诊断 %s，并移除附带的外部信息', async (reason, message) => {
+    /** 使用真实桌面诊断的前半段，确保宽泛的地址和凭据匹配不会掩盖故障类别。 */
+    const dialog = await reviewed()
+    vi.mocked(invoke).mockRejectedValueOnce(reason + ' private-detail')
+    await dialog.confirm()
+    expect(dialog.problem.value).toContain(message)
+    expect(dialog.problem.value).not.toContain('private-detail')
+  })
+
   it.each(['克隆超时', '克隆已取消', '认证失败', '未知异常'])('%s 时清除令牌、保留草稿，不泄露原始异常或自动重试', async reason => {
     /** 每种异常独立消费一次确认。 */
     const dialog = await reviewed()

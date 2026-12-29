@@ -121,7 +121,7 @@ function dismiss(action?: 'locate' | 'git' | 'add') {
         </template>
         <template v-else>
           <p class="clone-scope"><ShieldCheck class="ic ic-sm" />
-            <span>只检出默认分支，不递归克隆子模块，不覆盖已有目录。<br />不会启动编辑器、终端等工具，也不会执行项目代码。</span>
+            <span>只检出默认分支，不递归克隆子模块，不覆盖已有目录。<br />不会启动编辑器或构建项目。传输超过 120 秒会停止。</span>
           </p>
           <p v-if="cloneBlocked" class="clone-warning" role="status">{{ cloneBlocked }}</p>
           <div class="form-footer">
