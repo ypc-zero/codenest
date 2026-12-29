@@ -291,6 +291,109 @@ fn linked_worktree_honors_shared_lock_and_its_own_head() {
     assert_eq!(fs::read(linked.join("tracked")).unwrap(), b"incoming\n");
 }
 
+/// 用实际提交的中文文档验证 Windows 的多字节目录。主工作树和关联工作树各有独立的
+/// HEAD、索引与检出配置，只有本次选中的工作树可以更新，另一份索引必须逐字节不变。
+#[cfg(windows)]
+fn check_long_chinese_checkout(use_linked: bool) {
+    // 按临时根目录已有的字节数补齐中文，避免靠过长的 Windows 文件名触发另一类限制。
+    let temp = std::env::temp_dir();
+    let pairs = 230usize
+        .saturating_sub(temp.as_os_str().len())
+        .div_ceil("中文".len());
+    let parent = tempfile::Builder::new()
+        .prefix(&"中文".repeat(pairs))
+        .tempdir_in(temp)
+        .unwrap();
+    let main = Fixture(parent.path().join("主"));
+    let linked = Fixture(parent.path().join("副"));
+    // 沿用样本的固定身份、签名与钩子隔离设置，两个工作树都由上面的临时父目录回收。
+    fs::rename(&writable_fixture().0, &main.0).unwrap();
+    let document = main.0.join("说明.md");
+    fs::write(&document, "原文\n").unwrap();
+    main.git(&["add", "说明.md"]);
+    main.git(&["commit", "-m", "提交原文"]);
+    let original = head(&main);
+    main.git(&["switch", "-c", "next"]);
+    fs::write(&document, "新内容\n").unwrap();
+    main.git(&["commit", "-am", "更新中文文档"]);
+    let target = head(&main);
+    main.git(&["switch", "main"]);
+    // Git for Windows 将松散对象设为只读，TempDir 无法直接回收。仅解除这两次本地提交
+    // 在全新仓库中生成的对象的只读属性，断言失败时也能一并清理样本。
+    let objects = main.git(&["rev-list", "--objects", "--no-object-names", "next"]);
+    for oid in objects.lines() {
+        let file = main.0.join(".git/objects").join(&oid[..2]).join(&oid[2..]);
+        let mut permissions = fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(file, permissions).unwrap();
+    }
+    // Git for Windows 的 worktree add 自带检出也会传递过长的 GIT_DIR。
+    // 从关联工作树自行定位仓库并填充索引，确保待验证的检出发生在快进事务中。
+    main.git(&[
+        "worktree",
+        "add",
+        "--no-checkout",
+        "-b",
+        "topic",
+        linked.0.to_str().unwrap(),
+        "main",
+    ]);
+    linked.git(&["read-tree", "-m", "-u", "HEAD"]);
+    let (work, other) = if use_linked {
+        (&linked, &main)
+    } else {
+        (&main, &linked)
+    };
+    assert!(work.0.to_str().unwrap().len() > 230);
+    let git_dir = write::git_directory(&work.0, "--absolute-git-dir").unwrap();
+    let other_dir = write::git_directory(&other.0, "--absolute-git-dir").unwrap();
+    let other_index = fs::read(other_dir.join("index")).unwrap();
+    work.git(&["branch", "--set-upstream-to=next"]);
+    // 只有仍位于主仓库管理目录下、读到当前工作树相对包含文件的检出才能得到 CRLF。
+    work.git(&["config", "extensions.worktreeConfig", "true"]);
+    work.git(&[
+        "config",
+        "--worktree",
+        "includeIf.gitdir:主/.path",
+        "checkout.inc",
+    ]);
+    fs::write(git_dir.join("checkout.inc"), "[core]\n\tautocrlf = true\n").unwrap();
+
+    let (expected, view) = inspect(&work.0);
+    assert!(view.blocked_reason.is_none(), "{:?}", view.blocked_reason);
+    assert_eq!(view.comparison.target, target);
+    let token = view.token.unwrap();
+    assert_eq!(advance::apply(&work.0, &expected, &token), Ok(None));
+    assert_eq!(head(work), target);
+    assert_eq!(work.git(&["rev-parse", "ORIG_HEAD"]).trim(), original);
+    assert_eq!(work.git(&["show", ":说明.md"]), "新内容\n");
+    assert_eq!(
+        fs::read_to_string(work.0.join("说明.md")).unwrap(),
+        "新内容\r\n"
+    );
+    assert_eq!(head(other), original);
+    assert_eq!(fs::read(other_dir.join("index")).unwrap(), other_index);
+    assert_eq!(
+        fs::read_to_string(other.0.join("说明.md")).unwrap(),
+        "原文\n"
+    );
+    parent.close().unwrap();
+}
+
+/// 主工作树的 .git 目录虽可正常自动发现，显式传入长中文绝对路径却会使 Git 拒绝检出。
+#[cfg(windows)]
+#[test]
+fn long_chinese_path_advances_main_worktree() {
+    check_long_chinese_checkout(false);
+}
+
+/// 关联工作树的 .git 是文件，独立检出必须定位到公共目录下该工作树自己的管理目录。
+#[cfg(windows)]
+#[test]
+fn long_chinese_path_advances_linked_worktree() {
+    check_long_chinese_checkout(true);
+}
+
 /// 外部替换对象和强制重复检出都可能使另一种工作树视图与比较端点不符，只保留只读能力。
 #[test]
 fn rejects_replaced_objects_and_multiply_checked_out_branches() {
