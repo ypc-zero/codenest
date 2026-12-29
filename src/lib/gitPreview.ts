@@ -2,6 +2,7 @@
 import type { GitRepository } from './git'
 import type { HistoryCommit, HistoryRefs } from './gitHistory'
 import type { GitDirectory, GitIdentity } from './gitSetup'
+import type { FetchPreview, GitTracking } from './gitRemote'
 
 /** 仅显式开发预览读取此参数，正式应用不会引入演示目录。 */
 const setup = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('setup') : null
@@ -29,8 +30,30 @@ export function previewDirectory(): GitDirectory | null {
 /** 用同一套工作台复现初始化前和首个提交前的页面，避免预览误发原生命令。 */
 export function previewRepository(): GitRepository {
   if (previewDirectory()) throw new Error('当前目录没有可用的工作树。')
+  if (setup === 'detached') return { ...repository, headState: 'detached', branch: commits[0].oid }
   if (setup !== 'unborn' && setup !== 'empty') return repository
   return { ...repository, headState: 'unborn', changes: setup === 'empty' ? [] : repository.changes.slice(-1) }
+}
+
+/** 仅模拟已经保存在本机的跟踪引用。分叉与缺失引用使用不同的演示状态。 */
+export function previewTracking(): GitTracking {
+  const { root, branch, headState } = previewRepository()
+  const state = headState !== 'branch' ? headState : setup === 'gone' ? 'gone'
+    : setup === 'noRemote' || setup === 'noUpstream' ? 'none' : 'tracking'
+  const tracked = state === 'tracking' || state === 'gone'
+  return {
+    root, branch, headState, state, remotes: setup === 'noRemote' ? [] : ['origin', 'backup'],
+    upstream: tracked ? 'origin/main' : null, upstreamRemote: tracked ? 'origin' : null,
+    ahead: state === 'tracking' ? 2 : null, behind: state === 'tracking' ? 3 : null,
+  }
+}
+
+/** 虚构的服务器仅供核对排版，预览模式不能确认访问。 */
+export function previewFetch(remote: string): FetchPreview {
+  return {
+    root: repository.root, remote, endpoint: remote === 'origin' ? 'HTTPS · git.example' : 'SSH · backup.example',
+    scope: '所有分支', token: 'preview',
+  }
 }
 
 /** 演示已配置和缺失身份两种状态。 */
