@@ -28,6 +28,21 @@ $large = & .\scripts\New-GitWorkbenchSamples.ps1 -AdditionalFiles 994
 @(git --no-optional-locks -C $large.RepositoryA status --porcelain=v1 --untracked-files=all).Count
 ```
 
+## 本地分支与多标签同步样本
+
+使用 PowerShell 7 执行 `$sample = ./scripts/New-GitWorkbenchSamples.ps1 -IncludeBranchCases`。每次生成独立的临时目录，默认调用仍保留原来的两份仓库与提交图。把下面的目录分别添加到工作台。只在本次生成的临时仓库中做写入检查。
+
+| 场景 | 预期结果 |
+|---|---|
+| `$sample.RepositoryA` 与 `$sample.Nested` | 两个项目指向同一工作树。分别填入不同的提交草稿，在一个标签暂存或切换分支，回到另一个标签应看到最新状态，草稿仍归各自的项目。 |
+| `qa/keep` | 初始指向 A 的 main。切换后原来的暂存、未暂存及未跟踪内容均保留。 |
+| `qa/conflict` | 目标分支包含同名的受版本管理文件 `未跟踪.txt`。从 A 切换会被拒绝，原分支、索引和该文件内容应保持不变。 |
+| `$sample.Linked` | 关联工作树正在使用 `qa/occupied`，A 的列表应标识占用位置并禁止选择。两边共享本地引用，各有自己的分支和暂存区。 |
+| `$sample.Unborn` | 初始分支名为 main，还没有首次提交。应说明限制，不允许从不存在的 HEAD 建分支。 |
+| `$sample.RepositoryB` | 保持独立仓库的 release-demo 分支与干净状态，不显示 A 的草稿、错误或提交结果。 |
+
+在改动页和历史页分别检查一次外部变动。可用 `git -C $sample.RepositoryA switch qa/keep` 在终端切换，返回应用时检查顶栏、选中文件和历史引用。仅改变历史筛选范围时，`git -C $sample.RepositoryA branch --show-current` 的输出应保持不变。每项需要初始状态的检查都可重新生成样本。
+
 ## 2026-12-11 实测记录
 
 Git 实际识别出 A 的两层修改、重命名、删除、二进制改动、两个未跟踪文件及双父合并提交。B 的工作区干净。千文件样本用 Git 计数为 1,000，重复生成的普通样本和千文件样本的 HEAD 相同。

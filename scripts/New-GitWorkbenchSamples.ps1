@@ -6,10 +6,15 @@
 每次均在系统临时目录创建新目录。所有提交使用固定作者和时间，以便两次生成的样本互相对照。
 .PARAMETER AdditionalFiles
 额外生成的未跟踪文本文件数。默认 0；设为 994 时，样本 A 共有 1,000 个不同的改动路径。
+.PARAMETER IncludeBranchCases
+额外建立子项目、关联工作树和无首次提交的仓库，准备可切换、被占用及会覆盖未跟踪文件的分支。
 .OUTPUTS
-包含 Root、RepositoryA 和 RepositoryB 完整路径的对象，可直接传给后续验证步骤。
+包含 Root、RepositoryA 和 RepositoryB 完整路径的对象；开启分支样本时另含 Nested、Linked 和 Unborn。
 #>
-param([ValidateRange(0, 10000)][int]$AdditionalFiles = 0)
+param(
+    [ValidateRange(0, 10000)][int]$AdditionalFiles = 0,
+    [switch]$IncludeBranchCases
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -109,4 +114,22 @@ Set-Content -LiteralPath (Join-Path $repositoryB 'README.md') -Value '切仓核�
 Invoke-SampleGit $repositoryB @('add', '--', 'README.md')
 Invoke-SampleGit $repositoryB @('commit', '-m', '建立干净参照仓库')
 
-[pscustomobject]@{ Root = $sampleRoot; RepositoryA = $repositoryA; RepositoryB = $repositoryB }
+# 只在明确请求时扩展样本，保持原有历史页性能和分层改动验收的提交图不变。
+$result = [ordered]@{ Root = $sampleRoot; RepositoryA = $repositoryA; RepositoryB = $repositoryB }
+if ($IncludeBranchCases) {
+    # 空子目录和样本 A 共用 HEAD、工作区及暂存区，关联工作树仅共享分支引用。
+    $result.Nested = (New-Item -ItemType Directory -Path (Join-Path $repositoryA '子项目')).FullName
+    $result.Linked = Join-Path $sampleRoot '关联工作树'
+    $result.Unborn = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '尚无提交')).FullName
+    Invoke-SampleGit $result.Unborn @('init', '--template=', '--initial-branch=main', '.')
+    Invoke-SampleGit $repositoryA @('branch', 'qa/keep', 'HEAD')
+    Invoke-SampleGit $repositoryA @('worktree', 'add', '-b', 'qa/occupied', $result.Linked, 'HEAD')
+
+    # 仅在关联工作树中提交同名文件，使 qa/conflict 与 A 的未跟踪文件发生真实冲突。
+    # 在 A 切换到 qa/keep 可保留全部改动，切换到 qa/conflict 则应被 Git 拒绝。
+    Set-Content -LiteralPath (Join-Path $result.Linked '未跟踪.txt') -Value '目标分支中受版本管理的文件' -Encoding UTF8
+    Invoke-SampleGit $result.Linked @('add', '--', '未跟踪.txt')
+    Invoke-SampleGit $result.Linked @('commit', '-m', '建立未跟踪文件覆盖冲突样本')
+    Invoke-SampleGit $result.Linked @('branch', 'qa/conflict', 'HEAD')
+}
+[pscustomobject]$result
