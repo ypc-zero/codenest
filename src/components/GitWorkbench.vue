@@ -15,6 +15,8 @@ import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import GitBranchMenu from './GitBranchMenu.vue'
+import GitRemoteMenu from './GitRemoteMenu.vue'
+import { useGitRemote } from '@/composables/useGitRemote'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
 import type { Project } from '@/lib/types'
 import type { GitTabStatus } from '@/lib/gitTabs'
@@ -30,7 +32,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, initialize, saveIdentity, switchBranch, select, toggleStaged, commit, dispose,
+  open, synchronize, initialize, saveIdentity, fetchRemote, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -40,9 +42,14 @@ const historyView = ref<InstanceType<typeof GitHistory> | null>(null)
 const updating = computed(() => repositoryLoading.value || !!writing.value || peerWriting.value)
 /** 初次提交和待提交时显示配置摘要，手动刷新也要核对终端刚修改的配置。 */
 const refreshCount = ref(0)
+/** 焦点恢复、引用写入和手动刷新会同时影响条件身份配置及上游关系。 */
+const revision = computed(() => historyRevision.value + refreshCount.value)
+const remoteState = useGitRemote({
+  project: () => props.project, active: () => props.active, repository, updating, revision, fetchRemote,
+})
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
-  revision: computed(() => historyRevision.value + refreshCount.value), saveIdentity,
+  revision, saveIdentity,
 })
 const { identity, summary, missing, loading: readingIdentity, editing: editingIdentity, open: editIdentity } = identityState
 /** 空仓库和已有仓库的干净状态不能混用。 */
@@ -211,6 +218,7 @@ onMounted(() => window.addEventListener('focus', synchronize))
 onUnmounted(() => {
   window.removeEventListener('focus', synchronize)
   identityState.reset()
+  remoteState.reset()
   dispose()
 })
 </script>
@@ -223,6 +231,8 @@ onUnmounted(() => {
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
+        <GitRemoteMenu v-if="repository" :repository="repository" :active="active" :busy="updating"
+          :state="remoteState" @refresh="refresh" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
