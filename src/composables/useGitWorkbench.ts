@@ -1,6 +1,7 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
+import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
 import {
   initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
@@ -20,8 +21,8 @@ const unreadWriteErrors = new Map<string, string>()
 /** 每次原生查询发出时分配跨标签序号，避免旧读回改写同一工作树的新标签摘要。 */
 let querySequence = 0
 
-/** 暂存与取消只改索引，提交与切换分支还会改变 HEAD 或共享引用。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity'
+/** 获取只更新远端跟踪引用。和提交、切换分支一样，需要通知关联工作树复核历史。 */
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch'
 
 /** 只用于筛选 Windows 目录刷新通知。尾部分隔符保证“项目二”不会被当作“项目”的子目录。 */
 function directoryPrefix(path: string) {
@@ -246,14 +247,15 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
     if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
-    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || attention
+    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || kind === 'fetch' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
     feedback.value = { text: result, error: attention }
-    if (refsChanged) historyRevision.value++
+    // 获取无论成败都走后台读回，保留当前文件，并在读取结束时统一刷新历史一次。
+    if (refsChanged && kind !== 'fetch') historyRevision.value++
     // 身份保存自带配置读回，成功时无需丢弃暂存区和当前补丁。初始化无论成败都重新识别目录。
     if (kind !== 'identity' || attention) {
-      await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
+      await reload(selected.value, !attention && !!change && selected.value?.path === change.path, kind === 'fetch')
     }
     if (version === contextVersion) writing.value = null
     return version === contextVersion && !attention
@@ -283,6 +285,23 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (version !== contextVersion || repository.value?.root !== root) throw new Error('工作树已变化，请重新读取提交身份。')
     if (!saved) throw new Error(feedback.value?.error ? feedback.value.text : '工作树正在更新，请稍后重试。')
     return saved
+  }
+
+  /** 只有前台明确确认的操作才可以联网。获取结果与提交草稿互不影响，失败不自动重试。 */
+  async function fetchRemote(request: FetchRequest) {
+    if ((isVisible && !isVisible()) || !request.token || !request.remote || !request.operationId
+      || !request.expected || request.expected !== repository.value?.writeToken) {
+      throw new Error('仓库或远端已变化，请重新核对。')
+    }
+    const id = projectId
+    const version = contextVersion
+    if (repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(contextKey.value)) {
+      throw new Error('工作树正在更新，请稍后重试。')
+    }
+    const done = await write('fetch', () => fetchGitRemote(id, request),
+      '已从 ' + request.remote + ' 获取远端引用，当前分支和文件保持不变。')
+    if (version !== contextVersion) throw new Error('工作树已变化，请在原项目核对获取结果。')
+    if (!done) throw new Error(feedback.value?.text || '未完成获取，请刷新后核对。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -343,6 +362,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, initialize, saveIdentity, switchBranch, select, toggleStaged, commit, dispose,
+    open, synchronize, initialize, saveIdentity, fetchRemote, switchBranch, select, toggleStaged, commit, dispose,
   }
 }
