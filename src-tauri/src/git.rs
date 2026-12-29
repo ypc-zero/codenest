@@ -19,6 +19,8 @@ mod advance_content;
 mod advance_guard;
 #[path = "git_branches.rs"]
 pub mod branches;
+#[path = "git_clone_stage.rs"]
+mod clone_stage;
 #[path = "git_fetch.rs"]
 pub mod fetch;
 #[path = "git_fetch_process.rs"]
