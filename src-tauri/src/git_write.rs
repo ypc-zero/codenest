@@ -1,4 +1,4 @@
-//! 暂存、提交、分支切换与身份保存共用进程内写入互斥。索引锁和配置锁仍由各自事务管理。
+//! 暂存、提交、分支切换、身份保存与远端获取共用进程内互斥。磁盘上的锁由各自事务管理。
 
 use super::{
     bounded, git_command, is_link, repository, run, validate_path, GitChange, GitLayer,
@@ -26,16 +26,18 @@ enum WriteTarget {
     },
     /// 公共管理目录及目标短名，防止两棵工作树同时抢先检出同一空闲分支。
     Branch(PathBuf, String),
-    /// 写入仓库级身份时，同一仓库的其他工作树也不能正在提交或运行写操作的钩子。
-    Identity(PathBuf),
+    /// 仓库级操作覆盖全部关联工作树，避免保存身份、获取远端和本地写入同时进行。
+    Repository(PathBuf),
 }
 
 impl WriteTarget {
-    /// 身份写入与同仓库的工作树互斥；不同工作树的普通写入仍能并行。
+    /// 公共目录上的操作与同仓库的工作树互斥，不同工作树的普通写入仍能并行。
     fn conflicts(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Identity(path), Self::Worktree { common, .. })
-            | (Self::Worktree { common, .. }, Self::Identity(path)) => path == common,
+            (Self::Repository(path), Self::Worktree { common, .. })
+            | (Self::Worktree { common, .. }, Self::Repository(path))
+            | (Self::Repository(path), Self::Branch(common, _))
+            | (Self::Branch(common, _), Self::Repository(path)) => path == common,
             (Self::Worktree { directory: a, .. }, Self::Worktree { directory: b, .. }) => a == b,
             _ => self == other,
         }
@@ -72,12 +74,12 @@ impl WriteGuard {
         })
     }
 
-    /// 从任一工作树保存身份都要登记同一个公共目录，直到保存结果复核结束。
-    pub(super) fn identity(common: &Path) -> Result<Self, String> {
+    /// 身份和跟踪引用都位于公共目录。登记真实目录后释放全局互斥量，独立仓库可以继续操作。
+    pub(super) fn repository(common: &Path) -> Result<Self, String> {
         let path = common
             .canonicalize()
             .map_err(|e| format!("无法定位 Git 公共目录：{e}"))?;
-        Self::acquire(WriteTarget::Identity(path))
+        Self::acquire(WriteTarget::Repository(path))
     }
 
     /// 所有工作树以相同的公共目录识别分支。Windows 下也防止大小写变体绕过占用检查。

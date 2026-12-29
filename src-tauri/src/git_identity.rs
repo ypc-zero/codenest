@@ -474,7 +474,7 @@ pub fn save(project: &Path, expected: &str, name: &str, email: &str) -> Result<I
     validate(name, email)?;
     let (name, email) = (name.trim(), email.trim());
     let location = Location::discover(project)?;
-    let _guard = WriteGuard::identity(&location.common)?;
+    let _guard = WriteGuard::repository(&location.common)?;
     let snapshot = location.snapshot()?;
     if snapshot.identity.token != expected {
         return Err(CHANGED.into());

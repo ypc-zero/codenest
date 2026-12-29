@@ -152,6 +152,15 @@ async fn git_commit_staged(
     .await
 }
 
+/// 仅比较本地已有的上游引用。进入工作台、恢复焦点和手动刷新都不连接远端。
+#[tauri::command]
+async fn git_tracking(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::tracking::Tracking, String> {
+    run_project_git(&state, &project_id, |dir| git::tracking::read(&dir)).await
+}
+
 /// 只读获取保存项目所属工作树的本地分支、占用路径与禁止切换原因，版本须匹配当前仓库快照。
 #[tauri::command]
 async fn git_local_branches(
@@ -572,6 +581,7 @@ pub fn run() {
             git_open_file,
             git_set_staged,
             git_commit_staged,
+            git_tracking,
             git_local_branches,
             git_switch_branch,
             git_history_refs,

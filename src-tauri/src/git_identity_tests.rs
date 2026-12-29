@@ -348,7 +348,7 @@ fn linked_worktrees_share_config_and_guard_but_keep_distinct_tokens() {
     }
     {
         // 反向检查：保存身份持锁时，主工作树和关联工作树的提交都不能启动。
-        let _saving = WriteGuard::identity(&location.common).unwrap();
+        let _saving = WriteGuard::repository(&location.common).unwrap();
         assert!(WriteGuard::worktree(&location.git_dir).is_err());
         assert!(WriteGuard::worktree(&location.common).is_err());
     }
