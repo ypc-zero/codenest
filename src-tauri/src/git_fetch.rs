@@ -2,6 +2,7 @@
 
 use super::{fetch_process, write::WriteGuard};
 use std::{
+    cell::RefCell,
     collections::{btree_map::Entry, BTreeMap},
     path::Path,
     process::Command,
@@ -28,6 +29,35 @@ const JOB_ERROR: &str = "无法识别本次获取任务，请重新核对后再�
 type JobKey = (String, Uuid);
 /// 持锁时间只包含登记、设置取消标志或移除记录，网络请求不会阻塞其他仓库。
 static JOBS: Mutex<BTreeMap<JobKey, Option<Arc<AtomicBool>>>> = Mutex::new(BTreeMap::new());
+
+/// 仅在运行同步本地查询的阻塞线程内传递预算。不会进入其他仓库的浏览、写入或异步任务。
+type ReadScope = (Arc<AtomicBool>, Instant);
+thread_local! {
+    /// 作用域守卫退出时恢复旧值，即使查询返回错误或发生 panic，也不会污染下次复用该线程的任务。
+    static LOCAL_FETCH: RefCell<Option<ReadScope>> = const { RefCell::new(None) };
+}
+
+/// 返回当前同步查询的取消标志和剩余时间。其他调用方保留原有的本地命令行为。
+pub(super) fn query_budget() -> Option<(Arc<AtomicBool>, Duration)> {
+    LOCAL_FETCH.with_borrow(|scope| {
+        scope.as_ref().map(|(stop, started)| {
+            (
+                stop.clone(),
+                FETCH_TIMEOUT.saturating_sub(started.elapsed()),
+            )
+        })
+    })
+}
+
+/// 保存外层的读取预算，禁止把本次查询的标志泄露给阻塞池的后续调用。
+struct RestoreScope(Option<ReadScope>);
+
+impl Drop for RestoreScope {
+    /// 只在创建本守卫的同步调用内恢复，不跨越异步挂起点。
+    fn drop(&mut self) {
+        LOCAL_FETCH.replace(self.0.take());
+    }
+}
 
 /// 获取任务在调度到阻塞池之前就登记，确保等待工作线程时也能响应取消。
 pub struct Job {
@@ -71,6 +101,15 @@ impl Job {
         Ok(remaining)
     }
 
+    /// 所有只读 Git 子进程都能在取消时停止。退出时先检查预算，避免底层通用提示覆盖取消原因。
+    fn local<T>(&self, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        self.remaining()?;
+        let _restore = RestoreScope(LOCAL_FETCH.replace(Some((self.stop.clone(), self.started))));
+        let result = read();
+        self.remaining()?;
+        result
+    }
+
     /// 先按公共仓库加锁，再从原项目重新定位工作树，复查分支、暂存内容及远端的实际配置。
     pub fn fetch(
         &self,
@@ -79,25 +118,22 @@ impl Job {
         expected: &str,
         token: &str,
     ) -> Result<(), String> {
-        self.remaining()?;
-        let (_, common) = target::locate(project)?;
-        self.remaining()?;
+        let (_, common) = self.local(|| target::locate(project))?;
         let _guard = WriteGuard::repository(&common)?;
-        let selected = target::inspect(project, remote, expected)?;
+        let selected = self.local(|| target::inspect(project, remote, expected))?;
         if common != selected.common || token != selected.view.token {
             return Err(target::CHANGED.into());
         }
-        self.remaining()?;
-        let download = store::Download::prepare(&selected)?;
+        let download = self.local(|| store::Download::prepare(&selected))?;
         let transfer = command(download.transport(&selected), &selected);
         fetch_process::execute(transfer, &self.stop, self.remaining()?)?;
         self.remaining()?;
         // 下载期间用户可能在其他工具改名、换仓或更改配置。已下载对象可复用，过时的结果不能写入引用。
-        let current = target::inspect(project, remote, expected)?;
+        let current = self.local(|| target::inspect(project, remote, expected))?;
         if current.view.token != token {
             return Err(target::CHANGED.into());
         }
-        let received = download.finish(&current)?;
+        let received = self.local(|| download.finish(&current))?;
         {
             // 与取消命令同锁完成最后一次检查。此后只能等待 Git 提交或自行回滚，不杀正在持锁的进程。
             let mut jobs = JOBS.lock().map_err(|_| JOB_ERROR)?;
@@ -172,4 +208,22 @@ fn command(mut cmd: Command, target: &target::Target) -> Command {
         .arg(&target.view.remote)
         .args(&target.specs);
     cmd
+}
+
+/// 在同一阻塞线程连续模拟不同项目，查询失败也要恢复外层状态，避免其他标签继承停止标志。
+#[test]
+fn local_query_scope_is_thread_bound_and_restored_after_errors() {
+    let job = Job::register("scope", &Uuid::new_v4().to_string()).unwrap();
+    assert!(query_budget().is_none());
+    let result: Result<(), String> = job.local(|| {
+        let (flag, time) = query_budget().unwrap();
+        assert!(Arc::ptr_eq(&job.stop, &flag));
+        assert!(time <= FETCH_TIMEOUT);
+        assert!(std::thread::spawn(|| query_budget().is_none())
+            .join()
+            .unwrap());
+        Err("本地查询已失效".into())
+    });
+    assert_eq!(result.unwrap_err(), "本地查询已失效");
+    assert!(query_budget().is_none());
 }

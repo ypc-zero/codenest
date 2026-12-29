@@ -120,6 +120,11 @@ fn hold(role: &str) -> File {
 fn fetch_process_probe() {
     let mode = env::var("CODENEST_FETCH_PROBE").unwrap();
     match mode.as_str() {
+        "read" => {
+            io::stdout().write_all(b"one\0two\0").unwrap();
+            process::exit(0);
+        }
+        "no-key" => process::exit(1),
         "success" => {
             let mut byte = [0];
             assert_eq!(io::stdin().read(&mut byte).unwrap(), 0);
@@ -240,6 +245,39 @@ fn cancellation_and_expired_budget_prevent_start() {
         assert_eq!(error, expected);
         assert!(!sample.0.join("ran").exists());
     }
+}
+
+/// 本地命令可以返回结构化输出，缺少可选配置不能被误判为 Git 诊断。仍然只允许一个溢出字节。
+#[test]
+fn monitored_local_queries_keep_limits_and_distinguish_missing_config() {
+    let sample = Sample::new();
+    let stop = AtomicBool::new(false);
+    let mut git = crate::git::git_command(&sample.0);
+    git.args(["--version"]);
+    let output = monitor(git, &stop, START_LIMIT, Some(4)).unwrap();
+    assert_eq!(&output.stdout, b"git v");
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let result = monitor(sample.command("read"), &stop, START_LIMIT, Some(256)).unwrap();
+    assert!(result.stdout.ends_with(b"one\0two\0"));
+    let missing = monitor(sample.command("no-key"), &stop, START_LIMIT, Some(1024)).unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stderr.is_empty());
+}
+
+/// 监控本地读取时也要及时关闭卡住的进程树，即便它同时保持着标准输出管道。
+#[test]
+fn stalled_metadata_query_obeys_shared_deadline() {
+    let sample = Sample::new();
+    let started = Instant::now();
+    let result = monitor(
+        sample.command("tree"),
+        &AtomicBool::new(false),
+        Duration::from_millis(250),
+        Some(4096),
+    );
+    assert_eq!(result.err().as_deref(), Some(TIMED_OUT));
+    assert!(started.elapsed() < START_LIMIT);
 }
 
 /// 原始标准输出包含误导性文本，错误流还混有非法编码与虚构凭据。只能返回对应静态文案。

@@ -183,6 +183,10 @@ fn git_command(dir: &Path) -> Command {
 
 /// 有界并行读取 stdout 和 stderr，避免巨大差异滞留内存或任一管道阻塞子进程。
 fn run(mut cmd: Command, limit: usize) -> Result<GitOutput, String> {
+    // 正在核对一次显式获取时，复用该任务的进程树与剩余时间。普通浏览查询不创建额外的作业。
+    if let Some((stop, remaining)) = fetch::query_budget() {
+        return fetch_process::monitor(cmd, &stop, remaining, Some(limit));
+    }
     run_with_input(&mut cmd, limit, None)
 }
 

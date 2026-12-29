@@ -1,6 +1,6 @@
 //! 手动 Fetch 的进程边界。调用方决定命令、目录和环境，这里只管理生命周期及脱敏诊断。
 
-use super::ERROR_LIMIT;
+use super::{GitOutput, ERROR_LIMIT};
 use std::{
     io::{self, Read},
     process::{Child, Command, Stdio},
@@ -26,11 +26,23 @@ const MONITOR_FAILED: &str = "无法继续监控 Git 获取进程，请刷新并
 
 /// 执行一次调用方准备好的 Fetch。只观察退出码，不接收交互输入，也不向外传递原始输出。
 /// 超时从进入函数开始计时，所有提前返回路径都由进程守卫清理本次启动的进程树。
-pub(super) fn execute(
+pub(super) fn execute(cmd: Command, cancel: &AtomicBool, timeout: Duration) -> Result<(), String> {
+    let output = monitor(cmd, cancel, timeout, None)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(output.stderr)
+    }
+}
+
+/// 网络命令丢弃标准输出。本地核对需要结构化内容与退出码，只保留调用方上限加一个溢出字节。
+/// 两种路径都由同一个作业守卫管理，诊断只返回固定分类，不传递原始错误流。
+pub(super) fn monitor(
     mut cmd: Command,
     cancel: &AtomicBool,
     timeout: Duration,
-) -> Result<(), String> {
+    limit: Option<usize>,
+) -> Result<GitOutput, String> {
     let started = Instant::now();
     // 用耗时相减，允许调用方传入极大时长，避免构造截止时刻时溢出。
     let remaining = || {
@@ -44,8 +56,24 @@ pub(super) fn execute(
         Ok(left)
     };
     remaining()?;
-    cmd.stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(if limit.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     let mut process = platform::Process::spawn(cmd)?;
+    // 与错误管道并行排空。超过上限立即关闭读端，不随文件或引用总数无限分配内存。
+    let reader = if let Some(limit) = limit {
+        let pipe = process.child.stdout.take().ok_or(MONITOR_FAILED)?;
+        Some(thread::spawn(move || {
+            let mut payload = Vec::new();
+            pipe.take(limit as u64 + 1)
+                .read_to_end(&mut payload)
+                .map(|_| payload)
+        }))
+    } else {
+        None
+    };
     #[cfg(windows)]
     {
         // 创建作业和查找初始线程期间也可能收到取消，恢复执行前再检查一次。
@@ -61,16 +89,32 @@ pub(super) fn execute(
     loop {
         let left = remaining()?;
         if let Some(status) = process.child.try_wait().map_err(|_| MONITOR_FAILED)? {
-            if status.success() {
-                return Ok(());
-            }
             // 短命进程可能在第一次轮询前就已退出，仍需读取管道里最后的错误。
             for _ in 0..FINAL_READS {
                 if !diagnostics.read_ready(&mut process)? {
                     break;
                 }
             }
-            return Err(diagnostics.message().into());
+            // 不存在的可选配置会以状态 1 且没有诊断退出，调用方要据此区分“未设置”和读取失败。
+            let stderr = if (status.success() || limit.is_some()) && diagnostics.used == 0 {
+                String::new()
+            } else {
+                diagnostics.message().to_owned()
+            };
+            // 回收本次进程树，确保残余助手不持有管道写端，随后取得本机查询的完整结果。
+            drop(process);
+            let stdout = match reader {
+                Some(handle) => handle
+                    .join()
+                    .map_err(|_| MONITOR_FAILED)?
+                    .map_err(|_| MONITOR_FAILED)?,
+                None => Vec::new(),
+            };
+            return Ok(GitOutput {
+                status,
+                stdout,
+                stderr,
+            });
         }
         if !diagnostics.read_ready(&mut process)? {
             thread::sleep(left.min(POLL_INTERVAL));
