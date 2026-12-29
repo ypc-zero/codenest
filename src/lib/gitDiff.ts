@@ -1,6 +1,6 @@
 import type { GitDiff } from './git'
 
-/** 差异可视行。删除使用原文件行号，新增和上下文使用新文件行号，元信息不标行号。 */
+/** 差异可视行。普通删除使用原文件行号，组合差异只有工作区中的实际行才标行号。 */
 interface DiffRow {
   /** 本行完整的 Git 原文，包括符号，复制时不混入行号。 */ text: string
   /** 普通、增加、删除或块头。 */ kind: '' | 'add' | 'del' | 'hunk'
@@ -14,18 +14,36 @@ export function diffRows(diff: GitDiff): DiffRow[] | null {
   if (lines.length > 1500) return null
   let oldLine = 0
   let newLine = 0
-  let inHunk = false
+  /** 每行包含的比较标记列数。0 表示元数据，1 为普通补丁，2 为未合并索引的组合补丁。 */
+  let columns: 0 | 1 | 2 = 0
   return lines.map((text, index) => {
     if (diff.kind === 'text') return { text, kind: '', number: index + 1 }
+    /** 组合块的前两段是阶段 2、3 各自的范围，最后一段才是工作区范围。 */
+    const combined = /^@@@ -\d+(?:,\d+)? -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@@/.exec(text)
+    if (combined) {
+      newLine = Number(combined[1])
+      columns = 2
+      return { text, kind: 'hunk' }
+    }
+    /** 普通补丁继续分别计算原文件和新文件行号。 */
     const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(text)
     if (match) {
       oldLine = Number(match[1])
       newLine = Number(match[2])
-      inHunk = true
+      columns = 1
       return { text, kind: 'hunk' }
     }
-    if (text.startsWith('diff --git ')) inHunk = false
-    if (inHunk) {
+    if (/^diff --(?:git|cc|combined) /.test(text)) columns = 0
+    if (columns === 2) {
+      // “-” 所在行只存在于一侧或两侧索引中，不能为它伪造工作区行号。
+      // 两个前缀均保留在原文里，用户可以逐列辨认差异来自哪个阶段。
+      switch (text.slice(0, 2)) {
+        case '--': case '- ': case ' -': return { text, kind: 'del' }
+        case '++': case '+ ': case ' +': return { text, kind: 'add', number: newLine++ }
+        case '  ': return { text, kind: '', number: newLine++ }
+      }
+    }
+    if (columns === 1) {
       if (text.startsWith('-')) return { text, kind: 'del', number: oldLine++ }
       if (text.startsWith('+')) return { text, kind: 'add', number: newLine++ }
       if (text.startsWith(' ')) {
