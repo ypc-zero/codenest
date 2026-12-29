@@ -7,6 +7,7 @@ use super::{
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    io::Write,
     path::Path,
     process::Command,
 };
@@ -343,18 +344,43 @@ pub fn detail(project: &Path, oid: &str, parent: Option<&str>) -> Result<CommitD
     Ok(detail)
 }
 
-/// 读取指定树之间的文件清单，按 NUL 分隔保留原始路径，重命名或复制记录同时保留源和目标。
+/// 列表只请求状态与路径。点击文件后再按需读取对象标识，不把整批文件的对象信息发送给前端。
 fn comparison_files(
     root: &Path,
     base: Option<&str>,
     target: &str,
 ) -> Result<Vec<CommitFile>, String> {
+    let mut files = Vec::new();
+    visit_changes(root, base, target, false, |_, status, path, original| {
+        files.push(CommitFile {
+            path: path.into(),
+            original_path: original.map(str::to_owned),
+            status,
+        });
+    })?;
+    Ok(files)
+}
+
+/// 遍历整棵树的变更，保持 Git 的全局重命名配对。按 NUL 拆分记录，路径中的空格和换行均按原样保留。
+/// 两种输出仅首字段不同。需要对象对时首字段还含两端模式、完整对象标识和相似度，供选中后原样传回 Git。
+fn visit_changes(
+    root: &Path,
+    base: Option<&str>,
+    target: &str,
+    with_objects: bool,
+    mut visit: impl FnMut(&str, char, &str, Option<&str>),
+) -> Result<(), String> {
     let cmd = comparison(
         root,
         base,
         target,
         &[
-            "--name-status",
+            if with_objects {
+                "--raw"
+            } else {
+                "--name-status"
+            },
+            "--no-abbrev",
             "-z",
             "--find-renames",
             "--no-relative",
@@ -366,25 +392,18 @@ fn comparison_files(
     let bytes = bounded(cmd, STATUS_LIMIT, "本次比较的文件清单").map_err(comparison_error)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "提交中含无法识别编码的文件名")?;
     let mut fields = text.split_terminator('\0');
-    let mut files = Vec::new();
-    while let Some(code) = fields.next() {
+    while let Some(header) = fields.next() {
+        let code = header.rsplit(' ').next().ok_or("提交文件状态缺失")?;
         let status = code.chars().next().ok_or("提交文件状态缺失")?;
         let first = fields.next().ok_or("提交文件路径缺失")?;
         let (path, original_path) = if matches!(status, 'R' | 'C') {
-            (
-                fields.next().ok_or("重命名文件缺少目标路径")?,
-                Some(first.into()),
-            )
+            (fields.next().ok_or("重命名文件缺少目标路径")?, Some(first))
         } else {
             (first, None)
         };
-        files.push(CommitFile {
-            path: path.into(),
-            original_path,
-            status,
-        });
+        visit(header, status, path, original_path);
     }
-    Ok(files)
+    Ok(())
 }
 
 /// 在启动 Git 前同时校验目标路径与可选的原路径，防止其中任一参数越出仓库范围。
@@ -396,17 +415,104 @@ fn validate_paths(path: &str, original_path: Option<&str>) -> Result<(), String>
     Ok(())
 }
 
-/// 仅在分隔符后追加已校验的字面路径，沿用禁用外部比较器和文本转换的有界补丁读取逻辑。
+/// 清单已确认存在变更。空结果不能解释成没有变化，重命名也不能退化成单侧的删除或新增补丁。
+fn checked_patch(cmd: Command, status: char) -> Result<GitDiff, String> {
+    let patch = read_patch(cmd).map_err(comparison_error)?;
+    // 文件类型变化可能由同路径的删除和新增组成两个补丁段。其他状态若出现第二个文件头，应拒绝展示。
+    let multiple = status != 'T' && patch.content.contains("\ndiff --git ");
+    let incomplete = match status {
+        'R' => !patch.content.contains("\nrename from ") || !patch.content.contains("\nrename to "),
+        'C' => !patch.content.contains("\ncopy from ") || !patch.content.contains("\ncopy to "),
+        _ => false,
+    };
+    if patch.kind == "notice" || patch.kind == "patch" && (multiple || incomplete) {
+        return Ok(GitDiff::new(
+            "notice",
+            "清单已确认此文件发生变化，但 Git 未能单独生成完整补丁，请在本地 Git 工具中查看。",
+        ));
+    }
+    Ok(patch)
+}
+
+/// 只把已选中的一条原始重命名记录交给 Git。路径在这里是记录字段，不再作为能展开到子目录的筛选条件。
+/// 先核对内建命令清单，防止旧版 Git 将未知的 diff-pairs 解释为仓库别名或外部程序。
+fn pair_patch(
+    root: &Path,
+    header: &str,
+    status: char,
+    original: &str,
+    path: &str,
+) -> Result<GitDiff, String> {
+    let mut probe = history_command(root);
+    probe.arg("--list-cmds=builtins");
+    let supported = bounded(probe, METADATA_LIMIT, "Git 内建命令清单").is_ok_and(|list| {
+        list.split(|byte| byte.is_ascii_whitespace())
+            .any(|name| name == b"diff-pairs")
+    });
+    if !supported {
+        return Ok(GitDiff::new(
+            "notice",
+            "重命名路径与目录变更重叠，当前 Git 无法单独预览。请使用内建 diff-pairs 的 Git 2.50 或更高版本。",
+        ));
+    }
+    let (reader, mut writer) =
+        std::io::pipe().map_err(|error| format!("无法创建文件比较管道：{error}"))?;
+    let mut cmd = history_command(root);
+    cmd.args(["diff-pairs", "-z"])
+        .args(PATCH_OPTIONS)
+        .stdin(reader);
+    // 路径较长时可能超过管道容量。并发写入，关闭写端后由 Git 生成补丁，不在仓库或磁盘写临时文件。
+    std::thread::scope(|scope| {
+        let input = scope.spawn(move || write!(writer, "{header}\0{original}\0{path}\0"));
+        let patch = checked_patch(cmd, status)?;
+        input
+            .join()
+            .map_err(|_| "写入文件比较记录的任务意外终止")?
+            .map_err(|error| format!("无法写入文件比较记录：{error}"))?;
+        Ok(patch)
+    })
+}
+
+/// 逐提交和上游净差异共用单文件选择。即使是字面路径，Git 也会递归匹配另一棵树中的同名目录。
+/// 先核对全量清单中的路径组合，再按状态隔离增删，遇到可能夹带其他变化的重命名则只比较指定对象对。
 fn comparison_patch(
-    mut cmd: Command,
+    root: &Path,
+    base: Option<&str>,
+    target: &str,
     path: &str,
     original_path: Option<&str>,
 ) -> Result<GitDiff, String> {
-    cmd.arg(path);
-    if let Some(original) = original_path {
-        cmd.arg(original);
+    let mut selected = None;
+    let mut overlap = false;
+    let prefixes = original_path.map(|old| (format!("{old}/"), format!("{path}/")));
+    visit_changes(
+        root,
+        base,
+        target,
+        prefixes.is_some(),
+        |header, status, name, old| {
+            if name == path && old == original_path {
+                selected = Some((status, header.to_owned()));
+            } else if let Some((source, destination)) = &prefixes {
+                let nested = |item: &str| item.starts_with(source) || item.starts_with(destination);
+                overlap |= nested(name) || old.is_some_and(nested);
+            }
+        },
+    )?;
+    let (status, header) = selected.ok_or("所选文件与变更清单不符，请刷新后重试。")?;
+    if let Some(original) = original_path.filter(|_| overlap) {
+        return pair_patch(root, &header, status, original, path);
     }
-    read_patch(cmd).map_err(comparison_error)
+    let mut options = PATCH_OPTIONS.to_vec();
+    // 同名文件和目录互换时，子项的增删方向与所选文件相反。禁用局部重新配对后按清单状态筛选。
+    match status {
+        'A' => options.extend(["--no-renames", "--diff-filter=A"]),
+        'D' => options.extend(["--no-renames", "--diff-filter=D"]),
+        _ => {}
+    }
+    let mut cmd = comparison(root, base, target, &options);
+    cmd.arg(path).args(original_path);
+    checked_patch(cmd, status)
 }
 
 /// 点击文件后读取该父节点对应的补丁。路径始终是字面仓库相对路径，不访问工作区文件内容。
@@ -420,6 +526,11 @@ pub fn commit_diff(
     validate_paths(path, original_path)?;
     let root = Worktree::find_root(project)?;
     let detail = metadata(&root, oid, parent)?;
-    let cmd = comparison(&root, detail.parent.as_deref(), &detail.oid, PATCH_OPTIONS);
-    comparison_patch(cmd, path, original_path)
+    comparison_patch(
+        &root,
+        detail.parent.as_deref(),
+        &detail.oid,
+        path,
+        original_path,
+    )
 }
