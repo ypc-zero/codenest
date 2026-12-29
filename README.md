@@ -4,7 +4,7 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ## 下载与使用
 
-**[下载 CodeNest 0.1.3（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.3/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.3/SHA256.txt) · [版本与验收记录](docs/releases/0.1.3.md) · [所有版本](https://github.com/ypc-zero/codenest/releases) · [从源码构建](docs/开发与构建.md)
+**[下载 CodeNest 0.1.4（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.4/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.4/SHA256.txt) · [版本与验收记录](docs/releases/0.1.4.md) · [所有版本](https://github.com/ypc-zero/codenest/releases) · [从源码构建](docs/开发与构建.md)
 
 独立程序未签名，运行需要 Microsoft Edge WebView2 Runtime。更新前建议在“设置 → 通用与外观”导出配置，退出旧版后再运行新程序。下载后可用 PowerShell 执行 `Get-FileHash -Algorithm SHA256 -LiteralPath .\CodeNest.exe`，将结果与清单核对。
 
@@ -40,7 +40,13 @@ CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛
 
 **获取远端更新。** 点击顶栏的云图标，核对工作树、远端名称、连接与范围，再点 **确认获取**。有多个远端且当前分支未指定上游时，需要手动选择。获取会下载对象并更新所选远端的跟踪分支，保留当前分支、暂存区、工作树、标签和提交草稿。想查看上游的新提交，可到“历史”勾选“显示远端跟踪分支”，选择对应的上游。
 
-获取期间可以收起面板，重新打开后可点“取消获取”。遇到认证失败，请先在系统 Git 中完成登录或检查 SSH 密钥，再点“重新核对”并手动确认。CodeNest 不保存远端密码。当前版本尚不提供拉取、合并或推送。[获取范围与限制](docs/releases/0.1.3.md#使用与限制)
+获取期间可以收起面板，重新打开后可点“取消获取”。遇到认证失败，请先在系统 Git 中完成登录或检查 SSH 密钥，再点“重新核对”并手动确认。CodeNest 不保存远端密码。详见[获取范围与限制](docs/releases/0.1.3.md#使用与限制)。
+
+**预览上游。** 在云图标的“远端与上游”面板点 **预览上游**。预览只读本机已有的提交，想看最新内容请先单独获取。选择 **全部变化** 查看更新前后哪些文件发生了变化，或点单次提交查看它的文件和补丁。分叉时，整体比较从唯一的共同祖先开始。如果无法确定比较起点，仍可按提交查看。
+
+**快进当前分支。** 例如 **↑0 ↓3** 表示当前分支落后上游三个提交。先看完预览，点 **快进当前分支…**，核对工作树、分支、当前提交和目标提交，再点 **确认快进**。即使从子目录打开，也会更新整棵工作树。成功后会保留不受影响的未暂存修改、未跟踪文件和各项目的提交草稿。
+
+分叉、已有暂存或可能覆盖本地文件时只能预览。请先处理提示中的问题，再重新预览。上游或当前分支发生变化时也需要重新确认。快进不创建合并提交，不会自动搁置、变基或推送。Git 可能运行本地钩子，请只在可信仓库中操作。详见[快进限制与异常处理](docs/releases/0.1.4.md#使用与限制)。
 
 ## 目录与配置
 
@@ -51,7 +57,7 @@ CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛
 
 ## 历史版本
 
-此前的 [CodeNest 0.1.2](https://github.com/ypc-zero/codenest/releases/tag/v0.1.2)、[0.1.1](https://github.com/ypc-zero/codenest/releases/tag/v0.1.1) 和 [0.1.0](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 均提供独立程序和对应的 SHA-256 清单。切换版本前建议导出配置并退出正在运行的实例。
+此前的 [CodeNest 0.1.3](https://github.com/ypc-zero/codenest/releases/tag/v0.1.3)、[0.1.2](https://github.com/ypc-zero/codenest/releases/tag/v0.1.2)、[0.1.1](https://github.com/ypc-zero/codenest/releases/tag/v0.1.1) 和 [0.1.0](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 均提供独立程序和对应的 SHA-256 清单。切换版本前建议导出配置并退出正在运行的实例。
 
 以下两个 Fast Project 版本共用旧版项目清单，可按文件名核对[历史版本的 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/SHA256.txt)。
 
@@ -66,6 +72,7 @@ CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛
 | 从源码启动、运行测试或构建 Windows 程序 | [开发与构建](docs/开发与构建.md) |
 | 复现初始化、首次提交与分支场景，查看千目录扫描对照 | [Git 工作台样本与验收](docs/Git工作台样本与验收.md) |
 | 复现上游分叉、远端更新与手动获取，核对工作树和索引 | [Git 远端样本与验收](docs/Git远端样本与验收.md) |
+| 比较上游提交、核对文件净变化，复现快进与拒绝覆盖 | [Git 快进样本与验收](docs/Git快进样本与验收.md) |
 | 查看 0.1.0 修复版的 10 项修复、复测结果及验证范围 | [功能逻辑审核与修复记录（2026-12-10）](docs/功能逻辑审核-2026-12-10.md) |
 | 执行发布验收，查看还需实机验证的场景 | [测试与验收计划](docs/测试计划.md) |
 | 查阅项目、扫描、分组与工具的业务规则 | [需求规格说明书](docs/需求规格说明书.md) |
