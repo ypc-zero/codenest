@@ -120,14 +120,17 @@ function Add-PushCommit([string]$Repository, [string]$Name) {
 本轮脚本返回的目录对象。可在关闭预览或拒绝推送后再次核对同一批样本。
 .PARAMETER Pushed
 预期 Push 已成功推送 main，只有 Bare 的 main 和共享的 origin/main 应前进到原本地提交。
+.PARAMETER Published
+预期 NoUpstream 已首次发布同名分支并设置上游。可与 Pushed 组合，两个操作互不依赖。
 #>
-function Test-PushSample($Sample, [switch]$Pushed) {
+function Test-PushSample($Sample, [switch]$Pushed, [switch]$Published) {
     $ids = [IO.File]::ReadAllText((Join-Path $Sample.Root 'ids.json')) | ConvertFrom-Json
     $base = $ids.Base
     $main = if ($Pushed) { $ids.Tip } else { $base }
     # 精确比较全部引用，可同时发现误送的标签、备用远端改动和意外创建的分支。
     $refs = @('for-each-ref', '--format=%(refname) %(objectname)')
-    Assert-PushGit $Sample.Bare $refs "refs/heads/main $main`nrefs/heads/qa/diverged $($ids.Peer)`nrefs/heads/qa/stale $($ids.Peer)"
+    $publishedRef = if ($Published) { "refs/heads/qa/first-push $($ids.NoUpstream)`n" } else { '' }
+    Assert-PushGit $Sample.Bare $refs "refs/heads/main $main`nrefs/heads/qa/diverged $($ids.Peer)`n${publishedRef}refs/heads/qa/stale $($ids.Peer)"
     Assert-PushGit $Sample.Backup $refs "refs/heads/main $base"
     Assert-PushGit $Sample.RejectedBare $refs "refs/heads/main $base"
     Assert-PushGit $Sample.Bare @('rev-parse', 'qa/stale^') $base
@@ -143,7 +146,7 @@ function Test-PushSample($Sample, [switch]$Pushed) {
         Peer = 'main'                 # 同伴切回基线，缓存的 main 不随 Push 的操作移动。
         Diverged = 'qa/diverged'      # 已获取同伴的独有提交。
         Stale = 'qa/stale'            # 仍缓存同伴推进之前的基线。
-        NoUpstream = 'qa/first-push'  # 仅本地存在，尚无对应的远端分支。
+        NoUpstream = 'qa/first-push'  # 初始仅本地存在，首次发布后跟踪 origin 上的同名分支。
         Rejected = 'main'             # 使用另一座带拒绝钩子的裸仓。
     }
     $status = @('status', '--porcelain=v1', '--untracked-files=all')
@@ -152,7 +155,7 @@ function Test-PushSample($Sample, [switch]$Pushed) {
         $branch = $branches[$key]
         $origin = if ($key -eq 'Rejected') { $Sample.RejectedBare } else { $Sample.Bare }
         $upstream = switch ($key) {
-            'NoUpstream' { '' }
+            'NoUpstream' { if ($Published) { "refs/remotes/origin/$branch" } else { '' } }
             'Linked' { 'refs/remotes/origin/main' }
             default { "refs/remotes/origin/$branch" }
         }
@@ -184,7 +187,17 @@ function Test-PushSample($Sample, [switch]$Pushed) {
         Assert-PushGit $repo @('rev-parse', '@{upstream}') $base
         Assert-PushGit $repo $counts "1`t0"
     }
-    Assert-PushGit $Sample.NoUpstream @('for-each-ref', 'refs/remotes/origin/qa/first-push') ''
+    # 首次发布既要核对服务器，也要核对独立副本写入的唯一配置和本机缓存。其他工作树不得被顺便获取。
+    $publishedTracking = 'refs/remotes/origin/qa/first-push'
+    $trackedTip = if ($Published) { $ids.NoUpstream } else { '' }
+    Assert-PushGit $Sample.NoUpstream @('for-each-ref', '--format=%(objectname)', $publishedTracking) $trackedTip
+    Assert-PushGit $Sample.Push @('for-each-ref', $publishedTracking) ''
+    Assert-PushGit $Sample.NoUpstream @('rev-parse', 'origin/main', 'origin/qa/diverged', 'origin/qa/stale') "$base`n$base`n$base"
+    if ($Published) {
+        Assert-PushGit $Sample.NoUpstream @('config', '--local', '--get-all', 'branch.qa/first-push.remote') 'origin'
+        Assert-PushGit $Sample.NoUpstream @('config', '--local', '--get-all', 'branch.qa/first-push.merge') 'refs/heads/qa/first-push'
+        Assert-PushGit $Sample.NoUpstream $counts "0`t0"
+    }
 
     # 始终用原始端点比较，成功推送后仍可核对当时的预览。过渡文件不计入净变化。
     $changes = @('D', '删除.txt', 'R100', '改名 前.txt', '改名 后.txt', 'A', '新增.txt', 'M', '说明.md', '') -join "`0"
