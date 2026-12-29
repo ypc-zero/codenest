@@ -8,6 +8,8 @@ mod advance_tests;
 mod clone_tests;
 #[path = "git_fetch_tests.rs"]
 mod fetch_tests;
+#[path = "git_link_upstream_tests.rs"]
+mod link_upstream_tests;
 #[path = "git_branch_tests.rs"]
 mod local_branch_tests;
 #[path = "git_write_tests.rs"]

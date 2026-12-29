@@ -148,12 +148,11 @@ pub fn list(project: &Path, expected: &str) -> Result<LocalBranches, String> {
     })
 }
 
-/// 分支只接收字面短名。Git 会主动展开 @{-1}，因此校验时要求返回值与输入逐字一致。
-/// 排除 HEAD 别名、状态占位符、完整引用和对象标识，防止被解释成另一种切换意图。
-pub(super) fn validate_name(root: &Path, name: &str) -> Result<(), String> {
-    if name.is_empty()
+/// 预先排除保留名、状态占位符、完整引用和对象标识。枚举已有分支时也使用同一套判断。
+pub(super) fn ambiguous_name(name: &str) -> bool {
+    name.is_empty()
         || name.trim() != name
-        || name.contains('\0')
+        || name.chars().any(super::hidden)
         || name.starts_with('-')
         || RESERVED_REFS
             .iter()
@@ -163,7 +162,11 @@ pub(super) fn validate_name(root: &Path, name: &str) -> Result<(), String> {
             .get(..5)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case("refs/"))
         || (matches!(name.len(), 40 | 64) && name.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
+}
+
+/// 先按纯文本规则排除歧义。Git 会展开 @{-1}，因此还要校验格式及输出是否与输入逐字一致。
+pub(super) fn validate_name(root: &Path, name: &str) -> Result<(), String> {
+    if ambiguous_name(name) {
         return Err("分支名称无效或有歧义，请输入明确的本地分支短名。".into());
     }
     let mut cmd = git_command(root);

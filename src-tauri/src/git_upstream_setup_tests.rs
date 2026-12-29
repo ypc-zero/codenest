@@ -115,7 +115,12 @@ impl Fixture {
     }
 
     /// 固定本地分支和远端，只传入上层已确认的远端分支短名、预期目标提交和配置令牌。
-    fn associate(&self, remote_branch: &str, target: &str, token: &str) -> Result<(), String> {
+    fn associate(
+        &self,
+        remote_branch: &str,
+        target: &str,
+        token: &str,
+    ) -> Result<Option<String>, String> {
         install_existing(
             &self.root,
             "main",
@@ -126,6 +131,38 @@ impl Fixture {
             token,
         )
     }
+}
+
+/// 锁文件已原子落盘后另一客户端更改配置或移走目标，只报告需刷新核对，保留他人的修改。
+#[test]
+fn existing_upstream_reports_post_install_changes_as_warnings() {
+    let repo = Fixture::new();
+    repo.track("stable");
+    let token = repo.inspect().unwrap();
+    let _guard = WriteGuard::repository(&repo.common).unwrap();
+    assert_eq!(repo.associate("stable", &repo.head, &token), Ok(None));
+    let location = Location::discover(&repo.root).unwrap();
+    let reference = "refs/remotes/origin/stable";
+    let pair = "branch.main.remote\norigin\0branch.main.merge\nrefs/heads/stable\0";
+    let check = || {
+        saved_warning(
+            &location,
+            "main",
+            &repo.head,
+            Some((reference, &repo.head)),
+            pair,
+        )
+    };
+    assert!(check().is_none());
+    repo.git(&["update-ref", "-d", reference]);
+    assert!(check().unwrap().contains("已写入"));
+    assert!(repo.git(&["for-each-ref", reference]).is_empty());
+    repo.track("stable");
+    repo.git(&["config", "branch.main.merge", "refs/heads/other"]);
+    let concurrent = repo.config();
+    assert!(check().unwrap().contains("已写入"));
+    assert_eq!(repo.config(), concurrent);
+    assert!(!repo.common.join("config.lock").exists());
 }
 
 /// 两端短名和提交均不同。重打包后按完整引用核对，保留无关配置、原始字节以及工作树全部现场。
@@ -156,10 +193,11 @@ fn existing_upstream_uses_the_selected_remote_branch_and_its_own_commit() {
     let index = fs::read(repo.common.join("index")).unwrap();
     let token = inspect(&repo.root, branch, remote, &head).unwrap();
     let _guard = WriteGuard::repository(&repo.common).unwrap();
-    install_existing(
+    let warning = install_existing(
         &repo.root, branch, remote, &head, upstream, &repo.head, &token,
     )
     .unwrap();
+    assert!(warning.is_none());
 
     assert_eq!(
         repo.git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]),
@@ -197,7 +235,7 @@ fn existing_upstream_rechecks_the_full_target_even_for_the_same_branch_name() {
     }
     assert_eq!(repo.config(), original);
     assert!(!repo.common.join("config.lock").exists());
-    repo.associate("main", &target, &token).unwrap();
+    assert_eq!(repo.associate("main", &target, &token), Ok(None));
     assert_eq!(repo.git(&["rev-parse", "@{upstream}"]), target);
     assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.head);
 }
@@ -264,7 +302,7 @@ fn existing_upstream_respects_late_settings_even_when_the_tips_match() {
     assert_eq!(fs::read(&external).unwrap(), entry);
     assert!(!repo.common.join("config.lock").exists());
     fs::remove_file(external).unwrap();
-    repo.associate("stable", &repo.head, &token).unwrap();
+    assert_eq!(repo.associate("stable", &repo.head, &token), Ok(None));
     assert_eq!(
         repo.git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]),
         "refs/remotes/origin/stable"

@@ -223,12 +223,17 @@ pub(super) fn install(
     head: &str,
     token: &str,
 ) -> Result<(), String> {
-    install_existing(root, branch, remote, head, branch, head, token)
+    // 首次发布由外层统一提示「已发布，需核对上游」，这里只在确认配置生效后继续读回。
+    match install_existing(root, branch, remote, head, branch, head, token)? {
+        Some(warning) => Err(warning),
+        None => Ok(()),
+    }
 }
 
 /// 在调用方持有仓库写锁时，关联已存在的远端跟踪引用。两端短名和完整提交可以各不相同。
 /// token 沿用 inspect 的本地配置版本，调用方另行绑定并复核 remote_branch、target 和地址映射。
 /// 公共配置锁覆盖草稿生成与最后一次检查，整对配置原子生效，事务本身不创建或移动引用。
+/// 锁文件成功安装后只返回可选的核对提示，工作台不能把已经保存的设置误当作写入失败。
 pub(super) fn install_existing(
     root: &Path,
     branch: &str,
@@ -237,7 +242,7 @@ pub(super) fn install_existing(
     remote_branch: &str,
     target: &str,
     token: &str,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     validate(root, branch, remote, head)?;
     validate_oid(target)?;
     // 短名规则已拒绝 HEAD 本身。与推送预检一致，额外保留远端根下的 HEAD/ 前缀。
@@ -282,14 +287,26 @@ pub(super) fn install_existing(
     require_empty(&current.location, branch)?;
     check_refs(root, branch, head, upstream)?;
     edit.install(&snapshot.config, &draft)?;
+    Ok(saved_warning(
+        &current.location,
+        branch,
+        head,
+        upstream,
+        &pair,
+    ))
+}
 
-    // 外部配置不受公共锁保护。写入后若有并发覆盖，只报告需核对，绝不以旧配置回滚并发写入。
-    if settings(&current.location, branch).ok().as_deref() != Some(pair.as_bytes())
-        || check_refs(root, branch, head, upstream).is_err()
-    {
-        return Err("跟踪配置已写入，但无法确认实际生效值或分支位置，请刷新后核对。".into());
-    }
-    Ok(())
+/// 外部配置和引用不受公共配置锁保护。检查失败时保留并发编辑，提示核对而不自动重试或回滚。
+fn saved_warning(
+    location: &Location,
+    branch: &str,
+    head: &str,
+    upstream: Option<(&str, &str)>,
+    pair: &str,
+) -> Option<String> {
+    (settings(location, branch).ok().as_deref() != Some(pair.as_bytes())
+        || check_refs(&location.root, branch, head, upstream).is_err())
+    .then(|| "跟踪配置已写入，但无法确认实际生效值或分支位置，请刷新后核对。".to_owned())
 }
 
 #[cfg(test)]

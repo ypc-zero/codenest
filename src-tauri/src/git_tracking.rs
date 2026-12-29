@@ -83,13 +83,13 @@ pub(super) fn line(root: &Path, args: &[&str]) -> Result<Option<String>, String>
 
 /// 排除非引用名称，尤其是 URL、SSH 地址、绝对路径、选项和控制字符。
 /// 保留合法的点号、中文与层级分隔符，远端本身也可以包含斜线。
-fn displayable(name: &str) -> bool {
+pub(super) fn displayable(name: &str) -> bool {
     !name.starts_with('-')
         && !name.ends_with('.')
         && !name.contains([':', '\\', '~', '^', '?', '*', '['])
         && !name.contains("..")
         && !name.contains("@{")
-        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !name.chars().any(|c| super::hidden(c) || c.is_whitespace())
         && name
             .split('/')
             .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
@@ -137,7 +137,7 @@ fn ref_record(root: &Path, name: &str, fields: &str) -> Result<Option<String>, S
 }
 
 /// 比较固定的完整提交标识。左侧是本地分支，右侧是上游，任一对象缺失均不返回部分计数。
-fn counts(root: &Path, head: &str, upstream: &str) -> Option<(u64, u64)> {
+pub(super) fn counts(root: &Path, head: &str, upstream: &str) -> Option<(u64, u64)> {
     validate_oid(head).ok()?;
     validate_oid(upstream).ok()?;
     let range = format!("{head}...{upstream}");

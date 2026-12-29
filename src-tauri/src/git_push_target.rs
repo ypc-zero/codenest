@@ -41,7 +41,7 @@ pub(super) struct Connection {
 }
 
 /// 用 Git 解析包含关系，保留重复项、来源和顺序。只核对会影响推送的部分，原始值不进入模型。
-fn config_version(root: &Path, branch: &str) -> Result<u64, String> {
+pub(super) fn config_version(root: &Path, branch: &str) -> Result<u64, String> {
     let bytes = query(
         root,
         &[
@@ -111,6 +111,11 @@ fn verify_mapping(remote: &str, destination: &str, specs: &mut Vec<String>) -> R
         return Err(MAPPING.into());
     }
     target::scope(remote, specs).map_err(|_| MAPPING)?;
+    mapped_branch(destination, specs)
+}
+
+/// 获取规则已按远端命名空间整体核对后，逐个检查具体分支是否存在唯一生效的映射。
+pub(super) fn mapped_branch(destination: &str, specs: &[String]) -> Result<(), String> {
     let folded = destination.to_lowercase();
     let mut found = false;
     for spec in specs {
@@ -140,7 +145,7 @@ fn verify_mapping(remote: &str, destination: &str, specs: &mut Vec<String>) -> R
 
 /// 检查引用名称及符号关系，不读取提交内容，也不要求本地分支或上游已经存在。
 /// 允许正常的远端 HEAD 指向目标，拒绝其他别名或大小写、目录前缀冲突。
-fn verify_references(
+pub(super) fn verify_references(
     root: &Path,
     branch: &str,
     remote: &str,

@@ -1,6 +1,6 @@
 //! 克隆来源的本地预检。远端只做语法校验，本机只定位目录，仓库身份由调用方另行核对。
 
-use super::fetch::target;
+use super::{fetch::target, hidden};
 use std::{
     net::{Ipv4Addr, Ipv6Addr},
     path::{Path, PathBuf},
@@ -25,16 +25,6 @@ pub(super) struct Source {
     pub suggested: String,
     /// 本机来源的规范绝对目录，供调用方继续核对工作树或裸仓库。所有远端均为空。
     pub local: Option<PathBuf>,
-}
-
-/// 控制符、不可见分隔符和双向格式控制可能隐藏路径边界或改变用户看到的扩展名。
-fn hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                | '\u{2060}'..='\u{206f}' | '\u{feff}'
-        )
 }
 
 /// Windows 会在第一个点之前识别设备名，扩展名和设备名后的空格均不能解除保留。

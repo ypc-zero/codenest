@@ -257,6 +257,51 @@ async fn git_push_current(
     .await
 }
 
+/// 只列出所选远端已保存在本机的可用跟踪分支，不启动连接或读取任意地址。
+#[tauri::command]
+async fn git_upstream_choices(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+) -> Result<Vec<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::link_upstream::choices(&dir, &expected, &remote)
+    })
+    .await
+}
+
+/// 确认前预览关联对象和两侧独有提交数。尚未设置上游时也能按本机跟踪引用比较。
+#[tauri::command]
+async fn git_upstream_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    remote_branch: String,
+) -> Result<git::link_upstream::Preview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::link_upstream::preview(&dir, &expected, &remote, &remote_branch)
+    })
+    .await
+}
+
+/// 只在两端仍与预览一致且当前分支没有现有设置时写入本机配置，不改动分支和索引。
+#[tauri::command]
+async fn git_link_upstream(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    remote_branch: String,
+    token: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::link_upstream::apply(&dir, &expected, &remote, &remote_branch, &token)
+    })
+    .await
+}
+
 /// 离线核对已有远端、当前分支的可达历史、最终文件和本机配置条件，不推断服务端是否同名。
 #[tauri::command]
 async fn git_publish_preview(
@@ -857,6 +902,9 @@ pub fn run() {
             git_fast_forward,
             git_push_preview,
             git_push_current,
+            git_upstream_choices,
+            git_upstream_preview,
+            git_link_upstream,
             git_publish_preview,
             git_publish_branch,
             git_cancel_push,

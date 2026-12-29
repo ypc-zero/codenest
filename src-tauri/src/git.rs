@@ -39,6 +39,8 @@ pub mod identity;
 pub mod ignore;
 #[path = "git_init.rs"]
 pub mod init;
+#[path = "git_link_upstream.rs"]
+pub mod link_upstream;
 #[path = "git_push.rs"]
 pub mod push;
 #[path = "git_push_target.rs"]
@@ -223,6 +225,16 @@ fn bounded(cmd: Command, limit: usize, context: &str) -> Result<Vec<u8>, String>
         return Err(format!("{context}超过读取上限。"));
     }
     output.checked()
+}
+
+/// 用户需要通过名称辨认目标。控制符、零宽分隔符和双向格式符会隐藏路径边界或颠倒显示顺序。
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}' | '\u{feff}'
+        )
 }
 
 /// 仅接受完整的小写 SHA-1 或 SHA-256 标识，禁止以选项、短哈希或动态引用代替提交。
