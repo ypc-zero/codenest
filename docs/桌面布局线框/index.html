@@ -1,0 +1,1250 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fast Project · 桌面布局线框</title>
+<style>
+/* 对照板使用等宽列呈现两个断点，实际画布始终使用标注的逻辑像素。 */
+:root{font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#252c2d;background:#f5f5f1;font-synthesis:none}
+*{box-sizing:border-box}body{margin:0}button,select,input,textarea,summary{font:inherit}button,summary,select{cursor:pointer}button{color:inherit}button:focus-visible,select:focus-visible,summary:focus-visible,input:focus-visible,textarea:focus-visible,[tabindex]:focus-visible{outline:3px solid #657c80;outline-offset:2px}
+.board{max-width:2200px;margin:0 auto;padding:0 clamp(16px,2.15vw,44px) 20px}
+.mast{min-height:53px;border-bottom:1px solid #c3c8c5;display:flex;align-items:center;gap:10px;font-size:14px}
+.wordmark{font-weight:700;font-size:16px;letter-spacing:-.035em}.mark{position:relative;display:inline-block;width:21px;height:15px;border:2px solid currentColor;border-radius:2px}.mark:before{content:'';position:absolute;top:-6px;left:-2px;width:8px;height:4px;border:2px solid currentColor;border-bottom:0;border-radius:2px 2px 0 0}.mast .sep{color:#979f9a;padding:0 2px}.mast .meta{margin-left:auto;font-size:12px;color:#626b65}
+.intro{display:flex;align-items:flex-end;justify-content:space-between;padding:20px 0 21px;gap:14px}.intro h1{margin:0;font-size:clamp(28px,2.45vw,39px);line-height:1.25;letter-spacing:-.055em;font-weight:690}.intro p{margin:0 0 3px;color:#4e5854;font-size:14px}
+.grid-scroll{overflow-x:auto;padding:0 0 8px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:clamp(14px,1.65vw,30px);min-width:918px}
+.sheet{min-width:0;border-top:2px solid #353c39}.sheet header.sheet-head{padding:15px 0 10px}.sheet-title{display:flex;align-items:center;justify-content:space-between;gap:8px}.sheet-title h2{font-size:clamp(21px,1.6vw,28px);line-height:1.2;letter-spacing:-.045em;margin:0}
+.sheet-head p{margin:8px 0 0;line-height:1.55;font-size:clamp(13px,.99vw,16px);min-height:3.1em;color:#424c47}
+.scene-tabs{display:flex;align-items:center;gap:4px;min-height:29px;margin-bottom:11px}.scene-tab,.size-btn,.detail-nav,.zoom-close,.keybtn{font-size:13px;background:transparent;border:1px solid transparent;border-radius:4px;font-weight:500;padding:4px 9px}.scene-tab:first-child{margin-left:0}.scene-tab:not([aria-pressed=true]):hover,.size-btn:hover,.detail-nav:hover{background:#e1e4df}.scene-tab[aria-pressed=true],.size-btn[aria-pressed=true]{background:#e1e5e0;border-color:#acb5ac;color:#202723}
+.preview-label{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;font-size:12px;letter-spacing:.02em;color:#47534d}
+.measure{font:600 13px/1.3 Consolas,"Courier New",monospace;letter-spacing:.03em;color:#333d38}.expand{display:inline-flex;align-items:center;gap:5px;border:0;padding:2px 0;background:transparent;color:#4f5e55;font-size:12px}.expand:hover{text-decoration:underline}
+.plate{position:relative;width:100%;overflow:hidden;border:1px solid #9ba69f;background:white;isolation:isolate}.plate.large{aspect-ratio:1440/900}.plate.small{aspect-ratio:1024/700}.sheet figure{margin:0}.sheet figure+figure{margin-top:16px}.sheet .plate{cursor:zoom-in}.sheet .plate:hover{outline:1px solid #646e67}
+.stage{position:absolute;inset:0 auto auto 0;transform-origin:0 0}.wf{display:flex;flex-direction:column;overflow:hidden;background:white;color:#23292b;font:18px/1.4 "Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;text-align:left}.wf h1,.wf h2,.wf h3{letter-spacing:normal}
+.wf .cmd{display:inline-flex;align-items:center;justify-content:center;gap:7px;border:1px solid #aeb6b9;border-radius:4px;padding:6px 12px;min-height:35px;background:#fff;font:inherit;color:inherit;line-height:1.25}.wf .cmd.primary{background:#333b3e;color:#fff;border-color:#333b3e}.wf .cmd.plain{background:transparent;border-color:transparent}.wf .kbd{border:1px solid #b5bdbe;border-radius:3px;padding:1px 4px;font:15px Consolas,monospace}.wf .muted{color:#596266}.wf .mono{font-family:Consolas,"Microsoft YaHei",monospace}
+.os-bar{display:flex;align-items:center;gap:11px;flex:none;height:38px;padding:0 16px;border-bottom:1px solid #bac2c4;background:#ecefee;color:#374044;font-size:16px;line-height:1}.os-bar .mark{width:16px;height:12px;border-width:1.6px}.os-bar .mark:before{height:3px;top:-4px;border-width:1.5px}.os-controls{margin-left:auto;display:flex;align-items:center;gap:33px;font:18px/1 "Segoe UI Symbol",sans-serif}
+.cover{position:absolute;inset:0;width:100%;height:100%;background:transparent;border:0;cursor:zoom-in;z-index:8}
+.pj-frame.pj-no-match .pj-inspector,.pj-frame.pj-no-match .pj-dock{display:none}
+.remap{display:grid;grid-template-columns:4.2em 1fr;gap:6px;padding:10px 0 7px;font-size:13px;line-height:1.65;color:#434f47}.remap b{font-weight:650}.endnote{border-top:1px solid #c3c8c5;margin-top:9px;padding:10px 0;color:#606b63;display:flex;justify-content:space-between;gap:20px;font-size:12px}
+.tab-tool-panel{position:absolute;z-index:7;right:16px;top:61px;background:#fff;border:1px solid #9fa9a4;padding:16px;min-width:300px;max-width:450px;border-radius:4px;box-shadow:0 4px 18px #20272320}.tab-tool-panel header{display:flex;gap:18px;align-items:center;justify-content:space-between}.tab-tool-panel p{overflow-wrap:anywhere;font-size:16px}.pj-tab-target{border:0;background:transparent;font:inherit;color:inherit;padding:2px 0;cursor:pointer;text-align:left}.pj-tab-target:hover,.pj-tab-target:focus-visible{text-decoration:underline}
+/* 单图模式可按比例适应当前窗口，也可用原尺寸滚动查看。 */
+.viewer{padding:0;border:0;background:#e6e8e4;color:inherit;width:100vw;max-width:100vw;height:100dvh;max-height:100dvh;margin:0;overflow:hidden}.viewer[open]{display:flex;flex-direction:column}.viewer::backdrop{background:#505954a6}
+.viewer-bar{flex:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:9px 18px;border-bottom:1px solid #aab4ac;background:#f7f8f5;min-height:54px}
+.zoom-close{border-color:#aeb6ad}.viewer-bar strong{font-size:16px}.viewer-lane{display:flex;gap:2px;align-items:center}.viewer-bar .viewer-size{margin-left:auto}.keybtn{border-color:#b9c0b9;background:white}.workspace{flex:1;min-height:0;display:grid;align-items:center;justify-items:center;overflow:auto;padding:10px 14px}.workspace.raw{display:block}.zoom-holder{position:relative;border:1px solid #a1aca5;box-shadow:0 3px 15px #26342b10;background:white;overflow:hidden}
+.notes{position:absolute;z-index:9;right:16px;top:55px;max-width:min(435px,94vw);background:white;border:1px solid #9da8a0;border-radius:4px;padding:16px 18px;box-shadow:0 6px 20px #0001}.notes dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:11px;font-size:14px}.notes dt{font:600 14px/1.65 Consolas,"Microsoft YaHei",monospace}.notes dd{margin:0}.notes h3{margin:0 0 13px;font-size:16px}
+@media(max-width:1100px){.board{padding-inline:15px}.grid{gap:13px}.intro{padding:15px 0}.sheet-head p{min-height:3.1em}.viewer-bar{gap:6px;padding:5px}.remap{font-size:12px}}
+@media(max-width:700px){.intro{align-items:flex-start;flex-direction:column}.intro p{font-size:12px}.grid{min-width:1020px}.viewer-bar .viewer-size{margin-left:0}.mast .meta{font-size:10px}.endnote{display:block}}
+@media print{.board{max-width:none;padding:0}.cover,.expand,.scene-tabs,.intro p,.viewer{display:none!important}.grid{min-width:0;gap:12px}.sheet-head p{font-size:11px}.grid-scroll{overflow:visible}.sheet{break-inside:avoid}.endnote{margin:0}body{print-color-adjust:exact}}
+.mast{min-height:66px}.mast h1{font-size:clamp(23px,2.05vw,31px);letter-spacing:-.05em;line-height:1.2;margin:0}.mast{border-bottom:none}.mast .meta{font-size:13px}
+.sheet header.sheet-head{padding:12px 0 7px}.sheet-head p{margin:5px 0 0;min-height:1.55em}.scene-tabs{margin-bottom:6px}.sheet figure+figure{margin-top:12px}
+@media(max-width:1120px){.sheet-head p{min-height:3.1em}}
+@media(max-width:700px){.mast{flex-wrap:wrap;padding:12px 0;gap:7px}.mast .meta{font-size:11px}}
+</style>
+<!-- 将三张线框的独立绘制函数嵌入同一份离线文件。 -->
+<style>
+.pj-frame { display:flex; flex:1; min-height:0; height:100%; overflow:hidden; color:#23292b; background:white; }
+.pj-frame *{box-sizing:border-box}.pj-frame button,.pj-frame input{color:inherit;font:inherit}.pj-frame button{cursor:pointer}
+.pj-rail{display:flex;flex-direction:column;width:200px;flex:none;padding:26px 14px 16px;background:#f3f5f5;border-right:1px solid #cbd0d4}
+.pj-label{margin:0;color:#586164;font-size:16px;font-weight:600}
+.pj-rail .pj-label{display:flex;align-items:center;justify-content:space-between;margin:10px 10px 12px}
+.pj-nav{display:flex;align-items:center;justify-content:space-between;width:100%;min-height:43px;padding:0 10px;border:0;border-left:3px solid transparent;background:transparent;text-align:left}
+.pj-nav.active{background:#e5e9e9;border-left-color:#343c3f;font-weight:650}
+.pj-nav small{font:15px Consolas,monospace;color:#60696c}
+.pj-divider{margin:21px 9px 10px;border-top:1px solid #cbd0d4}
+.pj-spacer{flex:1}.pj-main{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;position:relative}
+.pj-head,.pj-tools,.pj-searchbar,.pj-search,.pj-footer,.pj-dock,.pj-batch,.pj-menuhead{display:flex;align-items:center;gap:10px}
+.pj-head{justify-content:space-between;padding:0 28px;height:88px;flex:none;border-bottom:1px solid #cbd0d4}
+.pj-head h2{font-size:32px;letter-spacing:-.035em;line-height:1.2;margin:0}
+.pj-btn,.pj-search{display:inline-flex;align-items:center;justify-content:center;gap:9px;min-height:40px;padding:5px 14px;border:1px solid #aeb6b9;border-radius:5px;background:white;color:#23292b;white-space:nowrap}
+.pj-btn.primary{background:#343c3f;color:white;border-color:#343c3f}.pj-btn.plain{border-color:transparent;background:transparent}
+.pj-searchbar{flex:none;padding:16px 28px;border-bottom:1px solid #cbd0d4}
+.pj-search{flex:1;min-width:0;justify-content:flex-start}
+.pj-search input{flex:1;min-width:1em;padding:0;border:0;outline:none;background:none}.pj-search input::placeholder{color:#5c6669;opacity:1}
+.pj-search:focus-within{outline:2px solid #596366}.pj-lens{width:14px;height:14px;border:1.7px solid #697376;border-radius:50%;display:inline-block;position:relative;margin-right:5px}
+.pj-lens:after{content:"";position:absolute;right:-5px;bottom:-3px;width:6px;height:1.7px;background:#697376;transform:rotate(45deg)}
+.pj-key{font:14px Consolas,monospace;border:1px solid #cbd0d4;border-radius:3px;padding:2px 5px;white-space:nowrap;color:#546064}
+.pj-body{display:flex;flex:1;min-height:0}.pj-list{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}.pj-rows{flex:1;min-height:0;overflow:auto}
+.pj-row,.pj-cols{display:grid;grid-template-columns:23px 23px minmax(176px,.72fr) minmax(226px,1.12fr);column-gap:13px;align-items:center;padding:0 20px 0 24px;border-left:3px solid transparent}
+.pj-cols{min-height:46px;background:#f4f6f6;color:#586164;font-size:16px;border-bottom:1px solid #cbd0d4;flex:none}
+.pj-row{height:69px;border-bottom:1px solid #d9dede;cursor:pointer}.pj-row.active{background:#e5e9e9;border-left-color:#343c3f}.pj-row[hidden]{display:none}
+.pj-check,.pj-star{display:grid;place-items:center;width:24px;height:32px;padding:0;background:none;border:0}
+.pj-square{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;border:1.4px solid #798386;border-radius:3px;font:13px sans-serif}
+.pj-square.on{background:#384043;color:white}.pj-star{font-size:22px!important;color:#626b6e!important}
+.pj-name,.pj-path{min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.pj-name{font-size:20px;font-weight:600}
+.pj-path,.pj-full{font:17px/1.45 Consolas,"Microsoft YaHei",monospace;color:#4e585b}
+.pj-warn{margin-left:7px;font-size:13px;font-weight:400;border-bottom:1px dashed #7f888b}
+.pj-inspector{flex:none;width:320px;padding:25px 21px;overflow:auto;min-height:0;border-left:1px solid #cbd0d4;background:#f6f7f7}
+.pj-inspector h3{margin:13px 0 7px;font-size:28px;line-height:1.2;overflow-wrap:anywhere}.pj-full{margin:0;font-size:16px;overflow-wrap:anywhere}
+.pj-launch{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:22px 0}.pj-launch>:first-child{grid-column:span 2}
+.pj-info{padding:20px 0 16px;border-top:1px solid #cbd0d4}.pj-info+.pj-info{padding-top:12px}
+.pj-data{display:grid;grid-template-columns:auto 1fr;gap:13px 12px;margin:16px 0;font-size:17px}
+.pj-data dt{color:#60696c}.pj-data dd{margin:0}.pj-link{padding:0;border:0;border-bottom:1px solid #9ca5a8;background:transparent}
+.pj-footer{flex:none;min-height:38px;padding:0 23px;justify-content:space-between;color:#5d676a;font-size:15px;border-top:1px solid #cbd0d4}
+.pj-batch,.pj-dock{flex:none;padding:6px 18px;min-height:46px;background:#edf0f0;border-bottom:1px solid #cbd0d4}
+.pj-batch{font-size:16px}.pj-dock{min-height:65px;border-top:1px solid #aeb6b9;border-bottom:none}
+.pj-dockname{flex:1;display:flex;flex-direction:column;gap:2px}.pj-dockname small{font-size:14px;color:#546064}
+.pj-pop{position:absolute;z-index:2;right:20px;top:153px;width:392px;max-height:calc(100% - 169px);overflow:auto;padding:21px;background:white;border:1.5px solid #637074;box-shadow:4px 4px 0 #d5dada}
+.pj-menuhead{justify-content:space-between;margin:0 0 14px}.pj-menuhead h3{font-size:23px;margin:0}
+.pj-item{display:block;width:100%;padding:10px 0;background:transparent;border:0;border-bottom:1px solid #e0e4e4;text-align:left}
+.pj-pop .pj-label{margin:14px 0 4px}.pj-pop .pj-inspector{width:auto;border:0;background:none;padding:0;overflow:visible}.pj-pop .pj-inspector>.pj-label{display:none}
+.pj-empty{padding:20px;color:#636c6f}
+.pj-sm .pj-head{height:65px;padding:0 19px}.pj-sm .pj-head h2{font-size:28px}.pj-sm .pj-searchbar{padding:11px 19px}
+.pj-sm .pj-row,.pj-sm .pj-cols{grid-template-columns:24px 26px minmax(0,1fr);column-gap:13px;padding-left:18px}
+.pj-sm .pj-cols{min-height:35px}.pj-sm .pj-row{height:56px;grid-template-rows:25px 21px;align-content:center}
+.pj-sm .pj-row .pj-check,.pj-sm .pj-row .pj-star{grid-row:span 2}.pj-sm .pj-row .pj-name{align-self:end;font-size:18px}
+.pj-sm .pj-row .pj-path{grid-column:3;align-self:start;font-size:15px}.pj-sm .pj-footer{min-height:27px;padding:0 20px}
+.pj-sm .pj-pop{top:116px;right:18px;max-height:calc(100% - 134px)}.pj-sm .pj-pop.nav{left:18px;right:auto}
+.pj-sm .pj-pop.drawer{top:0;bottom:0;right:0;max-height:none;width:365px;border-width:0 0 0 1.5px}
+.pj-launch .pj-extra{grid-column:span 2}.pj-field{display:block;margin:13px 0;color:#485255;font-size:16px}.pj-field input,.pj-field textarea{display:block;margin-top:6px;width:100%;padding:8px 10px;color:#23292b;background:white;border:1px solid #aeb6b9;border-radius:4px;font:inherit}.pj-field textarea{height:86px;resize:vertical}
+</style>
+<script>
+/** 只在本页内存中保存线框草稿；按画板尺寸、项目序号隔离，不连接本机应用。 */
+const projectWireDrafts = new Map();
+/** 转义示意输入，供文本内容、路径筛选属性及表单属性安全复用。 */
+function projectWireEscape(value) {
+  return String(value).replace(/[&<>"']/g, symbol => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[symbol]));
+}
+/** 提交或丢弃当前班板中的表单草稿，再由父画板按钮回到所选项目。 */
+function projectWireFinish(control, save) {
+  const form = control.closest('[data-pj-form]');
+  if (!form || form.dataset.finished) return;
+  form.dataset.finished = 'true';
+  if (save) {
+    const original = projectWireDrafts.get(form.dataset.pjForm) || {};
+    const draft = {...original, alias: form.querySelector('[name="alias"]').value};
+    const description = form.querySelector('[name="description"]');
+    if (description) draft.description = description.value;
+    projectWireDrafts.set(form.dataset.pjForm, draft);
+  }
+  form.querySelector('[data-pj-finish]').click();
+}
+/** 评审用项目清单，依次为名称、所在目录、别名、分组、说明、收藏和上次打开的示例时间。零表示还没有打开记录。 */
+const projectSamples = [
+    ['fast-project', 'E:\\Code\\Personal', '项目工作台', '个人项目', '本地项目管理与快捷打开', true, 1700232000000],
+    ['fast-project', 'D:\\Archive\\Desktop', '旧版工作台', '个人项目', '桌面工作台的归档版本', false, 0],
+    ['order-service', 'E:\\Code\\Work', '订单服务', '工作项目', '订单接口与业务处理', true, 1700224000000],
+    ['admin-console', 'E:\\Code\\Work', '管理后台', '工作项目', '内部管理系统', true, 0],
+    ['design-kit', 'E:\\Code\\OpenSource', '组件库', '开源项目', '通用界面组件与设计规范', false, 1700128000000],
+    ['notes', 'E:\\Notes', '开发笔记', '未分组', '日常学习与技术记录', false, 1700181000000],
+    ['docs-site', 'E:\\Code\\OpenSource', '文档站点', '开源项目', '项目使用说明与开发指南', false, 0],
+    ['legacy-tools', 'D:\\Archive\\Tools', '旧版工具', '未分组', '历史工具集合', false, 0]
+];
+/** 分组中的子项、项目列表与标签共用项目序号；路径用于展示，同名记录分别打开。 */
+const tabRecords = projectSamples.map(([name,parent,,group,,favorite,lastOpened])=>({
+  name, path:parent+'\\'+name, group:group==='未分组'?null:group, favorite, lastOpened
+}));
+/** 生成项目列表的两种布局。选中项目、勾选批量记录和导航分组分别编码在示意状态中。 */
+function projectView(compact, state, workspaceProjects=tabRecords) {
+  const records = projectSamples.map(record => [...record]);
+  /** 分组位置与筛选状态按图内约定保存；焦点与复选行号互不替代。 */
+  const [focus = '', panel = '', groupKey = '0', statusKey = '0', sortKey = '0', checkedKey = ''] = (state || '').split('~');
+  let index = Math.min(7, Number(focus.replace(/^p/, '')) || 0);
+  const profile = compact ? 'small-' : 'wide-';
+  records.forEach((record,id) => {
+    record[3]=workspaceProjects[id].group||'未分组';
+    record[5]=workspaceProjects[id].favorite;
+    const edited = projectWireDrafts.get(profile + id);
+    if (edited) {
+      record[2] = projectWireEscape(edited.alias);
+      if (edited.description !== undefined) record[4] = projectWireEscape(edited.description);
+    }
+  });
+  const categories = twBuildTree(workspaceProjects);
+  const groups = categories.map(category=>category.name);
+  const counts = categories.map(category=>category.members.length);
+  const sorts = ['最近打开', '最早打开', '名称升序', '名称降序'];
+  const statuses = ['全部状态', '目录可用', '目录不可用'];
+  const checked = checkedKey.split('').map(Number);
+  const group = Number(groupKey), status = Number(statusKey), order = Number(sortKey);
+  /** 权限有限的画板只更改内部示例状态，不触发本机程序或磁盘操作。 */
+  function key(nextPanel = '', nextIndex = index, nextGroup = group, nextStatus = status, nextOrder = order, nextChecked = checked) {
+    return ['p' + nextIndex, nextPanel, nextGroup, nextStatus, nextOrder, nextChecked.join('')].join('~');
+  }
+  /** 组合完整路径，保留直接区分同名项目的父目录。 */
+  function path(record) { return record[1] + '\\' + record[0]; }
+  /** 通用按钮由父画板代理切换状态，跨图操作使用目标图名。 */
+  function btn(label, target, flavor = '', goto = '') {
+    return '<button class="pj-btn ' + flavor + '" data-state="' + target + '"' + (goto ? ' data-goto="' + goto + '"' : '') + '>' + label + '</button>';
+  }
+  /** 菜单项目统一使用独立行，长名称可以换行。 */
+  function item(label, target = key()) { return '<button class="pj-item" data-state="' + target + '">' + label + '</button>'; }
+  /** 复选标记只反映勾选状态；当前焦点另用行底色显示。 */
+  function square(on) { return '<span class="pj-square' + (on ? ' on">✓' : '">') + '</span>'; }
+  /** 筛选后的虚拟示例按所选规则排序，序号始终指向原记录。 */
+  const visible = records.map((record, id) => ({ record, id })).filter(({ record, id }) => {
+    if (status === 1 && id === 7 || status === 2 && id !== 7) return false;
+    return categories[group].members.includes(id);
+  });
+  if(order<2)visible.sort((a,b)=>(workspaceProjects[b.id].lastOpened-workspaceProjects[a.id].lastOpened)*(order===0?1:-1));
+  if (order > 1) visible.sort((a, b) => a.record[0].localeCompare(b.record[0]) * (order === 2 ? 1 : -1));
+  if(visible.length&&!visible.some(row=>row.id===index))index=visible[0].id;
+  const project=records[index];
+  /** 组导航含实际记录数，进入新分组后重设当前项目。 */
+  function nav(start,end) {
+    return groups.slice(start,end).map((name,n) => {
+      const nGroup = n + start;
+      const first = categories[nGroup].members[0]??0;
+      return '<button class="pj-nav' + (group === nGroup ? ' active' : '') + '" data-state="' + key('', first, nGroup, 0, order, []) + '"><span>' + name + '</span><small>' + counts[nGroup] + '</small></button>';
+    }).join('');
+  }
+  /** 固定面板和抽屉共享内容，单击别名可直接编辑。 */
+  function details() {
+    const open = index === 7 ? btn('修正路径',key('repair'),'primary') : btn('用 VSCode 打开',key('editor'),'primary');
+    return '<aside class="pj-inspector"><p class="pj-label">选中项目</p><h3>' + project[0] + '</h3><p class="pj-full">' + path(project) + '</p>' +
+      '<div class="pj-launch">' + open + (index === 7 ? '' : btn('终端',key('terminal'))) + btn('Git 改动','main','','git') + (index === 0 ? btn('常用 · Windows Terminal',key('extra'),'pj-extra') : '') + '</div>' +
+      '<section class="pj-info"><p class="pj-label">项目资料</p><dl class="pj-data"><dt>别名</dt><dd><button class="pj-link" data-state="' + key('alias') + '">' + project[2] +
+      '</button></dd><dt>分组</dt><dd>' + project[3] + '</dd><dt>说明</dt><dd>' + project[4] + '</dd></dl>' + btn('编辑资料与默认工具',key('edit')) +
+      '</section><section class="pj-info">' + btn('更多操作 ⋯',key('more'),'plain') + '</section></aside>';
+  }
+  const header = '<header class="pj-head"><div class="pj-tools"><h2>' + groups[group] + '</h2>' + btn('视图与分组 ⌄',key('groups'),'plain') +
+    '</div><div class="pj-tools">' + btn('刷新',key('scan')) + btn('＋ 添加项目',key('add')) + '</div></header>';
+  const search = '<div class="pj-searchbar"><label class="pj-search"><span class="pj-lens"></span><input type="search" aria-label="搜索项目" placeholder="搜索名称、别名、说明或路径" oninput="projectWireSearch(this)"><span class="pj-key">Ctrl K</span></label>' +
+    btn((compact ? '筛选与排序' : status ? statuses[status] : '筛选') + ' ⌄',key('filter')) + (compact ? '' : btn(sorts[order] + ' ⌄',key('sort'))) + '</div>';
+  const rows = visible.map(({ record, id }) => {
+    const ticked = checked.includes(id);
+    const nextChecks = ticked ? checked.filter(value => value !== id) : [...checked,id];
+    return '<div tabindex="0" class="pj-row' + (id === index ? ' active' : '') + '" data-state="' + key('',id) + '"' + (id !== 7 ? ' data-pj-open="' + key('editor',id) + '"' : '') + ' data-search="' + [record[0],path(record),record[2],record[4]].join(' ') +
+      '"><button class="pj-check" aria-label="勾选 ' + record[0] + '" data-state="' + key('',index,group,status,order,nextChecks) + '">' + square(ticked) +
+      '</button><button class="pj-star" aria-label="切换收藏" aria-pressed="'+record[5]+'" data-toggle-favorite="'+id+'" data-state="' + key('',index) + '">' + (record[5] ? '★' : '☆') + '</button><span class="pj-name"><button class="pj-tab-target" data-tree-project="'+id+'" title="在项目标签中打开">'+record[0]+'</button>' +
+      (id === 7 ? '<span class="pj-warn">目录不可用</span>' : '') + '</span><span class="pj-path" title="' + path(record) + '">' + path(record) + '</span></div>';
+  }).join('');
+  const clearChecks = key('',index,group,status,order,[]);
+  const all = visible.length > 0 && visible.every(row => checked.includes(row.id));
+  const batch = checked.length ? '<div class="pj-batch"><b>已勾选 ' + checked.length + ' 项</b>' + btn('移动到分组',key('batchgroup'),'plain') +
+    '<button class="pj-btn plain" data-batch-favorite="true" data-state="'+clearChecks+'">收藏</button><button class="pj-btn plain" data-batch-favorite="false" data-state="'+clearChecks+'">取消收藏</button>' +
+    btn('移除',key('remove'),'plain') + btn('取消选择',clearChecks,'plain') + '</div>' : '';
+  const body = '<div class="pj-body"><section class="pj-list">' + batch + '<div class="pj-cols"><button class="pj-check" aria-label="全选当前结果" data-state="' +
+    key('',index,group,status,order,all ? [] : visible.map(row => row.id)) + '">' + square(all) + '</button><span>☆</span><span>' + (compact ? '项目名称 / 路径' : '项目名称</span><span>项目路径') +
+    '</span></div><div class="pj-rows">' + rows + '<p class="pj-empty"' + (rows ? ' hidden' : '') + '>没有找到匹配的项目</p></div></section>' + (compact||!rows ? '' : details()) + '</div>';
+  const dock = compact&&rows ? '<div class="pj-dock"><div class="pj-dockname"><small>选中项目</small><b>' + project[0] + '</b></div>' +
+    (index === 7 ? btn('修正路径',key('repair'),'primary') : btn('用 VSCode 打开',key('editor'),'primary') + btn('终端',key('terminal'))) + btn('Git 改动','main','','git') + btn('详情与更多 ⌄',key('details')) + '</div>' : '';
+  const footer = '<footer class="pj-footer"><span class="pj-counter">显示 ' + visible.length + ' / 8 个项目</span><span>' +
+    (panel === 'scan' ? '正在扫描目录　' + btn('取消扫描',key(),'plain') : '↑ ↓ 选项目　·　Enter 或双击打开') + '</span></footer>';
+  /** 低频操作集中于显式菜单；独立保存的编辑操作有单独的编辑状态。 */
+  function pop() {
+    let title = '', content = '', position = '';
+    if (panel === 'details') { title = '项目详情'; content = details(); position = 'drawer'; }
+    if (panel === 'groups') { title = '视图与分组'; content = nav(0,groups.length) + item('管理分组',key('manage')) + btn('设置','main','plain','settings'); position = 'nav'; }
+    if (panel === 'manage') { title = '管理分组'; content = ['新建分组','重命名','上移','下移','删除分组'].map(label => item(label)).join(''); }
+    if (panel === 'batchgroup') { title = '移动到分组'; content = categories.filter(category=>category.key.startsWith('group:')||category.key==='ungrouped').map(category=>'<button class="pj-item" data-move-group="'+projectWireEscape(category.name)+'" data-state="'+clearChecks+'">'+projectWireEscape(category.name)+'</button>').join(''); }
+    if (panel === 'filter' || panel === 'sort') {
+      title = compact ? '筛选与排序' : panel === 'filter' ? '筛选项目' : '项目排序';
+      if (panel === 'filter') content = '<p class="pj-label">来源</p>' + item('全部来源') + item('本地项目') + '<p class="pj-label">目录状态</p>' +
+        statuses.map((label,i) => item(label,key('',i === 2 ? 7 : 0,0,i,order,[]))).join('');
+      if (compact || panel === 'sort') content += '<p class="pj-label">排序</p>' + sorts.map((label,i) => item(label,key('',index,group,status,i,[]))).join('');
+    }
+    if (panel === 'more') {
+      title = '更多操作'; position = 'drawer';
+      content = (index === 0 ? item('常用 · Windows Terminal',key('extra')) : '') + item('所有启用的打开工具',key('tools')) + item('复制完整路径',key('copy')) + item('编辑资料与默认工具',key('edit')) + item('修正项目路径',key('repair')) + item('移除管理记录',key('remove'));
+    }
+    if (panel === 'edit') {
+      title = '编辑资料与默认工具'; position = 'drawer';
+      content = '<div data-pj-form="' + profile + index + '"><label class="pj-field">别名<input name="alias" maxlength="80" value="' + project[2] + '"></label><label class="pj-field">说明<textarea name="description" maxlength="500" onkeydown="if(event.ctrlKey &amp;&amp; event.key===&quot;Enter&quot;){event.preventDefault();projectWireFinish(this,true)}">' + project[4] + '</textarea></label><dl class="pj-data"><dt>分组</dt><dd>' + project[3] +
+        '</dd><dt>编辑器</dt><dd>继承全局设置</dd><dt>终端</dt><dd>继承全局设置</dd></dl><p>说明框内 Ctrl+Enter 保存</p><button class="pj-btn primary" onclick="projectWireFinish(this,true)">保存资料</button><button hidden data-pj-finish data-state="' + key() + '"></button></div>';
+    }
+    if (panel === 'alias') { title = '编辑别名'; content = '<div data-pj-form="' + profile + index + '"><label class="pj-field">别名<input autofocus name="alias" maxlength="80" value="' + project[2] + '" onblur="projectWireFinish(this,true)" onkeydown="if([&quot;Enter&quot;,&quot;Escape&quot;].includes(event.key)){event.preventDefault();event.stopPropagation();projectWireFinish(this,event.key===&quot;Enter&quot;)}"></label><p>Enter 或失焦保存，Esc 取消。</p><button hidden data-pj-finish data-state="' + key() + '"></button></div>'; }
+    if (panel === 'add') { title = '添加项目'; content = '<p>选择本地项目目录，添加后在列表中定位该项目。</p>'; }
+    if (panel === 'repair') { title = '修正项目路径'; content = '<p>为 ' + project[0] + ' 选择新的本地目录。</p>'; }
+    if (panel === 'remove') { title = '移除管理记录'; content = '<p>项目文件保留在原目录。来源项目可在项目来源设置中恢复。</p>'; }
+    if (panel === 'copy') { title = '复制路径'; content = '<p class="pj-full">' + path(project) + '</p>'; }
+    if (panel === 'editor' || panel === 'terminal') { title = panel === 'editor' ? '用 VSCode 打开' : '在 PowerShell 7 中打开'; content = '<p class="pj-full">' + path(project) + '</p>'; }
+    if (panel === 'extra') { title = '在 Windows Terminal 中打开'; content = '<p class="pj-full">' + path(project) + '</p>'; }
+    if (panel === 'tools') { title = '使用工具打开'; content = item('VSCode',key('editor')) + item('PowerShell 7',key('terminal')) + item('Windows Terminal',key('extra')); }
+    return title ? '<aside aria-label="' + title + '" class="pj-pop ' + position + '"><div class="pj-menuhead"><h3>' + title + '</h3>' + btn('关闭',key(),'plain') + '</div>' + content + '</aside>' : '';
+  }
+  return '<section class="pj-frame' + (compact ? ' pj-sm' : '') + '"><div class="pj-main">' + header + search + body + dock + footer + pop() + '</div></section>';
+}
+/** 在触发搜索的单张画板内按名称、路径、别名和说明匹配，不修改其他画板。 */
+function projectWireSearch(input) {
+  const frame = input.closest('.pj-frame');
+  const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const rows = Array.from(frame.querySelectorAll('.pj-row'));
+  let count = 0;
+  for (const row of rows) {
+    row.hidden = !terms.every(term => row.dataset.search.toLowerCase().includes(term));
+    if (!row.hidden) count++;
+  }
+  frame.querySelector('.pj-empty').hidden = count !== 0;
+  frame.querySelector('.pj-counter').textContent = '显示 ' + count + ' / 8 个项目';
+}
+</script>
+
+<!-- Git 工作台线框：两个尺寸均可切换改动与历史。 -->
+<style>
+/* 文件列与代码各自滚动；文件内容和提交说明不改变工具栏、文件行的横向位置。 */
+.gw-root{height:calc(100% - 38px);min-height:0;display:flex;flex-direction:column;position:relative;color:#23292b;background:#fff}
+.gw-root *{box-sizing:border-box}.gw-root button{font-family:inherit;cursor:pointer}
+.gw-top,.gw-nav,.gw-tabs,.gw-tools,.gw-repo,.gw-branch,.gw-filehead,.gw-readerhead,.gw-layer,.gw-cardhead{display:flex;align-items:center}
+.gw-top{gap:20px;height:78px;flex:none;padding:0 25px;border-bottom:1px solid #cbd0d4}
+.gw-back{background:none;border:0;border-right:1px solid #cbd0d4;padding:7px 20px 7px 0;font-size:17px}
+.gw-repo{gap:12px;border:0;background:none;text-align:left;padding:4px;font-size:28px;font-weight:670}
+.gw-repo small,.gw-branch small{font-size:16px;color:#555f64;font-weight:500}
+.gw-branch{border-left:1px solid #cbd0d4;gap:8px;padding-left:19px;font-size:19px}
+.gw-tools{margin-left:auto;gap:16px}.gw-path{color:#525b60;font-size:16px}
+.gw-nav{height:55px;flex:none;border-bottom:1px solid #cbd0d4;padding:0 25px;justify-content:space-between}
+.gw-tabs{height:100%;gap:24px}.gw-tab{align-self:stretch;background:none;border:0;border-bottom:3px solid transparent;padding:0 8px;font-size:19px;font-weight:550}
+.gw-tab[aria-pressed=true]{border-bottom-color:#23292b;font-weight:750}.gw-navtools{display:flex;align-items:center;gap:12px}
+.gw-panes{flex:1;min-height:0;display:grid;grid-template-columns:334px minmax(0,1fr)}
+.gw-side,.gw-reader{min-width:0;min-height:0;display:flex;flex-flow:column}.gw-side{border-right:1px solid #cbd0d4}
+.gw-filehead,.gw-readerhead{min-height:64px;flex:none;border-bottom:1px solid #cbd0d4;gap:10px;justify-content:space-between}
+.gw-filehead{padding:0 18px}.gw-filehead strong{font-size:20px}.gw-filehead span,.gw-layer{color:#555f64;font-size:16px}
+.gw-list{flex:1;min-height:0;overflow:auto;padding-bottom:10px}.gw-layer{padding:14px 18px 5px;justify-content:space-between;font-weight:600}
+.gw-filerow{display:flex;align-items:center;min-height:52px;gap:8px;padding-right:12px;border-left:3px solid transparent}
+.gw-filerow.gw-selected{background:#e5e9e9;border-left-color:#333}.gw-pick{display:flex;flex:1;min-width:0;align-items:center;gap:12px;background:none;border:0;text-align:left;padding:7px 0 7px 14px}
+.gw-status{width:18px;flex:none;text-align:center;font:600 16px/1.2 Consolas,monospace;color:#4c5459}
+.gw-filename{min-width:0}.gw-filename b,.gw-filename small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gw-filename b{font-size:18px;font-weight:560}.gw-filename small{color:#505a5f;font-size:15px;margin-top:2px}
+.gw-stage{font:500 22px/1 Consolas,monospace!important;background:none;border:1px solid #abb4b8;border-radius:3px;width:30px;height:28px;padding:0}
+.gw-stage{font:500 14px/1.2 inherit!important;font-family:inherit!important;font-size:14px!important;width:65px;height:29px;color:#434d52}
+.gw-composer{border-top:1px solid #cbd0d4;padding:14px 18px;display:grid;gap:9px;flex:none}
+.gw-form{display:grid;gap:8px}.gw-form label{display:grid;gap:5px;font-size:16px;font-weight:600}.gw-form textarea{border:1px solid #acb5b9;border-radius:3px;resize:none;padding:9px;width:100%;font:16px/1.4 Arial,sans-serif}
+.gw-form .cmd,.gw-composer .cmd{justify-content:center;font-size:16px}.gw-root button:disabled{opacity:.55;cursor:default}
+.gw-readerhead{padding:9px 25px}.gw-readerhead h3{font-size:22px;font-weight:650;margin:0;overflow-wrap:anywhere}
+.gw-readerhead span{color:#525b60;font-size:16px;white-space:nowrap}.gw-readerbody{flex:1;overflow:auto;min-height:0;padding:12px 0 25px;font:18px/1.62 Consolas,'Courier New',monospace}
+.gw-hunk,.gw-line{min-width:max-content;padding:0 25px;white-space:pre;display:block}.gw-line{color:#343c40}
+.gw-add{background:#e5e9e9}.gw-del{background:#f2f3f3;color:#485257}
+.gw-hunk{margin:12px 0 6px;background:#f4f5f5;border-block:1px solid #dce0e2;color:#4f5a60;font-size:.9em}
+.gw-card{position:absolute;z-index:5;left:18px;top:73px;width:484px;max-height:calc(100% - 116px);overflow:auto;border:1px solid #879196;border-radius:5px;padding:16px;background:white;box-shadow:0 8px 22px #1c252b1b}
+.gw-card.gw-right{left:auto;top:126px;right:18px}.gw-cardhead{justify-content:space-between;margin-bottom:12px}.gw-cardhead strong{font-size:21px}.gw-close{border:0;background:none;text-decoration:underline;font-size:16px}
+.gw-cardrow{background:white;border:0;border-top:1px solid #dde1e3;width:100%;padding:10px 8px;text-align:left;display:flex;align-items:center;gap:10px;font-size:17px}
+.gw-cardrow[aria-pressed=true]{background:#e5e9e9}.gw-cardrow small{display:block;color:#535d62;font-size:15px;margin-top:3px}
+.gw-note{margin:4px 0 14px;font-size:16px;color:#515b60;line-height:1.45}.gw-codepath{font:17px/1.6 Consolas,monospace;margin:10px 0 18px}
+.gw-graph{width:30px;height:40px;flex:none}.gw-flash{padding:8px 24px;background:#eff1f1;font-size:16px}
+.gw-narrow .gw-top{height:64px;gap:15px;padding:0 16px}.gw-narrow .gw-repo{font-size:24px}.gw-narrow .gw-nav{height:50px;padding:0 16px}
+.gw-narrow .gw-panes{grid-template-columns:252px minmax(0,1fr)}.gw-narrow .gw-readerhead,.gw-narrow .gw-filehead{min-height:52px;padding-inline:14px}
+.gw-narrow .gw-readerhead h3{font-size:19px}.gw-narrow .gw-filerow{min-height:45px;padding-right:8px}.gw-narrow .gw-pick{gap:7px;padding:5px 0 5px 9px}
+.gw-narrow .gw-layer{padding:10px 13px 3px}.gw-narrow .gw-composer{padding:10px}.gw-narrow .gw-readerbody{font-size:16px;line-height:1.52;padding-top:6px}
+.gw-narrow .gw-line,.gw-narrow .gw-hunk{padding-inline:14px}.gw-narrow .gw-card{top:61px}.gw-narrow .gw-card.gw-right{top:108px}
+</style>
+<script>
+/** 两张尺寸画板的示例提交草稿。只在当前预览内保存。 */
+const gwDrafts = {large:'', small:''};
+/** 更新当前画板的示例草稿及提交按钮状态。 */
+function gwEdit(input,key,count){
+  gwDrafts[key]=input.value;
+  input.closest('.gw-form').querySelector('button').disabled=!count||!input.value.trim();
+}
+/**
+ * 绘制 Git 线框；在画板内切换文件、视图及面板。
+ * @param {boolean} compact 使用紧凑布局。
+ * @param {string} state 当前视图、文件、面板、暂存集合、提交、历史范围、父提交和远端开关。
+ * @returns {string} 画板主体，无真实文件和仓库操作。
+ */
+function gitView(compact,state,fixture=null){
+  /** 示例文件的名称、相对目录及统一补丁；每一块给定旧、新文件起始行。 */
+  const files=fixture?.files??[
+    ['project.ts','src/lib',[[8,8,[' export interface Project {','   name: string','+  alias: string','   path: string',' }']]]],
+    ['useProjects.ts','src/composables',[[12,12,[' const visible = computed(() => {','-  const term = query.value.toLowerCase()','+  const term = query.value.trim().toLowerCase()','   const items = projects.value','   if (!term) return items',' ','   return items.filter(project => {','-    return project.name.toLowerCase().includes(term)','+    const fields = [project.name, project.alias, project.path]','+    return fields.some(value => value.toLowerCase().includes(term))','   })',' })']],[42,43,[' function clearSearch() {','   query.value = \'\'','+  searchInput.value?.focus()',' }']]]],
+    ['ProjectList.vue','src/components',[[26,26,[' <template>','   <div class="project-row">','-    <span>{{ project.name }}</span>','+    <strong>{{ project.name }}</strong>','+    <small>{{ project.path }}</small>','   </div>',' </template>']]]],
+    ['layout.css','src/styles',[[32,32,[' .project-row {','   display: grid;','-  gap: 12px;','+  gap: 8px;','   align-items: center;',' }']]]],
+    ['search-notes.md','docs',[[0,1,['+# 项目搜索','+','+使用项目名称、别名或路径搜索。','+同名项目通过所在目录区分。']]]]
+  ];
+  /** 提交图的示例节点含拓扑、引用、作者、日期及对应的文件集合。 */
+  const commits=fixture?.commits??[
+    ['7b223d1a','合并项目搜索调整','林青','12-10 16:42','HEAD · main',[1,2,3]],
+    ['fb864ec3','按名称、别名和路径查找项目','林青','12-10 15:20','feature/search',[1,0]],
+    ['446bd970','调整项目行间距','程云','12-09 11:08','',[3]]
+  ];
+  const [view='main',fileValue,panel='none',maskValue='1',commitValue='0',scope='HEAD',parent='1',remote='0']=(state||'main').split('~');
+  const history=view==='history',mask=Number(maskValue),ci=Number(commitValue),current=commits[ci]||commits[0],key=compact?'small':'large';
+  const historyFiles=ci===0&&parent==='2'?[0,2]:current[5],fi=Number(fileValue??(history?historyFiles[0]:1)),f=files[fi]||files[1];
+  /** 判断某个示例文件是否已暂存。 */
+  const staged=i=>!!(mask&(1<<i));
+  const ids=[0,1,2,3,4],count=ids.filter(staged).length,preview=!history&&fi===4&&!staged(fi);
+  /** 基于当前图面更新选中项，不使用系统 Git。 */
+  function to(next={}){
+    return [next.view??view,next.file??fi,next.panel??'none',next.mask??mask,next.commit??ci,next.scope??scope,next.parent??parent,next.remote??remote].join('~');
+  }
+  /** 将补丁、草稿等文本安全地放进 HTML。 */
+  function esc(value){return value.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')}
+  /** 生成受展示板控制的状态按钮。 */
+  function btn(label,target,cls='cmd',attrs=''){return `<button type="button" class="${cls}" data-state="${target}" ${attrs}>${label}</button>`}
+  /** 分开文件选择与暂存操作，用相对目录作名称的第二行。 */
+  function row(i){
+    const [name,dir]=files[i],selected=i===fi;
+    return `<div class="gw-filerow ${selected?'gw-selected':''}">${btn(`<span class="gw-status">${i===4?(staged(i)?'A':'?'):'M'}</span><span class="gw-filename"><b>${name}</b><small>${dir}/</small></span>`,to({file:i}),'gw-pick',`aria-pressed="${selected}" title="${dir}/${name}"`)}${history?'':btn(staged(i)?'取消暂存':'暂存',to({mask:mask^(1<<i)}),'gw-stage',`aria-label="${staged(i)?'取消暂存':'暂存'} ${name}" title="${staged(i)?'取消暂存':'暂存'}"`)}</div>`;
+  }
+  /** 用原文的行前缀计算统一补丁的旧、新行数。 */
+  function block([a,b,rows]){
+    const oldCount=rows.filter(s=>s[0]!=='+').length,newCount=rows.filter(s=>s[0]!=='-').length;
+    return `<div class="gw-hunk">@@ -${a},${oldCount} +${b},${newCount} @@</div>`+rows.map(s=>`<div class="gw-line ${s[0]==='+'?'gw-add':s[0]==='-'?'gw-del':''}">${esc(s)}</div>`).join('');
+  }
+  /** 在展开的表单中模拟输入后可提交的状态；不向系统写入提交。 */
+  function composer(){
+    return `<div class="gw-form"><label>提交说明<textarea rows="2" placeholder="填写提交标题，可换行补充说明" oninput="gwEdit(this,'${key}',${count})">${esc(gwDrafts[key])}</textarea></label>${btn(`提交全部 ${count} 项已暂存改动`,to({panel:'commitdemo'}),'cmd primary',!count||!gwDrafts[key].trim()?'disabled':'')}</div>`;
+  }
+  /** 绘制每行对应的提交节点和分支轨道。 */
+  function graph(i){
+    const paths=['M9 20V40 M9 20Q23 26 23 40','M9 0V40 M23 0V40','M9 0V40 M23 0Q23 16 9 20'];
+    return `<svg aria-hidden="true" class="gw-graph" viewBox="0 0 30 40"><path d="${paths[i]}" fill="none" stroke="#758086" stroke-width="2"/><circle cx="${i===1?23:9}" cy="20" r="4" fill="white" stroke="#323a3e" stroke-width="2"/></svg>`;
+  }
+  /** 根据所选历史范围，在示例提交图中保留可达的示例节点。 */
+  const visibleCommits=scope==='feature'?[1]:[0,1,2];
+  /** 画板的仓库、历史或提交详情临时面板，关闭后保留阅读位置。 */
+  function overlay(){
+    let title='',content='',right=true;
+    if(panel==='repo'){
+      title='当前仓库';right=false;content='<strong>fast-project</strong><p class="gw-codepath">E:\\Code\\Personal\\fast-project</p><button type="button" class="cmd" data-goto="project">返回项目列表选择项目</button>';
+    }else if(panel==='graph'){
+      title='提交历史';content='<p class="gw-note"><kbd class="kbd">↑</kbd> <kbd class="kbd">↓</kbd> 切换提交</p>'+visibleCommits.map(i=>{
+        const c=commits[i];
+        return btn(`${graph(i)}<span><b>${c[1]}</b><small>${c[0]} · ${c[2]} · ${c[3]}　${c[4]}</small></span>`,to({commit:i,file:c[5][0],parent:'1'}),'gw-cardrow',`aria-pressed="${ci===i}" data-gw-commit="${i}"`);
+      }).join('')+btn('加载更多提交',to({panel:'more'}),'cmd plain');
+    }else if(panel==='scope'){
+      title='历史范围';const opts=[['HEAD','当前检出（HEAD）'],['all','全部分支'],['main','本地 / main'],['feature','本地 / feature/search']];
+      if(remote==='1')opts.push(['origin','远端跟踪 / origin/main']);
+      content=opts.map(([v,n])=>btn(n,to({scope:v,commit:v==='feature'?1:0,file:1,parent:'1'}),'gw-cardrow',`aria-pressed="${scope===v}"`)).join('')+btn(`${remote==='1'?'☑':'□'}　显示远端跟踪分支`,to({remote:remote==='1'?'0':'1',panel:'scope',scope:scope==='origin'?'HEAD':scope}),'gw-cardrow');
+    }else if(panel==='summary'){
+      title='提交详情';content=`<strong>${current[1]}</strong><p class="gw-note">${current[0]} · ${current[2]} · ${current[3]}</p>`+(ci===0?'<p>比较父提交</p>'+[1,2].map(n=>btn(`父提交 ${n} · ${n===1?'446bd970':'fb864ec3'}`,to({parent:n,file:n===1?1:0}),'gw-cardrow',`aria-pressed="${parent===String(n)}"`)).join(''):'<p class="gw-note">与父提交比较</p>');
+    }else if(panel==='compose'){title='提交已暂存改动';content=composer()}
+    else if(panel==='commitdemo'){title='提交预览';content=`<p class="gw-note">示例说明：${esc(gwDrafts[key])}。正式应用中将提交当前仓库的 ${count} 项已暂存改动。</p>`}
+    else if(panel==='more'){title='提交历史';content='<p class="gw-note">本图展示三条示例提交。</p>'+btn('返回提交图',to({panel:'graph'}))}
+    else return '';
+    return `<section class="gw-card ${right?'gw-right':''}" aria-label="${title}"><div class="gw-cardhead"><strong>${title}</strong>${btn('关闭',to(),'gw-close')}</div>${content}</section>`;
+  }
+  const groups=history?[['所选提交',historyFiles]]:[['已暂存',ids.filter(staged)],['未暂存',[0,1,2,3].filter(i=>!staged(i))],['未跟踪',[4].filter(i=>!staged(i))]];
+  const scopeName={HEAD:'当前检出',all:'全部分支',main:'main',feature:'feature/search',origin:'origin/main'}[scope];
+  return `<section class="gw-root ${compact?'gw-narrow':''}">
+    <div class="gw-top"><button type="button" class="gw-back" data-goto="project">← 返回项目</button>${btn('<small>仓库</small> fast-project <small>⌄</small>',to({panel:'repo'}),'gw-repo')}<span class="gw-branch"><small>当前检出</small> <b class="mono">main</b></span><div class="gw-tools">${compact?'':'<span class="gw-path mono">E:\\Code\\Personal\\fast-project</span>'}${btn('刷新',to({panel:'refreshed'}))}</div></div>
+    <div class="gw-nav"><div class="gw-tabs">${btn('改动',to({view:'main',file:1}),'gw-tab',`aria-pressed="${!history}"`)}${btn('历史',to({view:'history',file:historyFiles[0]}),'gw-tab',`aria-pressed="${history}"`)}</div>${history?`<div class="gw-navtools">${btn(`历史范围 · ${scopeName} ⌄`,to({panel:'scope'}))}${btn('提交图 ⌄',to({panel:'graph'}))}</div>`:''}</div>
+    ${panel==='refreshed'?'<div class="gw-flash" role="status">当前视图已刷新（示意）</div>':''}
+    <div class="gw-panes"><aside class="gw-side"><div class="gw-filehead"><strong>${history?'提交文件':'改动文件'}</strong><span>${history?historyFiles.length:ids.length} 个文件</span></div>
+    <div class="gw-list">${groups.filter(([,group])=>group.length).map(([name,group])=>`<div class="gw-layer"><span>${name}</span><span>${group.length}</span></div>${group.map(row).join('')}`).join('')}</div>
+    <div class="gw-composer">${history?`<strong>${current[1]}</strong><span class="muted mono">${current[0]}</span>${btn('提交详情 · 比较基准',to({panel:'summary'}))}`:compact?btn(`提交（${count} 项已暂存）⌄`,to({panel:'compose'}),'cmd primary'):composer()}</div></aside>
+    <section class="gw-reader"><div class="gw-readerhead"><h3 class="mono">${f[1]}/${f[0]}</h3><span>${history?'提交差异':preview?'未跟踪 · 文件预览':(staged(fi)?'已暂存':'未暂存')+' · 文件差异'}</span></div><div class="gw-readerbody" tabindex="0" aria-label="文件内容">${preview?f[2][0][2].map(s=>`<div class="gw-line">${esc(s.slice(1))||' '}</div>`).join(''):f[2].map(block).join('')}</div></section></div>${overlay()}</section>`;
+}
+/**
+ * 将提交图的上下键送给相邻提交，重绘后将键盘焦点恢复到该行；
+ * 单击或按 Enter 选择提交时仍按按钮的原始目标关闭图层并返回文件清单。
+ */
+function gwCommitKeys(event){
+  const current=event.target.closest?.('[data-gw-commit]');
+  if(!current||!['ArrowUp','ArrowDown'].includes(event.key))return;
+  const buttons=[...current.parentElement.querySelectorAll('[data-gw-commit]')];
+  const next=buttons[buttons.indexOf(current)+(event.key==='ArrowUp'?-1:1)];
+  event.preventDefault();
+  if(!next)return;
+  const narrow=current.closest('.gw-root').classList.contains('gw-narrow');
+  const index=next.dataset.gwCommit,original=next.dataset.state,parts=original.split('~');
+  parts[2]='graph';
+  next.dataset.state=parts.join('~');
+  next.click();
+  next.dataset.state=original;
+  requestAnimationFrame(()=>{
+    const selector=narrow?'.gw-root.gw-narrow':'.gw-root:not(.gw-narrow)';
+    const target=document.querySelector('#zoom-holder '+selector+' [data-gw-commit="'+index+'"]');
+    target?.focus({preventScroll:true});
+  });
+}
+if(typeof document!=='undefined')document.addEventListener('keydown',gwCommitKeys);
+</script>
+
+<style>
+.st-screen{height:100%;min-height:0;flex:1;display:flex;overflow:hidden;background:white;color:#23292b;font-size:18px;text-align:left}
+.st-screen *{box-sizing:border-box}
+.st-side{width:200px;flex:none;display:flex;flex-direction:column;padding:28px 16px;background:#f4f5f4;border-right:1px solid #cbd0d4}
+.st-side-title{font-size:29px;font-weight:700;margin:27px 12px 18px}
+.st-nav{display:grid;gap:6px}
+.st-navbtn,.st-back,.st-over,.st-text{font:inherit;color:inherit;background:transparent;border:0;cursor:pointer;text-align:left}
+.st-back{padding:7px 10px;color:#50595b;width:max-content;font-size:17px}
+.st-navbtn{padding:12px;border-left:3px solid transparent}
+.st-navbtn.st-on{background:#e5e9e9;border-left-color:#384041;font-weight:650}
+.st-content{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;padding:25px 30px 22px;gap:17px}
+.st-titlebar,.st-sectionhead,.st-toolshead,.st-editfoot,.st-between{display:flex;align-items:center;justify-content:space-between;gap:14px}
+.st-screen h1,.st-screen h2,.st-screen h3,.st-screen p{margin:0;color:inherit;line-height:1.3}
+.st-screen h1{font-size:32px;letter-spacing:-1px}
+.st-screen h2{font-size:22px;font-weight:660}
+.st-screen h3{font-size:19px;font-weight:650}
+.st-titlebar{min-height:54px}
+.st-defaults,.st-tool-list,.st-edit,.st-section{border:1px solid #cbd0d4;border-radius:4px;background:#fff;min-width:0}
+.st-defaults{display:grid;grid-template-columns:minmax(150px,1fr) repeat(2,minmax(170px,1fr));align-items:center;gap:24px;padding:18px 21px}
+.st-note{font-size:16px;font-weight:400;color:#576064;line-height:1.4}
+.st-pair{display:grid;gap:4px}
+.st-label{display:grid;gap:4px;font:inherit;font-size:16px;color:#464f52;min-width:0}
+.st-fields{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.st-input,.st-select{font:inherit;font-size:17px;font-weight:500;line-height:1.2;color:#23292b;min-width:0;width:100%;height:36px;padding:5px 9px;border:1px solid #b9c0c2;border-radius:3px;background:#fff}
+.st-inline,.st-commandset,.st-checkline{display:flex;align-items:center;gap:10px}
+.st-commandset{flex-wrap:wrap}
+.st-inline input{flex:1}
+.st-panegrid{flex:1;min-height:0;display:grid;grid-template-columns:minmax(325px,.72fr) minmax(470px,1fr);gap:16px;align-items:stretch}
+.st-tool-list{align-self:start}
+.st-toolshead,.st-sectionhead{padding:14px 17px;border-bottom:1px solid #cbd0d4;min-height:59px}
+.st-columnlabels,.st-toolrow{display:grid;grid-template-columns:minmax(100px,1fr) 43px 55px 58px;align-items:center;gap:9px;padding:0 15px}
+.st-columnlabels{height:35px;background:#f4f5f4;color:#586163;font-size:15px;text-align:center}
+.st-columnlabels span:first-child{text-align:left}
+.st-toolrow{min-height:74px;border-top:1px solid #dce0e0;position:relative}
+.st-toolrow.st-on,.st-sourcerow.st-on{background:#e5e9e9;box-shadow:inset 3px 0 #384041}
+.st-toolname{font:inherit;cursor:pointer;text-align:left;color:inherit;background:none;border:0;min-width:0;padding:4px 0}
+.st-toolname b,.st-toolname small{display:block}
+.st-toolname small{margin-top:4px;color:#576064;font-size:15px;font-weight:400}
+.st-over{height:33px;min-width:35px;display:inline-flex;align-items:center;justify-content:center;border:1px solid #cbd0d4;border-radius:3px;line-height:1;padding:0 6px}
+.st-star{font-size:25px;line-height:1;text-align:center;display:block;color:#394143}
+.st-switch{appearance:none;position:relative;display:inline-block;vertical-align:middle;cursor:pointer;width:34px!important;max-width:34px;height:20px;padding:0;margin:0 auto;border:1px solid #768082;border-radius:12px;background:#fff}
+.st-switch:after{content:"";display:block;width:12px;height:12px;margin:3px;background:#7b8588;border-radius:100%}
+.st-switch:checked{background:#50595c;border-color:#50595c}
+.st-switch:checked:after{background:#fff;transform:translateX(13px)}
+.st-switch:disabled{opacity:.55;cursor:default}
+.st-starbox{cursor:pointer;position:relative;display:block;justify-self:center;line-height:1}
+.st-starbox input{position:absolute;opacity:0;width:100%;height:100%;margin:0;cursor:pointer}
+.st-starbox span:before{content:"☆"}
+.st-starbox input:checked+span:before{content:"★"}
+.st-starbox:focus-within{outline:2px solid #3c4446}
+.st-edit{min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.st-editbody{min-height:0;overflow:auto;flex:1;padding:16px 19px;display:flex;flex-direction:column;gap:12px}
+.st-editfoot{padding:12px 18px;min-height:62px;border-top:1px solid #cbd0d4;background:#f6f7f6;justify-content:flex-end}
+.st-checkline{gap:18px;flex-wrap:wrap}
+.st-checkline label{display:inline-flex;align-items:center;gap:6px;font-size:16px}
+.st-checkline input{width:17px;height:17px;accent-color:#4d5556}
+.st-test{padding-top:11px;border-top:1px solid #dce0e0;display:grid;grid-template-columns:1fr auto;align-items:end;gap:10px}
+.st-subsections{display:grid;gap:18px;overflow:auto;min-height:0;align-content:start}
+.st-section{padding:18px 20px}
+.st-settingline{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:16px 0;border-bottom:1px solid #dce0e0}
+.st-settingline:last-child{border-bottom:none;padding-bottom:0}
+.st-settingline .st-switch{margin:0}
+.st-sourcegrid{grid-template-columns:minmax(315px,.66fr) minmax(490px,1fr)}
+.st-sourcerow{display:grid;grid-template-columns:1fr auto;gap:13px;padding:16px}
+.st-sourceactions{grid-column:1/-1;display:flex;align-items:center;gap:10px}
+.st-small{font-size:15px;color:#596164}
+.st-compact .st-content{padding:16px 25px 19px;gap:15px}
+.st-compact .st-topline{display:flex;align-items:center;justify-content:space-between;min-height:35px}
+.st-compact .st-titlebar{min-height:43px}
+.st-compact .st-defaults{grid-template-columns:.75fr 1fr 1fr;padding:14px 17px}
+.st-compact .st-panegrid{display:flex;flex-direction:column;overflow:auto}
+.st-compact .st-tool-list{width:100%}
+.st-compact .st-columnlabels,.st-compact .st-toolrow{grid-template-columns:minmax(130px,1fr) 76px 76px 118px 57px}
+.st-compact .st-columnlabels span,.st-compact .st-toolrow>.st-text{text-align:center}
+.st-compact .st-columnlabels span:first-child{text-align:left}
+.st-compact .st-toolrow{min-height:65px}
+.st-compact .st-edit{flex:1}
+.st-compact .st-sourceactions{grid-column:auto}
+.st-compact .st-section{padding:14px 18px}
+.st-dropdown{position:relative;display:inline-block;z-index:2}
+.st-dropdown[open]{z-index:8}
+.st-dropdown summary{cursor:pointer;list-style:none;white-space:nowrap}
+.st-dropdown summary::-webkit-details-marker{display:none}
+.st-pop{position:absolute;top:calc(100% + 4px);right:0;min-width:156px;padding:5px;background:#fff;border:1px solid #aeb6b8;box-shadow:0 5px 15px #171c211a;z-index:8}
+.st-pop button,.st-pop span{font:inherit;font-size:16px;display:block;width:100%;padding:8px 9px;color:inherit;border:0;background:transparent;text-align:left}
+.st-pop button:hover{background:#e5e9e9}
+.st-savehint{display:grid;gap:2px;margin-right:auto;color:#545d60;font-size:15px;line-height:1.35}
+.st-savehint b{color:#323a3c;font-weight:620}
+.st-screen .cmd{white-space:nowrap}
+</style>
+<script>
+/**
+ * 绘制设置窗口。两个尺寸共用示例配置，紧凑模式将草稿放进单栏编辑页。
+ * @param {boolean} compact 是否预览 1024 × 700 的紧凑布局。
+ * @param {string} state 当前设置分类、所选工具或表单。
+ * @returns {string} 供查看和切页的设置线框。
+ */
+function settingsView(compact, state) {
+  /** 三个设置分类及其在预览中的入口。 */
+  const sections = [['sources','项目来源'], ['main','打开方式'], ['general','通用与外观']];
+  /** 沿用应用预览的三个工具。每项依次为标识、名称、类别、程序、参数。 */
+  const tools = [
+    ['vscode','VSCode','编辑器','C:\\Apps\\VSCode\\Code.exe','{project_path}'],
+    ['cursor','Cursor','编辑器','','{project_path}'],
+    ['pwsh','PowerShell 7','终端','pwsh.exe','-NoExit']
+  ];
+  /** 根据界面状态找到分类，保持紧凑窗口的分类选择高亮。 */
+  const section = state.startsWith('source') ? 'sources' : state === 'general' ? 'general' : 'main';
+  /** 当前分类名称，用于标题和分类切换菜单。 */
+  const title = sections.find(item => item[0] === section)[1];
+  /** 新建工具沿用项目的初始值，其余工具来自示例资料。 */
+  const tool = state === 'tool-new' ? ['new','自定义工具','编辑器','','{project_path}'] : tools.find(item => state === 'tool-' + item[0]) || tools[0];
+  /** 紧凑模式在显式选中编辑后展开单栏表单。 */
+  const solo = compact && (state.startsWith('tool-') || (state.startsWith('source-') && state !== 'sources'));
+  /** 输出示意按钮，带有目标状态的按钮会切换示意图。 */
+  function button(label, target, style = '') {
+    return '<button type="button" class="cmd ' + style + '"' + (target ? ' data-state="' + target + '"' : '') + '>' + label + '</button>';
+  }
+  /** 输出带有中文名称和当前值的下拉控件。 */
+  function select(label, options) {
+    return '<label class="st-label">' + label + '<select class="st-select" aria-label="' + label + '">' + options.map(value => '<option>' + value + '</option>').join('') + '</select></label>';
+  }
+  /** 绘制草稿字段，值随本次预览交互暂存于浏览器控件。 */
+  function input(label, value) {
+    return '<label class="st-label">' + label + '<input class="st-input" value="' + value + '" /></label>';
+  }
+  /** 按照原页面的启用条件显示行级开关。 */
+  function toggle(label, on, disabled = false) {
+    return '<input type="checkbox" role="switch" aria-label="' + label + '" class="st-switch"' + (on ? ' checked' : '') + (disabled ? ' disabled' : '') + '>';
+  }
+  /** 展开菜单查看藏起的功能，菜单项可移动到对应示意页。 */
+  function menu(trigger, content, style = 'st-over') {
+    return '<details class="st-dropdown"><summary class="' + style + '">' + trigger + '</summary><div class="st-pop">' + content + '</div></details>';
+  }
+  /** 生成分类导航，可用于侧栏与紧凑菜单。 */
+  function nav() {
+    return sections.map(item => '<button class="st-navbtn ' + (section === item[0] ? 'st-on' : '') + '" data-state="' + item[0] + '">' + item[1] + '</button>').join('');
+  }
+  /** 保存与取消仅作用于同框中的来源或工具草稿。 */
+  function footer(target, saveLabel) {
+    return '<footer class="st-editfoot"><div class="st-savehint"><b>保存后生效</b><span>有未保存修改时，离开前会询问。</span></div>' + button('取消',target) + button(saveLabel,target,'primary') + '</footer>';
+  }
+  /** 工具清单的常用、启用与排序作用于单行，编辑单独打开草稿。 */
+  function toolList() {
+    return '<section class="st-tool-list"><header class="st-toolshead"><div class="st-pair"><h2>工具清单</h2><span class="st-small">常用、启用和排序立即生效</span></div>' + button('＋ 添加工具','tool-new') + '</header><div class="st-columnlabels"><span>工具名称</span><span>常用</span><span>启用</span>' + (compact ? '<span>配置</span>' : '') + '<span>更多</span></div>' +
+      tools.map(item => {
+        /** 示例中尚未给 Cursor 配置可执行程序。 */
+        const enabled = Boolean(item[3]);
+        return '<div class="st-toolrow ' + (!compact && tool[0] === item[0] ? 'st-on' : '') + '"><button class="st-toolname" data-state="tool-' + item[0] + '"><b>' + item[1] + '</b><small>' + (enabled ? item[2] : '未配置程序') + '</small></button><label class="st-starbox"><input type="checkbox" aria-label="常用 ' + item[1] + '"' + (enabled ? ' checked' : '') + '><span class="st-star"></span></label>' + toggle('启用 ' + item[1],enabled,!enabled) + (compact ? '<button class="st-text" data-state="tool-' + item[0] + '">编辑 ›</button>' : '') + menu('•••','<button data-state="tool-' + item[0] + '">编辑配置</button><span>上移</span><span>下移</span>') + '</div>';
+      }).join('') + '</section>';
+  }
+  /** 工具草稿将参数、目录、开关与测试操作收在同一编辑区内。 */
+  function toolForm() {
+    return '<section class="st-edit"><header class="st-sectionhead"><h2>' + (tool[0] === 'new' ? '添加工具' : '编辑工具 · ' + tool[1]) + '</h2>' + (tool[0] === 'new' ? '' : menu('•••','<span>删除工具配置</span>')) + '</header><div class="st-editbody"><div class="st-fields">' + input('显示名称',tool[1]) + select('类型',[tool[2], ...['编辑器','终端','其他程序'].filter(value => value !== tool[2])]) + '</div><div class="st-pair"><span class="st-label">程序路径</span><div class="st-inline"><input aria-label="程序路径" class="st-input" value="' + tool[3] + '"/>' + button('浏览…') + '</div></div><div class="st-pair"><span class="st-label">启动参数</span><div class="st-inline"><input aria-label="参数 1" class="st-input" value="' + tool[4] + '"/>' + button('移除') + button('＋ 参数') + '</div></div>' + input('工作目录','{project_path}') + '<p class="st-small">{project_path}　{project_name}　{project_alias}</p><div class="st-checkline"><label><input type="checkbox"' + (tool[3] ? ' checked' : '') + '>启用工具</label><label><input type="checkbox"' + (tool[3] ? ' checked' : '') + '>常用快捷打开</label></div><div class="st-test">' + select('测试项目 · 使用已保存的配置',['请选择项目','项目工作台','订单服务']) + '<button type="button" class="cmd" disabled>测试打开</button></div></div>' + footer('main','保存配置') + '</section>';
+  }
+  /** 全局默认工具在列表上方独立选择。 */
+  function toolsPage() {
+    if (solo) return toolForm();
+    return '<section class="st-defaults"><div class="st-pair"><h2>默认工具</h2><span class="st-note">选择后立即生效</span></div>' + select('默认编辑器',['VSCode','未设置']) + select('默认终端',['PowerShell 7','未设置']) + '</section><div class="st-panegrid">' + toolList() + (compact ? '' : toolForm()) + '</div>';
+  }
+  /** 来源列表保留快捷扫描和立即生效的启停入口。 */
+  function sourceList() {
+    return '<section class="st-tool-list"><header class="st-toolshead"><h2>来源目录</h2>' + button('＋ 添加目录','source-new') + '</header><div class="st-sourcerow ' + (!compact && state !== 'source-new' ? 'st-on' : '') + '"><button class="st-toolname" data-state="source-edit"><b>本地项目</b><small>E:\\Code</small><small>默认分组 · 未分组</small></button><label class="st-inline">' + toggle('启用本地项目来源',true) + '启用</label><div class="st-sourceactions">' + button('编辑规则','source-edit') + button('扫描') + menu('•••','<span>移除来源，保留项目</span>') + '</div></div></section>';
+  }
+  /** 来源草稿包括扫描规则及单独管理的忽略项。 */
+  function sourceForm() {
+    /** 忽略目录的示例提供恢复入口，恢复后展示下一次扫描的导入时机。 */
+    if (['source-ignored','source-ignored-restored','source-ignored-new'].includes(state)) {
+      /** 新来源尚无忽略记录，已有来源示例在点击恢复后回到空列表。 */
+      const empty = state !== 'source-ignored';
+      /** 返回上一级时还原新建状态或已恢复的忽略数量。 */
+      const back = state === 'source-ignored-new' ? 'source-new' : empty ? 'source-edit-restored' : 'source-edit';
+      return '<section class="st-edit"><header class="st-sectionhead"><h2>忽略的项目</h2>' + button('返回扫描规则',back) + '</header><div class="st-editbody">' + (empty ? '<p>没有忽略的项目。</p>' : '<div class="st-between"><span class="mono">E:\\Code\\archived-demo</span>' + button('恢复','source-ignored-restored') + '</div>') + '<p class="st-note">恢复后，目录会在下一次扫描时重新导入。</p></div></section>';
+    }
+    /** 新建时展示在系统选择器中已选择的示例路径。 */
+    const fresh = state === 'source-new';
+    return '<section class="st-edit"><header class="st-sectionhead"><h2>' + (fresh ? '添加目录' : '扫描规则 · 本地项目') + '</h2>' + (fresh ? '' : menu('•••','<span>移除来源及其独占项目记录</span>')) + '</header><div class="st-editbody"><div class="st-fields">' + input('来源名称',fresh ? '个人项目' : '本地项目') + select('默认分组',['未分组','工作项目','个人项目','开源项目']) + '</div>' + input('目录路径',fresh ? 'E:\\Code\\Personal' : 'E:\\Code') + select('扫描深度',['仅直接子目录','2 层目录','3 层目录','4 层目录','5 层目录']) + input('排除目录','.git, node_modules, target, dist, .venv') + '<div class="st-checkline"><label><input type="checkbox" checked>启用来源</label><label><input type="checkbox" checked>跳过隐藏目录</label></div><div class="st-between"><span>忽略的项目　' + (fresh || state === 'source-edit-restored' ? 0 : 1) + ' 个目录</span>' + button('管理',fresh ? 'source-ignored-new' : state === 'source-edit-restored' ? 'source-ignored-restored' : 'source-ignored') + '</div><div class="st-small">最近扫描 · 尚未扫描</div></div>' + footer('sources','保存规则') + '</section>';
+  }
+  /** 宽窗口将规则与来源并列；紧凑窗口从来源行进入编辑。 */
+  function sourcesPage() {
+    return solo ? sourceForm() : '<div class="st-panegrid st-sourcegrid">' + sourceList() + (compact ? '' : sourceForm()) + '</div>';
+  }
+  /** 通用设置按选项和独立动作排列，主题和启动行为均立即保存。 */
+  function generalPage() {
+    return '<div class="st-subsections"><section class="st-section"><h2>外观与启动</h2><div class="st-settingline"><div class="st-pair"><h3>外观主题</h3><span class="st-note">选择后立即生效</span></div><div class="st-checkline">' + ['浅色','深色','跟随系统'].map(theme => '<label><input name="theme-' + (compact ? 'small' : 'large') + '" type="radio"' + (theme === '跟随系统' ? ' checked' : '') + '>' + theme + '</label>').join('') + '</div></div><div class="st-settingline"><div class="st-pair"><h3>启动时后台刷新</h3><span class="st-note">先展示已保存的项目，再扫描已启用的来源。</span></div>' + toggle('启动时后台刷新',false) + '</div></section><section class="st-section"><h2>本地数据</h2><div class="st-settingline"><div class="st-pair"><h3>数据目录</h3><span class="st-note">%APPDATA%\\…　·　8 个项目 / 3 个分组 / 3 个工具</span></div>' + button('打开数据目录') + '</div><div class="st-settingline"><div class="st-pair"><h3>配置导入与导出</h3><span class="st-note">导入前查看数量，确认后备份并替换当前配置。</span></div><div class="st-commandset">' + button('导入配置') + button('导出配置') + '</div></div></section><p class="st-note">Fast Project　0.1.0</p></div>';
+  }
+  /** 每个分类的内容和窄窗口返回路径。 */
+  const surface = section === 'main' ? toolsPage() : section === 'sources' ? sourcesPage() : generalPage();
+  return '<div class="st-screen ' + (compact ? 'st-compact' : '') + '">' + (compact ? '' : '<aside class="st-side"><button class="st-back" data-goto="project">‹ 返回项目</button><div class="st-side-title">设置</div><nav class="st-nav">' + nav() + '</nav></aside>') + '<main class="st-content">' + (compact ? '<div class="st-topline"><button class="st-back" ' + (solo ? 'data-state="' + section + '"' : 'data-goto="project"') + '>' + (solo ? '‹ 返回' + (section === 'sources' ? '来源列表' : '工具清单') : '‹ 返回项目') + '</button>' + menu('设置分类 · ' + title + ' ▾',nav(),'cmd') + '</div>' : '') + (solo ? '' : '<header class="st-titlebar"><h1>' + title + '</h1></header>') + surface + '</main></div>';
+}
+</script>
+
+<style>
+/* 顶栏在所有页面保留项目分组入口、项目库和已打开的标签。 */
+.tw-chrome{height:58px;flex:none;display:flex;align-items:stretch;min-width:0;background:#dce0df;border-bottom:1px solid #a9b0af;color:#202728}
+.tw-chrome button,.tw-tree button,.tw-tabmenu summary,.tw-popup button{font:inherit;color:inherit;cursor:pointer}
+.tw-identity{width:230px;flex:none;display:flex;align-items:center;gap:7px;padding:0 8px 0 14px}
+.tw-brand{font-size:19px;font-weight:700;letter-spacing:-.5px;white-space:nowrap;flex:1}
+.tw-ico{width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;vertical-align:middle}
+.tw-tree-toggle,.tw-settings{border:1px solid transparent;border-radius:4px;background:transparent;display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:34px;padding:4px 7px}
+.tw-tree-toggle[aria-expanded=true],.tw-settings[aria-current=page]{border-color:#b0b7b5;background:#edf0ef}.tw-tree-toggle:hover,.tw-settings:hover,.tw-tabmenu summary:hover{background:#edf0ef}
+.tw-chrome .tw-tree-toggle,.tw-chrome .tw-settings{font-size:15px;white-space:nowrap}
+.tw-strip{flex:1;min-width:0;display:flex;align-items:flex-end;gap:3px;padding:5px 5px 0 0;overflow:auto hidden;scrollbar-width:thin;scrollbar-color:#9aa4a0 transparent}
+.tw-tab{flex:none;max-width:285px;min-width:118px;height:43px;position:relative;display:flex;align-items:center;padding:0 3px 0 7px;border:1px solid transparent;border-bottom:0;border-radius:7px 7px 0 0;background:#e7eae9;color:#47504f}
+.tw-tab.is-active{background:#fff;border-color:#a9b0af;color:#202728;box-shadow:0 2px 0 #fff}
+.tw-tab.is-active::before{content:"";position:absolute;left:7px;right:7px;top:0;height:2px;background:#414b48}
+.tw-tab:not(.is-active):hover{background:#f1f3f2}.tw-tab.tw-home{min-width:103px}
+.tw-tabname,.tw-tab-close{background:transparent;border:0;display:flex;align-items:center;justify-content:center}
+.tw-tab .tw-tabname{gap:8px;min-width:0;flex:1;align-self:stretch;text-align:left;padding:2px 7px 3px 5px;font-size:17px;font-weight:500}.tw-tab.is-active .tw-tabname{font-weight:650}
+.tw-tabtext,.tw-tree-name{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tw-tab .tw-tab-close{flex:0 0 29px;width:29px;height:29px;border-radius:4px;font-size:21px;line-height:1}.tw-tab-close:hover{background:#d7dcda}
+.tw-chrome-tools{flex:none;display:flex;align-items:center;gap:5px;padding:2px 11px 0 7px}
+.tw-tabmenu{position:relative;z-index:12}.tw-tabmenu summary{display:grid;place-items:center;width:31px;height:33px;border-radius:4px;list-style:none}
+.tw-tabmenu summary::-webkit-details-marker{display:none}
+.tw-popup{position:absolute;right:0;top:calc(100% + 5px);background:#fff;box-shadow:0 4px 16px #0002;border:1px solid #adb6b2;border-radius:4px;padding:6px;width:282px;max-height:405px;overflow:auto}
+.tw-popup button{display:flex;align-items:center;gap:8px;background:none;border:0;text-align:left;padding:8px;font-size:16px;width:100%;border-radius:3px}
+.tw-popup button[aria-current=page],.tw-popup button:hover{background:#e5e9e7}
+/* 桌面并列显示两级项目分组和内容，窄窗以抽屉呈现同一分组树。 */
+.tw-window{flex:1;min-height:0;min-width:0;display:flex;position:relative;background:#fff;overflow:hidden}
+.tw-tree{display:flex;flex-direction:column;flex:0 0 230px;width:230px;min-height:0;background:#f2f4f3;border-right:1px solid #b9c1bd;color:#353e3a;z-index:3}
+.tw-tree-title{display:flex;align-items:center;gap:9px;margin:0;padding:0 14px;height:55px;flex:none;font-size:18px;font-weight:680;border-bottom:1px solid #d4d9d6}
+.tw-tree-title .tw-hide{margin-left:auto;border:0;background:none;padding:3px 5px;border-radius:3px}.tw-tree-title .tw-hide:hover{background:#dce1de}
+.tw-tree-scroll{padding:9px 4px 16px 6px;overflow:auto;min-height:0;flex:1}
+.tw-tree-list,.tw-tree-nest{padding:0;margin:0;list-style:none}.tw-tree-nest{border-left:1px solid #c9d0cc;margin-left:12px;padding-left:4px}
+.tw-folder,.tw-leaf{width:100%;min-width:0;display:flex;gap:6px;align-items:center;min-height:35px;padding:4px 5px;border:0;background:transparent;border-radius:3px;text-align:left}
+.tw-tree .tw-folder{font-size:16px;font-weight:550;padding-right:11px}.tw-tree .tw-leaf{padding:6px 6px 6px 15px;font-size:16px}
+.tw-group-count{margin-left:auto;padding-left:6px;font-size:13px;font-variant-numeric:tabular-nums;font-weight:450;color:#58645e}
+.tw-leaf-copy{display:grid;min-width:0;gap:2px}.tw-leaf-path{font:13px/1.35 Consolas,"Microsoft YaHei UI",monospace;color:#59655f;overflow-wrap:anywhere}
+.tw-tree-nest{margin-bottom:4px}.tw-empty-group{padding:8px 12px;color:#627069;font-size:14px}.tw-custom-start{margin-top:9px;padding-top:8px;border-top:1px solid #d1d8d4}
+.tw-tree .tw-folder:hover,.tw-tree .tw-leaf:hover{background:#e5e9e7}.tw-tree .tw-leaf[aria-current=page]{background:#dce2de;color:#17221b;box-shadow:inset 2px 0 0 #39443d;font-weight:650}
+.tw-arrow{width:9px;flex:none;display:grid;place-content:center}.tw-arrow::after{content:"";border:solid currentColor;border-width:0 1.5px 1.5px 0;display:block;width:6px;height:6px;transform:rotate(-45deg)}
+.tw-folder[aria-expanded=true] .tw-arrow::after{transform:rotate(45deg) translateY(-1.5px)}
+.tw-leaf .tw-ico{width:15px;height:15px}.tw-folder .tw-ico{width:16px;height:16px}
+.tw-work{position:relative;flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.tw-work>.gw-root,.tw-work>.pj-frame,.tw-work>.st-screen{flex:1;min-width:0;min-height:0;height:100%}
+.tw-work .pj-rail{display:none}.tw-work .pj-head{height:70px}.tw-work .pj-inspector{width:294px}.tw-work .pj-pop .pj-inspector{width:auto}
+.tw-work .pj-row,.tw-work .pj-cols{grid-template-columns:22px 22px minmax(153px,.66fr) minmax(190px,1.2fr)}
+.tw-work .st-screen:not(.st-compact){flex-direction:column}
+.tw-work .st-screen:not(.st-compact) .st-side{border-right:0;border-bottom:1px solid #cbd0d4;width:100%;height:53px;flex:none;flex-direction:row;align-items:center;gap:13px;padding:0 22px;background:#f5f6f5}
+.tw-work .st-screen:not(.st-compact) .st-side>.st-back{display:none}
+.tw-work .st-screen:not(.st-compact) .st-side-title{margin:0 5px 0 0;font-size:19px}.tw-work .st-screen:not(.st-compact) .st-nav{height:100%;display:flex;gap:8px}
+.tw-work .st-screen:not(.st-compact) .st-navbtn{padding:0 12px;border:0;border-bottom:3px solid transparent}.tw-work .st-screen:not(.st-compact) .st-navbtn.st-on{border-bottom-color:#3b4740}
+.tw-scrim{position:absolute;inset:0;border:0;background:#19221d1c;z-index:4}
+.tw-window.is-small .tw-tree{position:absolute;inset:0 auto 0 0;width:267px;z-index:5;border-right:1px solid #919e96;box-shadow:4px 0 14px #1c241d1a}
+.tw-chrome.is-small{height:51px}.tw-chrome.is-small .tw-identity{width:auto;padding:0 8px;gap:5px}
+.tw-chrome.is-small .tw-brand{display:none}.tw-chrome.is-small .tw-tab{height:39px}.tw-chrome.is-small .tw-tab .tw-tabname{font-size:16px}
+.tw-window.is-small .pj-row,.tw-window.is-small .pj-cols{grid-template-columns:24px 26px minmax(0,1fr)}.tw-window.is-small .pj-head{height:58px}
+</style>
+<script>
+/** 绘制项目分组、收藏、最近访问、项目标签和设置入口的单色图标。 */
+function twIcon(name){
+  /** 图标采用同一笔宽和网格，颜色继承当前文字。 */
+  const paths={
+    folder:'<path d="M3 7.5V5a1.5 1.5 0 0 1 1.5-1.5h5L12 7h7.5A1.5 1.5 0 0 1 21 8.5v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    repo:'<path d="M5 5a2 2 0 0 1 2-2h12v17H7a2 2 0 0 1-2-2zm0 12a2 2 0 0 1 2-2h12M9 4v6l2-1.5 2 1.5V4"/>',
+    library:'<rect x="3.5" y="4" width="6" height="16" rx="1"/><path d="m13 5 5-1.1 3.2 15.7-5 1.1zM6 8h1M6 16h1"/>',
+    tree:'<rect x="2.5" y="4" width="19" height="16" rx="2"/><path d="M9 4v16M5 8h1M5 11h1"/>',
+    star:'<path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.3-5.7-3-5.7 3 1.1-6.3-4.6-4.5 6.4-.9z"/>',
+    clock:'<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>',
+    options:'<path d="m6 9 6 6 6-6"/>',
+    settings:'<path d="M4 6h5m5 0h6M4 12h1m5 0h10M4 18h9m5 0h2"/><circle cx="11.5" cy="6" r="2.5"/><circle cx="7.5" cy="12" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/>'
+  };
+  return '<svg class="tw-ico" viewBox="0 0 24 24" aria-hidden="true">'+paths[name]+'</svg>';
+}
+/** 对路径、项目名称和无障碍标签作 HTML 转义。 */
+function twSafe(text){
+  return String(text).replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[s]));
+}
+/** 返回同级的项目集合，每个集合的成员复用原项目索引，最近访问按时间倒序排列。 */
+function twBuildTree(records){
+  /** 所有索引来自原始清单，各个集合只筛选成员，不复制项目状态。 */
+  const all=records.map((record,index)=>index);
+  /** 示例已配置的自定义分组即使为空也保留；兼容记录中出现的新分组。 */
+  const groupNames=new Set(['工作项目','个人项目','开源项目']);
+  for(const record of records){
+    if(record.group && record.group!=='未分组')groupNames.add(record.group);
+  }
+  return [
+    {key:'all',name:'全部项目',icon:'library',members:all},
+    {key:'favorites',name:'收藏',icon:'star',members:all.filter(index=>records[index].favorite)},
+    {key:'recent',name:'最近',icon:'clock',members:all.filter(index=>records[index].lastOpened>0).sort((a,b)=>records[b].lastOpened-records[a].lastOpened)},
+    ...Array.from(groupNames,name=>({key:'group:'+name,name,icon:'folder',members:all.filter(index=>records[index].group===name)})),
+    {key:'ungrouped',name:'未分组',icon:'folder',members:all.filter(index=>!records[index].group||records[index].group==='未分组')}
+  ];
+}
+/** 在给定项目集合中寻找能区分同名项的最短父目录后缀，唯一名称无需附加路径。 */
+function twParentHint(index,records,indices){
+  const current=records[index],others=indices.filter(i=>i!==index).map(i=>records[i]).filter(item=>item.name.toLowerCase()===current.name.toLowerCase());
+  if(!others.length)return '';
+  /** 取父路径末尾目录并保留盘符，必要时可以比较完整父路径。 */
+  const parentParts=path=>path.split(/[\\/]/).filter(Boolean).slice(0,-1);
+  const own=parentParts(current.path);
+  let length=1;
+  while(length<own.length&&others.some(item=>parentParts(item.path).slice(-length).join('\\').toLowerCase()===own.slice(-length).join('\\').toLowerCase()))length++;
+  return own.slice(-length).join('\\');
+}
+/** 只在同时打开的标签里出现重名时，为标签补上父目录。 */
+function twTabLabel(index,records,tabs){
+  const parent=twParentHint(index,records,tabs);
+  return records[index].name+(parent?' · '+parent:'');
+}
+/**
+ * 在项目库、Git 和设置之间共享浏览器式标签栏和两级项目分组。
+ * @param {object} options 画布尺寸、当前页面、标签索引、活动项目、树状态、项目资料和正文。
+ * @returns {string} 可置于 .wf 画布内的完整窗口内容。
+ */
+function renderTabShell({size,page,tabs,active,treeOpen,expanded,records,body}){
+  const small=size==='small',treeStatus=String(Boolean(treeOpen));
+  /** 树中同名项目总是显示父目录，包括它在不同集合中的每一次出现。 */
+  const indices=records.map((record,index)=>index);
+  const hints=indices.map(index=>twParentHint(index,records,indices));
+  /** 各分组直接包含项目，项目按钮绑定稳定索引以复用同一个标签。 */
+  function projectLeaf(index){
+    const record=records[index],parent=hints[index];
+    const hint=parent?'<small class="tw-leaf-path">'+twSafe(parent)+'</small>':'';
+    const current=page==='git'&&active===index?' aria-current="page"':'';
+    return '<li><button class="tw-leaf" data-tree-project="'+index+'" title="'+twSafe(record.path)+'" aria-label="打开项目 '+twSafe(record.path)+'"'+current+'>'+twIcon('repo')+'<span class="tw-leaf-copy"><span class="tw-tree-name">'+twSafe(record.name)+'</span>'+hint+'</span></button></li>';
+  }
+  /** 绘制一个可独立展开的一级分类，并显式显示空组与数量。 */
+  function groupRow(group,position){
+    const isOpen=expanded.has(group.key),name=twSafe(group.name);
+    const action='<button class="tw-folder" data-tree-folder="'+twSafe(group.key)+'" aria-expanded="'+isOpen+'" aria-label="'+(isOpen?'收起':'展开')+name+'，'+group.members.length+' 个项目"><span class="tw-arrow"></span>'+twIcon(group.icon)+'<span class="tw-tree-name">'+name+'</span><span class="tw-group-count">'+group.members.length+'</span></button>';
+    const children=isOpen?'<ul class="tw-tree-nest">'+(group.members.map(projectLeaf).join('')||'<li class="tw-empty-group">暂无项目</li>')+'</ul>':'';
+    return '<li'+(position===3?' class="tw-custom-start"':'')+'>'+action+children+'</li>';
+  }
+  /** 固定项目库入口与可关闭项目使用同一条标签栏。 */
+  const home='<div class="tw-tab tw-home'+(page==='project'?' is-active':'')+'"><button class="tw-tabname" data-home'+(page==='project'?' aria-current="page"':'')+'>'+twIcon('library')+'项目库</button></div>';
+  const projectTabs=tabs.map(index=>{
+    const current=page==='git'&&active===index,label=twSafe(twTabLabel(index,records,tabs));
+    return '<div class="tw-tab'+(current?' is-active':'')+'"><button class="tw-tabname" data-tab-select="'+index+'" title="'+twSafe(records[index].path)+'"'+(current?' aria-current="page"':'')+'>'+twIcon('repo')+'<span class="tw-tabtext">'+label+'</span></button><button class="tw-tab-close" data-tab-close="'+index+'" aria-label="关闭标签 '+label+'" title="关闭标签">×</button></div>';
+  }).join('');
+  /** 全部标签菜单提供横向溢出时的快速切换入口。 */
+  const menu='<details class="tw-tabmenu"><summary title="已打开的标签" aria-label="已打开的标签">'+twIcon('options')+'</summary><div class="tw-popup"><button data-home>'+twIcon('library')+'项目库</button>'+tabs.map(index=>'<button data-tab-select="'+index+'"'+(page==='git'&&active===index?' aria-current="page"':'')+'>'+twIcon('repo')+twSafe(twTabLabel(index,records,tabs))+'</button>').join('')+'</div></details>';
+  const tree='<aside class="tw-tree"><h2 class="tw-tree-title">'+twIcon('library')+'项目分组'+(small?'<button class="tw-hide" data-tree-toggle title="收起项目分组" aria-label="收起项目分组">×</button>':'')+'</h2><nav class="tw-tree-scroll" data-tree-scroll aria-label="按分组打开项目"><ul class="tw-tree-list">'+twBuildTree(records).map(groupRow).join('')+'</ul></nav></aside>';
+  return '<header class="tw-chrome'+(small?' is-small':'')+'"><div class="tw-identity"><span class="tw-brand">Fast Project</span><button class="tw-tree-toggle" data-tree-toggle aria-expanded="'+treeStatus+'" title="'+(treeOpen?'收起':'展开')+'项目分组">'+twIcon('tree')+'项目分组</button></div><nav class="tw-strip" data-tabs-scroll aria-label="工作台标签页">'+home+projectTabs+'</nav><div class="tw-chrome-tools">'+menu+'<button class="tw-settings" data-settings'+(page==='settings'?' aria-current="page"':'')+'>'+twIcon('settings')+'设置</button></div></header><div class="tw-window'+(small?' is-small':'')+'">'+(small&&treeOpen?'<button class="tw-scrim" aria-label="收起项目分组" data-tree-toggle></button>':'')+(treeOpen?tree:'')+'<div class="tw-work">'+body+'</div></div>';
+}
+</script>
+
+<style>
+/* 项目标签共用一条仓库工具栏。提交与文件在左栏浏览，代码独立滚动。 */
+.gt-work.gw-root{height:100%;width:100%;min-width:0;min-height:0;flex:1}
+.gt-work .gw-top{padding:0 18px;height:70px;gap:15px;min-width:0;background:#f8f9f7}
+.gt-work .gw-repo{gap:10px;min-width:0;max-width:41%;padding:0 5px 0 0}
+.gt-repository-text{display:grid;justify-items:start;min-width:0;text-align:left;gap:2px}
+.gt-repository-text small,.gt-work .gw-branch small{font-size:13px;line-height:1.25;color:#56605e}
+.gt-repository-text strong{max-width:100%;font:650 22px/1.2 "Segoe UI","Microsoft YaHei UI",sans-serif;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gt-work .gw-branch{display:grid;align-content:center;gap:2px;padding-left:15px;line-height:1.25}.gt-work .gw-branch b{font-size:18px}
+.gt-work .gw-tools{gap:7px;flex:none}.gt-work .gt-tool{font-size:16px;min-height:33px}
+.gt-work .gw-panes{grid-template-columns:290px minmax(0,1fr)}.gt-work .gw-side{background:#fcfcfa}
+.gt-work .gw-tabs{height:49px;flex:none;gap:0;align-self:stretch;border-bottom:1px solid #bfc7c6}
+.gt-work .gw-tab{width:50%;padding:2px 5px;font-size:18px;color:#515b59}
+.gt-work .gw-tab[aria-pressed=true]{background:#edf0ec;color:#222c29;border-bottom:3px solid #343d38}
+.gt-work .gw-filehead{min-height:45px;padding:0 14px}.gt-work .gw-filehead strong{font-size:17px}.gt-work .gw-filehead span{font-size:14px}
+.gt-work .gw-filerow{padding-right:8px;min-height:45px}.gt-work .gw-pick{padding:5px 2px 5px 9px;gap:8px}
+.gt-work .gw-filename b{font-size:16px}.gt-work .gw-filename small{font-size:13px}.gt-work .gw-layer{padding:13px 14px 4px;font-size:14px}
+.gt-work .gw-readerhead{min-height:49px;padding:8px 18px}.gt-work .gw-readerhead h3{font-size:19px}
+.gt-work .gw-readerhead span{font-size:14px}.gt-work .gw-readerbody{font-size:16px;line-height:1.65;padding-top:6px}
+.gt-work .gw-line,.gt-work .gw-hunk{padding-inline:18px}.gt-work .gw-composer{padding:12px}
+.gt-history-range{display:flex;align-items:center;padding:5px 10px;border-bottom:1px solid #cbd0d4}
+.gt-history-range .cmd{width:100%;min-height:29px!important;font-size:14px!important;justify-content:space-between!important}
+.gt-history-list{flex:0 1 auto;max-height:36%;min-height:60px;overflow:auto;border-bottom:1px solid #b9c1bc;background:white}
+.gt-history-list .gw-cardrow{padding:5px 9px;gap:4px;font-size:15px}
+.gt-history-list .gw-cardrow>span{min-width:0}.gt-history-list b,.gt-history-list small{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.gt-history-list .gw-cardrow small{font-size:12px}.gt-history-list .gw-graph{width:24px;height:34px}.gt-history-list .cmd{font-size:13px;padding:3px 9px;min-height:25px}
+.gt-work .gw-card,.gt-work .gw-card.gw-right{top:66px;max-width:calc(100% - 32px);max-height:calc(100% - 84px)}.gt-work .gw-card.gw-right{right:16px}
+.gt-work.gw-narrow .gw-top{height:59px;padding-inline:13px}.gt-work.gw-narrow .gw-panes{grid-template-columns:248px minmax(0,1fr)}
+.gt-work.gw-narrow .gw-tab{font-size:17px}.gt-work.gw-narrow .gt-tool{font-size:15px}.gt-work.gw-narrow .gw-card,.gt-work.gw-narrow .gw-card.gw-right{top:55px}
+.gt-empty{display:grid;justify-items:center;align-content:center;text-align:center;padding:24px;gap:8px;color:#56605e;flex:1;background:#fff}
+.gt-empty h3,.gt-empty p{margin:0}.gt-empty p{font-size:15px}.gt-empty code{font-size:14px;overflow-wrap:anywhere}
+</style>
+<script>
+/** 演示订单仓库的补丁与提交。文件索引、暂存集合、比较父提交沿用原 Git 阅读器。 */
+const orderGitFixture={
+  files:[
+    ['Order.ts','src/domain',[[7,7,[' export interface Order {','   id: string','+  currency: string','   total: number',' }']]]],
+    ['calculateTotal.ts','src/pricing',[[13,13,[' export function calculateTotal(lines: OrderLine[]) {','-  return lines.reduce((sum, line) => sum + line.price, 0)','+  return lines.reduce((sum, line) => {','+    const subtotal = line.price * line.quantity','+    return sum + subtotal','+  }, 0)',' }']],[28,31,[' export function displayAmount(value: number) {','-  return String(value)','+  return value.toFixed(2)',' }']]]],
+    ['orders.ts','src/routes',[[23,23,['   const total = calculateTotal(order.lines)','-  return { total }','+  return { currency: order.currency, total }']]]],
+    ['pricing.spec.ts','tests',[[4,4,[" describe('订单合计', () => {","+  it('按数量累计行金额', () => {","+    expect(calculateTotal([{ price: 20, quantity: 3 }])).toBe(60)",'+  })',' })']]]],
+    ['pricing.md','docs',[[0,1,['+# 订单计价','+','+订单合计按单价与商品数量计算。']]]]
+  ],
+  commits:[
+    ['e552c91b','合并订单计价修正','林青','12-11 09:48','HEAD · main',[1,2,3]],
+    ['a70f1353','按数量计算订单合计','程云','12-11 09:17','feature/pricing',[1,0]],
+    ['b624fe39','覆盖多件商品计价','林青','12-10 18:05','',[3]]
+  ],
+  topic:'feature/pricing'
+};
+/** 其他演示仓库使用与当前项目名关联的文档型改动。 */
+function docsGitFixture(record){
+  return {
+    files:[
+      ['metadata.json','docs',[[2,2,[' {','+  "language": "zh-CN"',' }']]]],
+      ['overview.md','docs',[[1,1,[' # '+record.name,' ','-项目简介','+项目说明','+','+本页列出本地开发与构建步骤。']]]],
+      ['index.md','docs',[[4,4,[' ## 目录','+','+- [项目说明](overview.md)']]]],
+      ['changelog.md','docs',[[1,1,[' # 变更记录','+','+- 补充本地开发文档。']]]],
+      ['quickstart.md','docs',[[0,1,['+# 快速开始','+','+阅读项目说明，准备本地开发环境。']]]]
+    ],
+    commits:[
+      ['8e164db2','合并文档更新','程云','12-10 15:29','HEAD · main',[1,2,3]],
+      ['be742d0a','完善 '+record.name+' 的项目说明','林青','12-10 11:20','feature/docs',[1,0]],
+      ['cd9a8e33','记录文档变更','程云','12-09 14:07','',[3]]
+    ],
+    topic:'feature/docs'
+  };
+}
+/** 复用 Git 视图的状态、补丁和操作按钮，先在离线 DOM 中排版。 */
+function gitTabElements(compact,state,fixture){
+  const template=document.createElement('template');
+  template.innerHTML=gitView(compact,state,fixture).trim();
+  return template.content.firstElementChild;
+}
+/**
+ * 生成项目标签内的仓库工作台。项目标识、路径、文件状态与提交草稿由外部标签管理器提供。
+ * @param {boolean} compact 是否使用最小窗口。
+ * @param {string} state 项目保存的 Git 阅读状态。
+ * @param {{name:string,path:string,available?:boolean}} record 项目名称、完整路径与可用状态。
+ * @param {number} id 项目的稳定标识。
+ * @returns {string} 已排版的仓库工作台，不含标签条与目录树。
+ */
+function projectGitView(compact,state,record,id){
+  const fixture=record.name==='order-service'?orderGitFixture:record.name==='fast-project'?null:docsGitFixture(record);
+  const root=gitTabElements(compact,state,fixture);
+  root.classList.add('gt-work');
+  root.dataset.projectId=String(id);
+  const parts=(state||'main').split('~');
+  const history=parts[0]==='history';
+  const repo=root.querySelector('.gw-repo');
+  const side=root.querySelector('.gw-side');
+  const top=root.querySelector('.gw-top');
+  const unavailable=record.available===false||!record.path||record.name==='legacy-tools';
+  root.querySelector('.gw-back').remove();
+  repo.innerHTML='<span class="gt-repository-text"><small>当前仓库</small><strong></strong></span><small aria-hidden="true">⌄</small>';
+  repo.querySelector('strong').textContent=record.name;
+  repo.title=record.path;
+  repo.setAttribute('aria-label','仓库信息：'+record.name);
+  const path=root.querySelector('.gw-codepath');
+  if(path){path.textContent=record.path;path.previousElementSibling.textContent=record.name;}
+  const toolbar=root.querySelector('.gw-tools');
+  toolbar.querySelector('.gw-path')?.remove();
+  toolbar.querySelector('button').classList.add('gt-tool');
+  toolbar.insertAdjacentHTML('afterbegin','<button type="button" class="cmd gt-tool" data-repo-tool="editor">编辑器</button><button type="button" class="cmd gt-tool" data-repo-tool="terminal">终端</button><button type="button" class="cmd gt-tool" data-repo-tool="more" aria-label="更多打开方式">更多 ▾</button>');
+  if(unavailable){
+    root.querySelector('.gw-branch').remove();
+    toolbar.querySelectorAll('[data-repo-tool]').forEach(button=>button.disabled=true);
+    root.querySelector('.gw-nav').remove();root.querySelector('.gw-panes').remove();
+    const empty=document.createElement('section');empty.className='gt-empty';
+    empty.innerHTML='<h3>无法读取项目目录</h3><code></code><p>返回项目库后，可在项目操作中修正路径。</p><button class="cmd" data-goto="project">返回项目库</button>';
+    empty.querySelector('code').textContent=record.path;top.after(empty);
+    return root.outerHTML;
+  }
+  const nav=root.querySelector('.gw-nav');
+  const tabs=nav.querySelector('.gw-tabs');
+  side.prepend(tabs);
+  if(history){
+    // 提交图置于文件列上方，上下键切换时仍保留可见的文件清单与差异。
+    const graphState=['history',parts[1]||'1','graph',parts[3]||'1',parts[4]||'0',parts[5]||'HEAD',parts[6]||'1',parts[7]||'0'].join('~');
+    const graph=parts[2]==='graph'?root.querySelector('.gw-card'):gitTabElements(compact,graphState,fixture).querySelector('.gw-card');
+    const commits=document.createElement('div');commits.className='gt-history-list';commits.setAttribute('aria-label','提交图与历史列表');
+    commits.append(...graph.querySelectorAll('[data-gw-commit],button.cmd.plain'));
+    graph.remove();
+    const range=document.createElement('div');range.className='gt-history-range';
+    range.append(nav.querySelector('.gw-navtools button'));
+    tabs.after(range,commits);
+    if(fixture){
+      // 筛选枚举由所有仓库共用，标签和父提交哈希显示当前仓库的数据。
+      for(const button of root.querySelectorAll('.gt-history-range button,.gw-cardrow')){
+        if(!button.querySelector('*')&&button.textContent.includes('feature/search'))button.textContent=button.textContent.replace('feature/search',fixture.topic);
+        if(button.textContent.startsWith('父提交 1'))button.textContent='父提交 1 · '+fixture.commits[2][0];
+        if(button.textContent.startsWith('父提交 2'))button.textContent='父提交 2 · '+fixture.commits[1][0];
+      }
+    }
+  }
+  nav.remove();
+  if(!history&&record.name==='design-kit'){
+    // 干净仓库仍能直接进入提交历史。
+    side.querySelector('.gw-filehead span').textContent='0 个文件';
+    side.querySelector('.gw-list').replaceChildren();side.querySelector('.gw-composer').remove();
+    root.querySelector('.gw-reader').innerHTML='<div class="gt-empty"><h3>工作区干净</h3><p>当前项目没有文件改动，可在「历史」查看已提交的文件。</p></div>';
+  }
+  return root.outerHTML;
+}
+</script>
+
+</head>
+<body>
+<main class="board">
+  <header class="mast"><span class="mark" aria-hidden="true"></span><span class="wordmark">Fast Project</span><span class="sep">/</span><h1>桌面布局线框</h1><button class="meta keybtn" data-workbench>试用多项目标签 ↗</button></header>
+  <div class="grid-scroll"><div class="grid" id="sheets"></div></div>
+  <footer class="endnote"><span>窗口按标注尺寸排版，项目、文件与配置均为示例。</span><span>展开分组，点项目打开标签，点 × 关闭。</span></footer>
+</main>
+<dialog class="viewer" id="viewer" aria-label="单图查看"><header class="viewer-bar">
+  <button type="button" class="zoom-close" id="close-view">← 三图对照</button><strong id="viewer-title"></strong>
+  <div class="viewer-lane viewer-size"><button class="size-btn" data-size="large">1440 × 900</button><button class="size-btn" data-size="small">1024 × 700</button></div>
+  <button class="keybtn" id="scale-view">原尺寸</button><button class="keybtn" id="key-view" aria-expanded="false">快捷键</button>
+</header><aside class="notes" id="keys" hidden><h3>现有快捷键与手势</h3><dl><dt>Ctrl + K</dt><dd>返回项目搜索。弹窗打开时优先处理弹窗，离开设置草稿时确认。</dd><dt>↑ / ↓</dt><dd>在项目列表移到上、下一个项目；在历史提交列表移到上、下一条提交。</dd><dt>Enter / 双击</dt><dd>用默认编辑器打开当前项目。</dd><dt>Enter / Esc</dt><dd>编辑别名时保存或取消；离开别名输入框也会保存。</dd><dt>Ctrl + Enter</dt><dd>在项目说明输入框内保存项目资料。</dd><dt>右键项目</dt><dd>打开该项目的完整操作菜单。</dd></dl></aside><div class="workspace" id="workspace"><div class="zoom-holder" id="zoom-holder"></div></div></dialog>
+<script>
+/** 评审板显示的三个页面、预设状态，以及窄窗操作的准确入口。 */
+const plates = {
+  project:{title:'项目库',choice:'左栏展开分类就能选项目，点项目直接打开标签。',tabs:[['main','项目列表'],['p0~more','更多操作']],fold:'点顶栏「项目分组」可展开全部项目、收藏、最近或自定义分组。项目标签常驻。',render:projectView},
+  git:{title:'项目标签页',choice:'每个仓库独占一个标签，切回来接着读原来的文件。',tabs:[['main','改动'],['history','历史']],fold:'项目分组收进顶栏，文件清单和 diff 仍并排。提交说明从文件列底部的「提交」展开。',render:projectGitView},
+  settings:{title:'设置',choice:'开关和默认工具即时生效，保存按钮只属于当前表单。',tabs:[['main','打开方式'],['sources','项目来源'],['general','通用与外观']],fold:'从「设置分类」切换页面。点「编辑」进入单栏表单，顶部项目标签仍可切回仓库。',render:settingsView}
+};
+/** 各状态彼此独立，退出单图或从 Git 返回时保留所在项目。 */
+const selectedStates={project:'main',git:'main',settings:'main'};
+/** 标注尺寸对应真实渲染宽高；只在画布外层等比缩放。 */
+const dimensions={large:[1440,900],small:[1024,700]};
+/** 当前放大页面、尺寸和示例交互状态。 */
+const viewing={id:'project',size:'large',raw:false,states:{...selectedStates},scrolls:{},query:'',session:null};
+/** 新会话从尚未打开项目开始。三图对照使用独立的示例会话呈现已打开项目的布局。 */
+function newTabSession(withExamples=false){
+  return {
+    tabs:withExamples?[0,2]:[],active:0,projects:new Map(),treeOpen:{large:true,small:!withExamples},
+    expanded:new Set(withExamples?['group:工作项目','group:个人项目']:[]),
+    records:tabRecords.map(project=>({...project})),
+    treeScroll:0, tabScroll:0, toolMenu:null
+  };
+}
+/** 为每个项目单独记录 Git 视图、草稿和各阅读区域的位置。 */
+function projectTab(session,id){
+  if(!session.projects.has(id))session.projects.set(id,{state:'main',draft:'',scroll:new Map()});
+  return session.projects.get(id);
+}
+/** 当前示意表单有编辑时，离开该设置前沿用正式页面的草稿确认。 */
+let settingsEdited=false;
+/** 三图面板、弹层及缩放所需节点。 */
+const sheets=document.getElementById('sheets'),viewer=document.getElementById('viewer'),holder=document.getElementById('zoom-holder'),workspace=document.getElementById('workspace');
+/** 标注窗口外框，实际控件由每页的独立布局函数生成。 */
+function frame(id,size,state,session=newTabSession()){
+  const [width,height]=dimensions[size],compact=size==='small',record=session.records[session.active];
+  let body;
+  if(id==='git'){
+    const context=projectTab(session,session.active);
+    gwDrafts[size]=context.draft;
+    body=projectGitView(compact,state,record,session.active);
+    if(session.toolMenu)body+=repoToolPanel(session.toolMenu,record);
+  }else if(id==='start'){
+    body='<section class="gt-empty" aria-label="尚未打开项目"><h3>从左侧选择项目</h3><p>展开一个分组，点击下面的项目名称，即可在顶部打开标签页。</p><button type="button" class="cmd" data-home>查看项目库</button></section>';
+  }else body=plates[id].render(compact,state,session.records);
+  const shell=renderTabShell({size,page:id,tabs:session.tabs,active:session.active,treeOpen:session.treeOpen[size],expanded:session.expanded,records:session.records,body});
+  return '<div class="wf stage" style="width:'+width+'px;height:'+height+'px">'+shell+'</div>';
+}
+/** 项目工具位于仓库页内；线框展示目标项目，实际启动与路径管理留给桌面应用。 */
+function repoToolPanel(action,record){
+  const name=projectWireEscape(record.name),path=projectWireEscape(record.path);
+  const title={editor:'用默认编辑器打开',terminal:'在终端中打开',more:'项目操作'}[action]||'项目操作';
+  const tools=action==='more'?'<button class="cmd" data-tab-project-info>资料、默认工具与更多操作</button>':'<p>'+(action==='editor'?'VSCode':'PowerShell 7')+'　·　'+name+'</p>';
+  return '<section class="tab-tool-panel" role="dialog" aria-label="'+title+'"><header><strong>'+title+'</strong><button class="cmd plain" data-repo-tool="dismiss">关闭</button></header><p class="mono">'+path+'</p>'+tools+'</section>';
+}
+/** 为每个窗口提供可聚焦的放大入口；缩略图中的控件不进入标签导航。 */
+function figure(id,size){
+  const [width,height]=dimensions[size],label=(size==='large'?'默认窗口':'紧凑窗口');
+  return '<figure><figcaption class="preview-label"><span>'+label+'　<span class="measure">'+width+' × '+height+'</span></span><button class="expand" data-open="'+id+'" data-size="'+size+'">放大 ↗</button></figcaption><div class="plate '+size+'" data-plate="'+id+'" data-size="'+size+'"></div></figure>';
+}
+/** 绘制固定顺序的三列，每列只陈述一项布局取舍。 */
+function drawBoard(){
+  sheets.innerHTML=Object.entries(plates).map(([id,p])=>'<article class="sheet"><header class="sheet-head"><div class="sheet-title"><h2>'+p.title+'</h2></div><p>'+p.choice+'</p></header><nav class="scene-tabs" aria-label="'+p.title+'示图">'+p.tabs.map(([s,name])=>'<button class="scene-tab" data-preset="'+id+'" data-value="'+s+'">'+name+'</button>').join('')+'</nav>'+figure(id,'large')+figure(id,'small')+'<div class="remap"><b>窄窗入口</b><span>'+p.fold+'</span></div></article>').join('');
+  Object.keys(plates).forEach(updateBoard);
+}
+/** 单个页面在两个缩略窗口同步切换状态。 */
+function updateBoard(id){
+  const state=selectedStates[id];
+  document.querySelectorAll('[data-preset="'+id+'"]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.value===state));
+  document.querySelectorAll('[data-plate="'+id+'"]').forEach(el=>{
+    const size=el.dataset.size;
+    const preview=newTabSession(true);
+    if(id==='project'&&size==='small'&&state==='main')preview.treeOpen.small=true;
+    el.innerHTML=frame(id,size,state,preview)+'<button class="cover" data-open="'+id+'" data-size="'+size+'" aria-label="放大'+plates[id].title+' '+dimensions[size].join(' × ')+'"></button>';
+    el.querySelector('.wf').inert=true;
+    fitPlate(el);
+  });
+}
+/** 将缩略画布渲染到容器内，保留所有列宽、行高和换行。 */
+function fitPlate(el){const stage=el.querySelector('.stage');if(stage)stage.style.transform='scale('+Math.min(el.clientWidth/dimensions[el.dataset.size][0],el.clientHeight/dimensions[el.dataset.size][1])+')';}
+/** 放大后的适应窗口模式同时考虑纵横尺寸，原尺寸模式可双向滚动。 */
+function resizeViewer(){
+  if(!viewer.open)return;
+  const [w,h]=dimensions[viewing.size];
+  const k=viewing.raw?1:Math.min((workspace.clientWidth-34)/w,(workspace.clientHeight-26)/h,1);
+  workspace.classList.toggle('raw',viewing.raw);
+  holder.style.width=(w*k+2)+'px';holder.style.height=(h*k+2)+'px';
+  const stage=holder.querySelector('.stage');if(stage)stage.style.transform='scale('+k+')';
+}
+/** 相同仓库的改动、历史和不同文件分别记住滚动位置。 */
+function gitScrollKeys(state){
+  const [view,file,panel,mask,commit,scope,parent]=state.split('~');
+  const listKey=[view,commit||'0',scope||'HEAD',parent||'1'].join('/');
+  return [['.gw-list',listKey+'/files'],['.gw-readerbody',listKey+'/diff/'+(file||'1')]];
+}
+/** 切页、重绘或切换窗口尺寸前，保存当前仓库与公共导航的位置。 */
+function keepScroll(){
+  const session=viewing.session;
+  if(!session)return;
+  const tree=holder.querySelector('[data-tree-scroll]'),tabs=holder.querySelector('[data-tabs-scroll]');
+  if(tree)session.treeScroll=tree.scrollTop;
+  if(tabs)session.tabScroll=tabs.scrollLeft;
+  if(viewing.id==='git'){
+    const context=projectTab(session,session.active),draft=holder.querySelector('.gw-form textarea');
+    if(draft)context.draft=draft.value;
+    for(const [sel,key] of gitScrollKeys(context.state)){
+      const el=holder.querySelector(sel);if(el)context.scroll.set(key,[el.scrollLeft,el.scrollTop]);
+    }
+  }
+  const rows=holder.querySelector('.pj-rows');if(rows)viewing.scrolls.rows=rows.scrollTop;
+  const input=holder.querySelector('.pj-search input');if(input)viewing.query=input.value;
+}
+/** 按当前状态显示画布，并同步上方的页面和尺寸选择器。 */
+function drawViewer(){
+  const id=viewing.id,size=viewing.size,session=viewing.session;
+  const context=id==='git'?projectTab(session,session.active):null;
+  const state=context?context.state:viewing.states[id];
+  holder.innerHTML=frame(id,size,state,session);
+  if(id==='project'&&viewing.query){const input=holder.querySelector('.pj-search input');input.value=viewing.query;projectWireSearch(input);}
+  const rows=holder.querySelector('.pj-rows');if(rows)rows.scrollTop=viewing.scrolls.rows||0;
+  if(context){
+    for(const [sel,key] of gitScrollKeys(state)){
+      const el=holder.querySelector(sel),point=context.scroll.get(key);if(el&&point)el.scrollTo(...point);
+    }
+  }
+  const tree=holder.querySelector('[data-tree-scroll]'),tabs=holder.querySelector('[data-tabs-scroll]');
+  if(tree)tree.scrollTop=session.treeScroll;
+  if(tabs)tabs.scrollLeft=session.tabScroll;
+  if(context&&tabs){
+    const target=tabs.querySelector('[data-tab-select="'+session.active+'"]')?.parentElement;
+    if(target){const tabBox=target.getBoundingClientRect(),strip=tabs.getBoundingClientRect(),scale=tabs.offsetWidth?strip.width/tabs.offsetWidth:1;
+      if(tabBox.left<strip.left)tabs.scrollLeft+=(tabBox.left-strip.left)/scale;
+      else if(tabBox.right>strip.right)tabs.scrollLeft+=(tabBox.right-strip.right)/scale;
+    }
+  }
+  document.getElementById('viewer-title').textContent=id==='start'?'项目工作台':plates[id].title;
+  viewer.querySelectorAll('button.size-btn').forEach(b=>b.setAttribute('aria-pressed',b.dataset.size===size));
+  document.getElementById('scale-view').textContent=viewing.raw?'适应窗口':'原尺寸';
+  resizeViewer();
+}
+/** 从对照图进入单图，初次打开的视图与当前缩略图一致。 */
+function openView(id,size,fromPlate=false){
+  if(!viewing.session)viewing.session=newTabSession();
+  const session=viewing.session;
+  if(fromPlate&&size==='small')session.treeOpen.small=id==='project'&&selectedStates.project==='main';
+  Object.assign(viewing,{id,size,raw:false});
+  if(id==='git'){
+    if(!session.tabs.length)session.tabs.push(0);
+    if(!session.tabs.includes(session.active))session.active=session.tabs[0];
+    if(fromPlate&&projectTab(session,session.active).state.split('~')[0]!==selectedStates.git)projectTab(session,session.active).state=selectedStates.git;
+  }else if(id!=='start')viewing.states[id]=selectedStates[id];
+  session.toolMenu=null;
+  settingsEdited=false;
+  viewer.showModal();drawViewer();
+  const focusTarget=id==='start'?holder.querySelector('.tw-tree [data-tree-folder="all"]'):null;
+  (focusTarget||document.getElementById('close-view')).focus({preventScroll:true});
+}
+/** 收起快捷键说明，回到三图对照。 */
+function closeView(){keepScroll();document.getElementById('keys').hidden=true;document.getElementById('key-view').setAttribute('aria-expanded','false');viewer.close();}
+/** 搜索后让操作区指向仍可见的项目，并将输入焦点放回搜索框。 */
+document.addEventListener('input',event=>{
+  if(!viewer.open)return;
+  if(event.target.closest('#zoom-holder .st-editbody')&&!event.target.closest('.st-test'))settingsEdited=true;
+  if(!event.target.matches('#zoom-holder .pj-search input'))return;
+  const input=event.target,shown=[...holder.querySelectorAll('.pj-row:not([hidden])')];
+  viewing.query=input.value;
+  holder.querySelector('.pj-frame').classList.toggle('pj-no-match',!shown.length);
+  if(!shown.length||shown.some(row=>row.classList.contains('active')))return;
+  const position=input.selectionStart;
+  viewing.states.project=shown[0].dataset.state;drawViewer();
+  const search=holder.querySelector('.pj-search input');search.focus();search.setSelectionRange(position,position);
+});
+/** 保存本表单或确认放弃草稿后，允许切换示意状态。 */
+function canSwitchSettings(saving=false){
+  if(!settingsEdited||saving||window.confirm('放弃当前表单中尚未保存的示例修改？')){settingsEdited=false;return true;}
+  return false;
+}
+/** 点击树叶和切换标签共用入口。每个项目只有一个标签，重复点击直接激活。 */
+function activateProject(id){
+  const session=viewing.session;
+  if(!Number.isInteger(id)||!tabRecords[id])return;
+  if(!session.tabs.includes(id))session.tabs.push(id);
+  session.records[id].lastOpened=Date.now();
+  session.active=id;session.toolMenu=null;viewing.id='git';
+  if(viewing.size==='small')session.treeOpen.small=false;
+}
+/** 关闭后台标签保持当前页面，关闭活动标签时优先选右邻，之后选左邻或项目库。 */
+function closeProjectTab(id){
+  const session=viewing.session,index=session.tabs.indexOf(id);
+  if(index<0)return;
+  session.tabs.splice(index,1);
+  if(id!==session.active)return;
+  session.active=session.tabs[Math.min(index,session.tabs.length-1)]??0;
+  session.toolMenu=null;
+  if(viewing.id==='git'&&!session.tabs.length)viewing.id='project';
+}
+/** 只刷新外壳时保留正在编辑的设置字段、选项与滚动位置。 */
+function shellRedraw(){
+  const before=holder.querySelector('.st-editbody');
+  const values=before?[...before.querySelectorAll('input, textarea, select')].map(el=>[el.value,el.checked]):[];
+  const scroll=before?.scrollTop||0;drawViewer();
+  const after=holder.querySelector('.st-editbody');
+  if(!after||!before)return;
+  const fields=[...after.querySelectorAll('input, textarea, select')];
+  if(fields.length===values.length)fields.forEach((el,i)=>{el.value=values[i][0];if(el.type==='checkbox'||el.type==='radio')el.checked=values[i][1];});
+  after.scrollTop=scroll;
+}
+/** 点击图内按钮只改变线框示例状态，外部工具和文件均由正式应用负责。 */
+document.addEventListener('click',event=>{
+  const button=event.target.closest('[data-open],[data-preset],[data-goto],[data-state],[data-tab-select],[data-tab-close],[data-tree-folder],[data-tree-project],[data-tree-toggle],[data-home],[data-settings],[data-workbench],[data-repo-tool],[data-tab-project-info],.size-btn,#scale-view,#close-view,#key-view');
+  if(!button)return;
+  if(button.hasAttribute('data-workbench')){openView(viewing.session?.tabs.length?'git':'start',window.innerWidth>=1200?'large':'small');return;}
+  if(button.dataset.open){openView(button.dataset.open,button.dataset.size,true);return;}
+  if(button.dataset.preset){selectedStates[button.dataset.preset]=button.dataset.value;updateBoard(button.dataset.preset);return;}
+  if(!viewer.open||!viewer.contains(button))return;
+  if(button.id==='close-view'){closeView();return;}
+  if(button.id==='key-view'){const notes=document.getElementById('keys');notes.hidden=!notes.hidden;button.setAttribute('aria-expanded',!notes.hidden);return;}
+  if(button.id==='scale-view'){viewing.raw=!viewing.raw;button.textContent=viewing.raw?'适应窗口':'原尺寸';resizeViewer();return;}
+  const session=viewing.session;
+  const previousPage=viewing.id;
+  keepScroll();
+  if(button.hasAttribute('data-tree-toggle')){session.treeOpen[viewing.size]=!session.treeOpen[viewing.size];shellRedraw();return;}
+  if(button.hasAttribute('data-tree-folder')){
+    const category=button.dataset.treeFolder;
+    if(session.expanded.has(category))session.expanded.delete(category);else session.expanded.add(category);
+    shellRedraw();holder.querySelector('[data-tree-folder="'+CSS.escape(category)+'"]')?.focus({preventScroll:true});return;
+  }
+  if(button.hasAttribute('data-tab-close')){
+    closeProjectTab(Number(button.dataset.tabClose));shellRedraw();
+    const focusTarget=viewing.id==='git'?'[data-tabs-scroll] [data-tab-select="'+session.active+'"]':viewing.id==='settings'?'[data-settings]':'[data-tabs-scroll] [data-home]';
+    holder.querySelector(focusTarget)?.focus({preventScroll:true});return;
+  }
+  if(button.classList.contains('size-btn')){
+    if(settingsEdited&&viewing.size==='large'&&button.dataset.size==='small'){
+      if(viewing.states.settings==='main')viewing.states.settings='tool-vscode';
+      if(viewing.states.settings==='sources')viewing.states.settings='source-edit';
+    }
+    viewing.size=button.dataset.size;shellRedraw();return;
+  }
+  if(viewing.id==='settings'&&!canSwitchSettings(!!button.closest('.st-editfoot .primary')))return;
+  if(button.hasAttribute('data-tab-select')||button.hasAttribute('data-tree-project')){
+    activateProject(Number(button.dataset.tabSelect??button.dataset.treeProject));
+  }else if(button.hasAttribute('data-tab-project-info')){
+    session.toolMenu=null;viewing.id='project';viewing.query='';viewing.states.project='p'+session.active+'~more';
+  }else if(button.dataset.repoTool){
+    session.toolMenu=button.dataset.repoTool==='dismiss'?null:button.dataset.repoTool;
+  }else if(button.hasAttribute('data-home')||button.hasAttribute('data-settings')||button.dataset.goto){
+    const next=button.hasAttribute('data-home')?'project':button.hasAttribute('data-settings')?'settings':button.dataset.goto;
+    if(next==='git'){
+      const selected=holder.querySelector('.pj-row.active')?.dataset.state.split('~')[0];
+      activateProject(selected?Number(selected.slice(1)):session.active);
+    }else viewing.id=next;
+    session.treeOpen.small=false;session.toolMenu=null;
+  }
+  else if(button.dataset.state){
+    let nextState=button.dataset.state;
+    // 星标和批量移动即时更新本会话的数据，侧栏与项目库由同一条记录重新计算。
+    if(button.hasAttribute('data-toggle-favorite')){
+      const record=session.records[Number(button.dataset.toggleFavorite)];
+      record.favorite=!record.favorite;
+    }else if(button.hasAttribute('data-move-group')||button.hasAttribute('data-batch-favorite')){
+      const ids=(viewing.states.project.split('~')[5]||'').split('').map(Number);
+      for(const id of ids){
+        if(button.hasAttribute('data-move-group'))session.records[id].group=button.dataset.moveGroup==='未分组'?null:button.dataset.moveGroup;
+        else session.records[id].favorite=button.dataset.batchFavorite==='true';
+      }
+    }
+    if(button.matches('.pj-row')&&event.detail>0){
+      const now=performance.now(),prior=viewing.lastPointerRow;
+      if(button.dataset.pjOpen&&prior?.key===nextState&&now-prior.time<440){nextState=button.dataset.pjOpen;viewing.lastPointerRow=null;}
+      else viewing.lastPointerRow={key:nextState,time:now};
+    }else viewing.lastPointerRow=null;
+    if(viewing.id==='git'){projectTab(session,session.active).state=nextState;session.toolMenu=null;}
+    else viewing.states[viewing.id]=nextState;
+  }
+  drawViewer();
+  if(button.matches('.pj-row')&&!holder.querySelector('.pj-pop'))holder.querySelector('.pj-row.active')?.focus({preventScroll:true});
+  if(button.matches('.gw-pick'))holder.querySelector('.gw-pick[aria-pressed=true]')?.focus({preventScroll:true});
+  if(button.hasAttribute('data-tab-select')||button.hasAttribute('data-tree-project'))holder.querySelector('[data-tab-select="'+session.active+'"]')?.focus({preventScroll:true});
+  if(previousPage==='git'&&viewing.id==='project'){
+    const trigger=[...holder.querySelectorAll('[data-goto="git"]')].find(el=>el.closest('.pj-inspector,.pj-dock'));
+    trigger?.focus({preventScroll:true});
+  }
+  holder.querySelector('.pj-pop input[autofocus]')?.focus();
+});
+/** 为主阅读流程保留原有键位和右键入口；放大查看可用 Esc 回到三图。 */
+document.addEventListener('keydown',event=>{
+  if(!viewer.open)return;
+  if(event.ctrlKey&&event.key.toLowerCase()==='k'&&!holder.querySelector('.pj-pop,.gw-card,.tab-tool-panel,dialog[open]')){
+    event.preventDefault();if(viewing.id==='settings'&&!canSwitchSettings())return;keepScroll();viewing.id='project';viewing.session.treeOpen.small=false;drawViewer();holder.querySelector('.pj-search input')?.focus();return;
+  }
+  const tab=event.target.closest('[data-tab-select]');
+  if(tab&&['ArrowLeft','ArrowRight','Home','End','Delete'].includes(event.key)){
+    event.preventDefault();
+    const session=viewing.session,id=Number(tab.dataset.tabSelect),pos=session.tabs.indexOf(id);
+    if(event.key==='Delete'){holder.querySelector('[data-tab-close="'+id+'"]')?.click();return;}
+    const offset=event.key==='ArrowLeft'?-1:1;
+    const index=event.key==='Home'?0:event.key==='End'?session.tabs.length-1:(pos+offset+session.tabs.length)%session.tabs.length;
+    holder.querySelector('[data-tab-select="'+session.tabs[index]+'"]')?.click();return;
+  }
+  const row=event.target.closest('.pj-row');
+  if(!row||event.target!==row)return;
+  const rows=[...holder.querySelectorAll('.pj-row:not([hidden])')],i=rows.indexOf(row);
+  if(event.key==='ArrowUp'||event.key==='ArrowDown'){
+    event.preventDefault();const j=Math.max(0,Math.min(rows.length-1,i+(event.key==='ArrowDown'?1:-1)));
+    rows[j].click();holder.querySelector('.pj-row.active')?.focus();
+  }else if(event.key==='Enter'&&row.dataset.pjOpen){event.preventDefault();keepScroll();viewing.states.project=row.dataset.pjOpen;drawViewer();}
+});
+document.addEventListener('contextmenu',event=>{
+  const row=event.target.closest('#viewer .pj-row');if(!row)return;
+  event.preventDefault();keepScroll();const parts=row.dataset.state.split('~');parts[1]='more';viewing.states.project=parts.join('~');drawViewer();
+});
+/** 集中处理观察器，窗口尺寸变化只缩放已有线框。 */
+const observer=new ResizeObserver(entries=>{for(const entry of entries){if(entry.target===workspace)resizeViewer();else fitPlate(entry.target);}});
+drawBoard();document.querySelectorAll('.plate').forEach(el=>observer.observe(el));observer.observe(workspace);
+/** 普通链接直接进入可点击的工作台。需要并排对照尺寸时使用“三图对照”或 #overview。 */
+if(location.hash!=='#overview')openView('start',window.innerWidth>=1200?'large':'small');
+</script></body></html>
