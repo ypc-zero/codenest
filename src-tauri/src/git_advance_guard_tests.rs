@@ -75,6 +75,45 @@ impl Fixture {
         Self { dir, head, target }
     }
 
+    /// 直接向临时仓库的索引写入对象路径，构造 Windows 磁盘上无法同时检出的大小写变体。
+    /// 只检出原有文件，不检出后继提交。预检前恢复起点的索引，并核实对象树确实包含所有输入路径。
+    #[cfg(windows)]
+    fn with_target_paths(existing: &[&str], additions: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-b", "main"]);
+        for path in existing {
+            write(root, path, "已有文件");
+        }
+        git(root, &["add", "--", "."]);
+        git(root, &["commit", "--allow-empty", "-m", "初始工作树"]);
+        let head = git(root, &["rev-parse", "HEAD"]);
+        let blob = git(root, &["hash-object", "-w", "--stdin"]);
+        for path in additions {
+            git(
+                root,
+                &[
+                    "-c",
+                    "core.ignoreCase=false",
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("100644,{blob},{path}"),
+                ],
+            );
+        }
+        let tree = git(root, &["write-tree"]);
+        let target = git(root, &["commit-tree", &tree, "-p", &head, "-m", "目标路径"]);
+        git(root, &["read-tree", &head]);
+        let names = git(root, &["ls-tree", "-r", "--name-only", "-z", &target]);
+        assert_eq!(
+            names.split_terminator('\0').collect::<BTreeSet<_>>(),
+            existing.iter().chain(additions).copied().collect()
+        );
+        assert!(repository(root).unwrap().changes.is_empty());
+        Self { dir, head, target }
+    }
+
     /// 对比成功或拒绝前后的真实索引、分支和 HEAD，确保预检不会写入或擅自清除现有索引锁。
     fn check(&self, project: &Path) -> Result<(), String> {
         let root = self.dir.path();
@@ -374,4 +413,105 @@ fn respects_the_repository_reference_storage_lock() {
     let reason = preflight().unwrap_err();
     assert!(reason.contains("当前分支"), "{reason}");
     assert_eq!(fs::read_to_string(&lock).unwrap(), "外部写入占用");
+}
+
+/// 即使分支在清单中只出现一次，持有者也可能已变为另一棵工作树。旧快照必须失效，新持有者仍可预检。
+#[test]
+fn rejects_an_exclusive_branch_owner_at_another_worktree_path() {
+    let fixture = Fixture::new(|root| write(root, "tracked", "目标内容\n"));
+    let root = fixture.dir.path();
+    let snapshot = repository(root).unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let linked = outside.path().join("关联 工作树");
+    git(root, &["switch", "--detach", "HEAD"]);
+    git(root, &["worktree", "add", linked.to_str().unwrap(), "main"]);
+    let reason = check(root, root, &snapshot, &fixture.head, &fixture.target).unwrap_err();
+    assert!(reason.contains("关联工作树"), "{reason}");
+    let current = repository(&linked).unwrap();
+    check(&linked, &linked, &current, &fixture.head, &fixture.target).unwrap();
+    // 相同根目录可以有不同的字面写法，关联工作树的路径应按磁盘上的实际目录核对。
+    let alias = linked.join("项目 CodeNest").join("..");
+    check(&alias, &alias, &current, &fixture.head, &fixture.target).unwrap();
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), fixture.head);
+    assert_eq!(git(&linked, &["rev-parse", "HEAD"]), fixture.head);
+}
+
+/// 外部工具强制重复检出后，Windows 上仅改变符号引用的大小写仍可能读写同一个松散引用文件。
+#[cfg(windows)]
+#[test]
+fn rejects_forced_checkouts_of_the_same_branch_with_different_case() {
+    let fixture = Fixture::new(|root| write(root, "tracked", "目标内容\n"));
+    let root = fixture.dir.path();
+    let outside = tempfile::tempdir().unwrap();
+    let linked = outside.path().join("强制检出");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "--force",
+            linked.to_str().unwrap(),
+            "main",
+        ],
+    );
+    assert!(fixture.check(root).unwrap_err().contains("关联工作树"));
+    git(&linked, &["symbolic-ref", "HEAD", "refs/heads/MAIN"]);
+    assert_eq!(git(&linked, &["symbolic-ref", "HEAD"]), "refs/heads/MAIN");
+    // 在默认不区分大小写的卷上，两个符号引用确实能解析到同一个本地分支提交。
+    if root.join(".git/refs/heads/MAIN").is_file() {
+        assert_eq!(git(&linked, &["rev-parse", "HEAD"]), fixture.head);
+    }
+    let reason = fixture.check(root).unwrap_err();
+    assert!(reason.contains("关联工作树"), "{reason}");
+    assert_eq!(git(root, &["rev-parse", "HEAD"]), fixture.head);
+    assert_eq!(
+        fs::read_to_string(linked.join("tracked")).unwrap(),
+        "原内容\n"
+    );
+}
+
+/// 新增路径之前都不存在于磁盘。完整文件名、父目录和多级路径的大小写冲突都必须在写入前发现。
+#[cfg(windows)]
+#[test]
+fn rejects_case_collisions_between_incoming_files_and_directory_prefixes() {
+    for (first, second) in [
+        ("Assets/logo.svg", "assets/logo.svg"),
+        ("Foo", "foo/bar"),
+        ("foo", "Foo/bar"),
+        ("项目/A/图标", "项目/a/图标/内容"),
+    ] {
+        let fixture = Fixture::with_target_paths(&[], &[first, second]);
+        let root = fixture.dir.path();
+        let reason = fixture.check(root).unwrap_err();
+        assert!(
+            reason.contains(first) && reason.contains(second),
+            "{reason}"
+        );
+        assert!(!root.join(first).exists() && !root.join(second).exists());
+    }
+}
+
+/// 已在本地删除、上游仍保留的文件既不在磁盘上也不在两次提交的差异中，新增路径不能借大小写变体占用它。
+#[cfg(windows)]
+#[test]
+fn protects_locally_deleted_files_still_present_in_the_target_tree() {
+    for (existing, added) in [("Assets/logo.svg", "assets/logo.svg"), ("Foo", "foo/bar")] {
+        let fixture = Fixture::with_target_paths(&[existing], &[added]);
+        let root = fixture.dir.path();
+        fs::remove_file(root.join(existing)).unwrap();
+        let reason = fixture.check(root).unwrap_err();
+        assert!(
+            reason.contains(existing) && reason.contains(added),
+            "{reason}"
+        );
+        assert!(!root.join(existing).exists());
+    }
+}
+
+/// 保留完整的路径分量边界，文件名的共同前缀、同一目录下的不同文件都可以正常快进。
+#[cfg(windows)]
+#[test]
+fn allows_distinct_target_files_with_shared_names_or_directories() {
+    let fixture = Fixture::with_target_paths(&[], &["Foo", "foo-new/bar", "Assets/a", "Assets/b"]);
+    fixture.check(fixture.dir.path()).unwrap();
 }
