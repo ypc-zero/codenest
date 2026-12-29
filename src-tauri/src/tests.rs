@@ -1,7 +1,7 @@
 use crate::{
     launcher,
     model::*,
-    scanner::{scan_entries, walk_source, Progress},
+    scanner::{scan_entries, walk_source, Progress, SCAN_BATCH_SIZE},
     store::{self, Action, Store},
 };
 use std::{
@@ -253,7 +253,7 @@ fn scan_state(fixture: &Fixture, sources: Vec<Source>) -> crate::AppState {
     }
 }
 
-/// 在来源收尾前统计真实快照写入，防止可用性复查或来源时间更新掩盖逐项合并的行为。
+/// 在来源收尾前统计真实快照写入，区分批量合并、可用性复查和来源状态保存。
 #[test]
 fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     let fixture = Fixture::new();
@@ -284,9 +284,9 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
         (progress.added, progress.existing)
     };
     assert_eq!(scan(&outer), (2, 0));
-    assert_eq!(writes(), 2);
+    assert_eq!(writes(), 1);
     assert_eq!(scan(&outer), (0, 2));
-    assert_eq!(writes(), 2);
+    assert_eq!(writes(), 1);
 
     // 模拟上次扫描后已保存的用户资料和失效标记，下一次命中只应恢复这一个项目。
     {
@@ -328,6 +328,62 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     assert_eq!(project.source_ids, vec![outer.id, inner.id]);
 }
 
+/// 真实分批导入时，取消须保留已报告的批次。继续扫描时保留期间的用户编辑并导入尾批。
+#[test]
+fn scan_batches_resume_after_cancel_and_preserve_edits() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    let total = SCAN_BATCH_SIZE * 2 + 3;
+    for i in 0..total {
+        fixture.directory(&format!("来源/项目{i}"));
+    }
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE batches (size INTEGER);
+         CREATE TRIGGER count_batch AFTER UPDATE ON application_state BEGIN
+             INSERT INTO batches VALUES (json_array_length(NEW.payload, '$.projects'));
+         END;",
+    )
+    .unwrap();
+    let mut progress = Progress::default();
+    scan_entries(&state, &rule, &mut progress, |event| {
+        let store = state.store.try_lock().expect("报告进度时不应占用写锁");
+        assert_eq!(event.added, store.data.projects.len());
+        state.cancel.store(true, Ordering::Relaxed);
+    })
+    .unwrap();
+    assert!(progress.cancelled);
+    assert_eq!(progress.added, SCAN_BATCH_SIZE);
+    {
+        let mut store = state.store.lock().unwrap();
+        let mut next = store.data.clone();
+        next.projects[0].alias = "批次间编辑".into();
+        store.commit(next).unwrap();
+    }
+    state.cancel.store(false, Ordering::Relaxed);
+    let mut resumed = Progress::default();
+    scan_entries(&state, &rule, &mut resumed, |_| {}).unwrap();
+    assert_eq!(resumed.existing, SCAN_BATCH_SIZE);
+    assert_eq!(resumed.added, total - SCAN_BATCH_SIZE);
+    let batches = db
+        .prepare("SELECT size FROM batches ORDER BY rowid")
+        .unwrap()
+        .query_map([], |row| row.get::<_, usize>(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    // 首批、用户编辑、恢复后的第二批和不足一批的尾部各一次。已有首批不重写。
+    assert_eq!(
+        batches,
+        [SCAN_BATCH_SIZE, SCAN_BATCH_SIZE, SCAN_BATCH_SIZE * 2, total]
+    );
+    assert_eq!(
+        state.store.lock().unwrap().data.projects[0].alias,
+        "批次间编辑"
+    );
+}
+
 /// 扫描在进度回调中穿插用户移除，后续命中必须遵循最新忽略项，不得重新导入。
 #[test]
 fn scan_entries_respects_removal_between_directories() {
@@ -365,7 +421,8 @@ fn scan_entries_respects_removal_between_directories() {
 fn scan_entries_propagates_write_failure() {
     let fixture = Fixture::new();
     let rule = source(fixture.directory("来源"));
-    fixture.directory("来源/项目");
+    fixture.directory("来源/项目甲");
+    fixture.directory("来源/项目乙");
     let state = scan_state(&fixture, vec![rule.clone()]);
     let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
     db.execute_batch(
@@ -379,7 +436,7 @@ fn scan_entries_propagates_write_failure() {
     assert!(error.contains("模拟写入失败"));
     assert_eq!(
         (progress.processed, progress.added, progress.existing),
-        (1, 0, 0)
+        (2, 0, 0)
     );
     assert!(state.store.lock().unwrap().data.projects.is_empty());
 }
@@ -399,9 +456,9 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
         &source,
         &mut progress,
         || false,
-        |path| {
-            found.push(path);
-            Ok(true)
+        |paths| {
+            found.extend_from_slice(paths);
+            Ok(paths.len())
         },
         |_| {},
     )
@@ -415,30 +472,29 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
         &source,
         &mut Progress::default(),
         || false,
-        |path| {
-            found.push(path);
-            Ok(true)
+        |paths| {
+            found.extend_from_slice(paths);
+            Ok(paths.len())
         },
         |_| {},
     )
     .unwrap();
     assert_eq!(found.len(), 2);
     assert!(found.iter().any(|p| p.ends_with("nested")));
+    // 直接在目录边界触发取消，验证不足一批时也不必等到下一次进度通知。
     let visited = AtomicUsize::new(0);
     let mut progress = Progress::default();
     walk_source(
         &source,
         &mut progress,
-        || visited.load(Ordering::Relaxed) > 0,
-        |_| {
-            visited.fetch_add(1, Ordering::Relaxed);
-            Ok(true)
-        },
+        || visited.fetch_add(1, Ordering::Relaxed) >= 2,
+        |paths| Ok(paths.len()),
         |_| {},
     )
     .unwrap();
     assert!(progress.cancelled);
-    assert_eq!(visited.load(Ordering::Relaxed), 1);
+    assert_eq!(progress.processed, 1);
+    assert_eq!(progress.added + progress.skipped, 1);
 }
 
 /// 子进程探针只由下面的启动集成测试运行，不在普通测试集中单独触发。
@@ -510,9 +566,9 @@ fn ignored_project_does_not_hide_children() {
         &origin,
         &mut progress,
         || false,
-        |path| {
-            found.push(path);
-            Ok(true)
+        |paths| {
+            found.extend_from_slice(paths);
+            Ok(paths.len())
         },
         |_| {},
     )

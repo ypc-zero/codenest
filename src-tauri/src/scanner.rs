@@ -12,6 +12,9 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
+/// 每次进度通知最多合并的目录数，限制一次事务和数据锁的持有时间。
+pub(crate) const SCAN_BATCH_SIZE: usize = 16;
+
 /// 扫描进度事件，不伪造无法确定的总进度百分比。
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,16 +53,32 @@ fn attributes(metadata: &fs::Metadata) -> (bool, bool) {
     }
 }
 
-/// 遍历单个来源，只读目录元信息，扫描期间不读取项目源码。
+/// 成功处理整批后才公布新增和已有数量，事务失败时保留上一批已提交的进度。
+fn flush_entries(
+    paths: &mut Vec<String>,
+    progress: &mut Progress,
+    found: &mut impl FnMut(&[String]) -> Result<usize, String>,
+) -> Result<(), String> {
+    if !paths.is_empty() {
+        let added = found(paths)?;
+        progress.added += added;
+        progress.existing += paths.len() - added;
+        paths.clear();
+    }
+    Ok(())
+}
+
+/// 遍历单个来源，只读目录元信息；逐项响应取消，按进度边界分批交付已发现的项目。
 pub(crate) fn walk_source(
     source: &Source,
     progress: &mut Progress,
     cancelled: impl Fn() -> bool,
-    mut found: impl FnMut(String) -> Result<bool, String>,
+    mut found: impl FnMut(&[String]) -> Result<usize, String>,
     mut report: impl FnMut(&Progress),
 ) -> Result<(), String> {
     // 根目录不可访问时不刷新原项目可用状态，避免将离线盘误判成删除。
     fs::read_dir(&source.path).map_err(|e| format!("来源不可用：{e}"))?;
+    let mut paths = Vec::with_capacity(SCAN_BATCH_SIZE);
     let mut stack = vec![(PathBuf::from(&source.path), 0u8)];
     while let Some((directory, depth)) = stack.pop() {
         if cancelled() {
@@ -130,20 +149,19 @@ pub(crate) fn walk_source(
                 progress.skipped += 1;
                 continue;
             }
-            if found(path)? {
-                progress.added += 1;
-            } else {
-                progress.existing += 1;
-            }
-            if progress.processed % 16 == 0 {
+            paths.push(path);
+            // 排除或隐藏项可能跨过进度边界，因此还需单独限制缓冲区容量。
+            if progress.processed % SCAN_BATCH_SIZE == 0 || paths.len() == SCAN_BATCH_SIZE {
+                flush_entries(&mut paths, progress, &mut found)?;
                 report(progress);
             }
         }
     }
-    Ok(())
+    // 正常结束或取消时，已遍历的尾批仍落盘。取消之后不再访问新目录。
+    flush_entries(&mut paths, progress, &mut found)
 }
 
-/// 遍历来源并逐个合并命中的目录。进度由调用方转发，收尾的可用性复查独立执行。
+/// 按批次合并目录。获取数据锁后读取最新快照，整批无变化时不复制也不写库。
 pub(crate) fn scan_entries(
     state: &AppState,
     source: &Source,
@@ -154,7 +172,7 @@ pub(crate) fn scan_entries(
         source,
         progress,
         || state.cancel.load(Ordering::Relaxed),
-        |path| {
+        |paths| {
             let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
             // 遍历开始后用户仍可移除项目，必须先核对锁内最新的来源和忽略项。
             let current_source = store
@@ -163,22 +181,28 @@ pub(crate) fn scan_entries(
                 .iter()
                 .find(|s| s.id == source.id)
                 .ok_or("来源不存在")?;
-            if current_source.ignored.contains(&path) {
-                return Ok(false);
+            let mut next = None;
+            let mut added = 0;
+            for path in paths {
+                // 与 merge_project 的路径和来源规则一致。同批内有重复路径时也只合并一次。
+                let current = next.as_ref().unwrap_or(&store.data);
+                if current_source.ignored.contains(path)
+                    || current.projects.iter().any(|project| {
+                        project.path == *path
+                            && project.available
+                            && project.source_ids.contains(&current_source.id)
+                    })
+                {
+                    continue;
+                }
+                let snapshot = next.get_or_insert_with(|| store.data.clone());
+                if merge_project(snapshot, path.clone(), Some(current_source)) {
+                    added += 1;
+                }
             }
-            // 与 merge_project 的路径比较和合并规则保持一致。无变化时仍计为已有项目，
-            // 在复制快照前返回，省去整份数据的校验、序列化与 SQLite 写入。
-            if store.data.projects.iter().any(|project| {
-                project.path == path
-                    && project.available
-                    && project.source_ids.contains(&current_source.id)
-            }) {
-                return Ok(false);
+            if let Some(snapshot) = next {
+                store.commit(snapshot)?;
             }
-            // 新增、恢复可用及补关联仍在同一把锁内基于最新快照逐项提交。
-            let mut next = store.data.clone();
-            let added = merge_project(&mut next, path, Some(current_source));
-            store.commit(next)?;
             Ok(added)
         },
         report,
@@ -240,7 +264,7 @@ pub(crate) fn refresh_availability(
     Ok(())
 }
 
-/// 后台顺序扫描来源，取消与编辑动作可以在项目边界穿插执行。
+/// 后台顺序扫描来源，逐项检查取消，允许在批次间编辑项目。
 pub(crate) fn run(
     app: AppHandle,
     sources: Vec<Source>,
