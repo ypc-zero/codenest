@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { FolderOpen, Plus, RefreshCw, Trash2 } from '@lucide/vue'
-import { act, choosePath, clone, data, pending, scan, startScan, cancelScan } from '@/composables/useWorkspace'
+import { act, choosePath, clone, data, lastScan, pending, scanBusy, startScan } from '@/composables/useWorkspace'
 import type { Source } from '@/lib/types'
+import ScanStatus from './ScanStatus.vue'
 
 /** 来源表单独立草稿，不直接修改共享快照。 */
 const draft = ref<Source | null>(null)
@@ -21,7 +22,8 @@ const editing = ref(false)
 const form = ref<HTMLFormElement>()
 const removing = ref<Source | null>(null)
 const removeProjects = ref(false)
-const busy = computed(() => scan.value.running || pending.value > 0)
+/** 保持来源规则与扫描互斥，直到终态清单和工作区保存都已完成。 */
+const busy = computed(() => scanBusy.value || pending.value > 0)
 const title = computed(() => ignoredId.value ? '已忽略目录' : removing.value ? '移除来源' : editing.value ? '扫描规则' : '')
 defineEmits<{ save: []; back: [] }>()
 /** 关闭详情或丢弃待保存的单行修改。 */
@@ -47,7 +49,7 @@ function changeDepth(source: Source, event: Event) {
 }
 /** 列表启停只同步启用字段，保留表单内其他未保存的规则。 */
 async function setSourceEnabled(source: Source, enabled: boolean) {
-  if (pending.value) return
+  if (busy.value) return
   if (await act({ type: 'save_source', source: { ...clone(source), enabled } }, enabled ? '来源已启用' : '来源已停用')
       && draft.value?.id === source.id && baseline.value?.id === source.id) {
     draft.value.enabled = enabled
@@ -84,6 +86,8 @@ defineExpose({ title, back, dirty, save: saveSource })
 </script>
 
 <template>
+  <!-- 新目录保存后会自动扫描，详情页也必须能取消。摘要仅在来源列表展示。 -->
+  <ScanStatus v-if="scanBusy || (lastScan && !title)" placement="settings" />
   <template v-if="ignoredSource">
     <p class="s-hint">恢复后，下次扫描「{{ ignoredSource.name }}」会重新导入这些目录。</p>
     <div v-if="ignoredSource.ignored.length" class="set-card">
@@ -130,8 +134,7 @@ defineExpose({ title, back, dirty, save: saveSource })
       <div class="s-heading">
         <h4 class="set-title">扫描来源目录</h4>
         <div class="s-actions">
-          <button v-if="scan.running" class="btn xs" @click="cancelScan">停止扫描 · {{ scan.processed }}</button>
-          <button v-else class="btn xs" :disabled="busy || dirty" @click="startScan()"><RefreshCw class="ic ic-xs" />全部刷新</button>
+          <button class="btn xs" :disabled="busy || dirty" @click="startScan()"><RefreshCw class="ic ic-xs" />全部刷新</button>
           <button class="btn xs primary" :disabled="busy || dirty" @click="addSource"><Plus class="ic ic-xs" />添加目录</button>
         </div>
       </div>
@@ -171,6 +174,8 @@ defineExpose({ title, back, dirty, save: saveSource })
 </template>
 
 <style scoped>
+/* 键盘向上导航时为正在扫描的吸顶行预留位置，避免焦点被取消入口遮住。 */
+.scan-settings:not(.scan-summary) ~ * :is(button, input, select) { scroll-margin-top:68px; }
 .source-name { display:flex; align-items:center; gap:6px; }
 .source-name button { min-width:0; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; font-weight:550; font-size:12.2px; }
 .source-name .mini-select { padding:0 5px; height:20px; font-size:11px; }

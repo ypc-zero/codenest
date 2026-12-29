@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Folder, Layers, MoreHorizontal, PanelLeft, Plus, RefreshCw, Search, Settings, Star, X } from '@lucide/vue'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Folder, Layers, MoreHorizontal, PanelLeft, Plus, RefreshCw, Search, Settings, Star } from '@lucide/vue'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
-import { act, cancelScan, data, favoriteCount, scan, startScan } from '@/composables/useWorkspace'
+import ScanStatus from './ScanStatus.vue'
+import { act, data, favoriteCount, pending, scanBusy, startScan } from '@/composables/useWorkspace'
 import { appearance } from '@/composables/useAppearance'
 import { ask } from '@/composables/useDialog'
 import { projectName } from '@/lib/projects'
@@ -88,14 +89,12 @@ async function deleteGroup(group: Group, count: number) {
         </div>
       </div>
     </nav>
-    <div v-if="scan.running" class="scan-card" role="status">
-      <div class="scan-top"><span class="truncate">正在扫描 {{ scan.source }}</span><button class="tab-x" title="取消扫描" @click="cancelScan"><X class="ic ic-xs"/></button></div>
-      <div class="scan-meta">已遍历 {{ scan.processed }} · 新增 {{ scan.added }} · 跳过 {{ scan.skipped }} · 失败 {{ scan.failed }}</div>
-    </div>
+    <ScanStatus v-if="scanBusy && !appearance.collapsed" placement="dock" />
     <div class="dock-foot">
       <button class="btn ghost xs preferences" title="设置 (Ctrl+,)" @click="emit('settings')"><Settings class="ic ic-sm"/><span class="dock-foot-txt">设置</span></button>
-      <button v-if="!scan.running" class="btn ghost xs icon" title="刷新项目来源" @click="startScan()"><RefreshCw class="ic ic-sm"/></button>
-      <button v-else-if="appearance.collapsed" class="btn ghost xs icon" title="取消扫描" @click="cancelScan"><X class="ic ic-sm"/></button>
+      <button v-if="!scanBusy" class="btn ghost xs icon" title="刷新项目来源" aria-label="刷新项目来源"
+        :disabled="pending > 0" @click="startScan()"><RefreshCw class="ic ic-sm"/></button>
+      <ScanStatus v-else-if="appearance.collapsed" placement="rail" />
     </div>
   </aside>
 </template>
