@@ -11,8 +11,7 @@ struct Fixture(PathBuf);
 impl Fixture {
     /// 使用唯一的空目录，测试互相并行时也不会争用同一个索引。
     fn new() -> Self {
-        let root =
-            std::env::temp_dir().join(format!("fastproject-git-测试 {}", uuid::Uuid::new_v4()));
+        let root = std::env::temp_dir().join(format!("codenest-git-测试 {}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).unwrap();
         Self(root)
     }
@@ -63,7 +62,7 @@ impl Drop for Fixture {
                 .file_name()
                 .unwrap()
                 .to_string_lossy()
-                .starts_with("fastproject-git-测试 ")
+                .starts_with("codenest-git-测试 ")
         {
             let _ = fs::remove_dir_all(&self.0);
         }

@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     /// 创建只属于当前测试的临时目录。
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!("fast-project-测试 空格-{}", id()));
+        let root = std::env::temp_dir().join(format!("codenest-测试 空格-{}", id()));
         fs::create_dir_all(&root).unwrap();
         Self { root }
     }
@@ -35,6 +35,53 @@ impl Drop for Fixture {
         assert!(self.root.starts_with(std::env::temp_dir()));
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// 旧库仍打开时也能读到已提交的项目。新库一旦写入，后续启动不再覆盖。
+#[test]
+fn migrate_workspace_once() {
+    let fixture = Fixture::new();
+    let old = fixture.root.join("old");
+    let new = fixture.root.join("new");
+    let mut previous = Store::open(old.clone(), None).unwrap();
+    let mut data = previous.data.clone();
+    store::merge_project(&mut data, fixture.directory("repo"), None);
+    data.projects[0].alias = "旧版别名".into();
+    previous.commit(data.clone()).unwrap();
+    let current = Store::open(new.clone(), Some(&old)).unwrap();
+    assert_eq!(current.data.projects[0].alias, "旧版别名");
+    drop(current);
+    let mut current = Store::open(new.clone(), None).unwrap();
+    assert_eq!(current.data.projects[0].alias, "旧版别名");
+    data.projects[0].alias = "新版别名".into();
+    current.commit(data).unwrap();
+    drop(current);
+    assert_eq!(
+        Store::open(new, Some(&old)).unwrap().data.projects[0].alias,
+        "新版别名"
+    );
+    assert_eq!(
+        Store::open(old, None).unwrap().data.projects[0].alias,
+        "旧版别名"
+    );
+}
+
+/// 损坏的旧库不应导致新库写入空快照，修复旧库后可再次迁移。
+#[test]
+fn retry_failed_workspace_migration() {
+    let fixture = Fixture::new();
+    let old = fixture.root.join("old");
+    let new = fixture.root.join("new");
+    fs::create_dir_all(&old).unwrap();
+    let path = old.join("projects.sqlite3");
+    fs::write(&path, b"invalid sqlite database").unwrap();
+    assert!(Store::open(new.clone(), Some(&old)).is_err());
+    fs::remove_file(path).unwrap();
+    let mut previous = Store::open(old.clone(), None).unwrap();
+    let mut data = previous.data.clone();
+    store::merge_project(&mut data, fixture.directory("restored"), None);
+    previous.commit(data).unwrap();
+    assert_eq!(Store::open(new, Some(&old)).unwrap().data.projects.len(), 1);
 }
 
 /// 标准来源规则，默认只读取一级目录。
@@ -59,7 +106,7 @@ fn source(path: String) -> Source {
 fn undo_removal_restores_ignored_paths_and_respects_later_writes() {
     let fixture = Fixture::new();
     let path = fixture.directory("repo");
-    let mut store = Store::open(fixture.root.clone()).unwrap();
+    let mut store = Store::open(fixture.root.clone(), None).unwrap();
     let rule = source(store::normalize(&fixture.root.to_string_lossy()).unwrap());
     let mut snapshot = store.data.clone();
     snapshot.sources.push(rule.clone());
@@ -157,7 +204,7 @@ fn sqlite_roundtrip_and_invalid_import_do_not_lose_data() {
     let fixture = Fixture::new();
     let db = fixture.root.join("database");
     let path = fixture.directory("project");
-    let mut store = Store::open(db.clone()).unwrap();
+    let mut store = Store::open(db.clone(), None).unwrap();
     let mut next = store.data.clone();
     store::merge_project(&mut next, path, None);
     next.projects[0].description = "重启后保留".into();
@@ -167,7 +214,7 @@ fn sqlite_roundtrip_and_invalid_import_do_not_lose_data() {
     assert!(store.commit(invalid).is_err());
     store.backup().unwrap();
     drop(store);
-    let reopened = Store::open(db).unwrap();
+    let reopened = Store::open(db, None).unwrap();
     assert_eq!(reopened.data.projects[0].description, "重启后保留");
     assert!(reopened.data.projects[0].group_id.is_none());
 }
@@ -254,7 +301,7 @@ fn scanner_respects_depth_exclusions_and_cancellation() {
 #[test]
 #[ignore]
 fn launch_probe() {
-    if let Ok(path) = std::env::var("FAST_PROJECT_PROBE_FILE") {
+    if let Ok(path) = std::env::var("CODENEST_PROBE_FILE") {
         fs::write(
             path,
             std::env::current_dir()
@@ -272,7 +319,7 @@ fn launcher_starts_process_in_project_directory() {
     let fixture = Fixture::new();
     let path = fixture.directory("项目 & 空格");
     let output = fixture.root.join("probe.txt");
-    std::env::set_var("FAST_PROJECT_PROBE_FILE", &output);
+    std::env::set_var("CODENEST_PROBE_FILE", &output);
     let mut data = Snapshot::default();
     store::merge_project(&mut data, path.clone(), None);
     let tool = Tool {
@@ -301,7 +348,7 @@ fn launcher_starts_process_in_project_directory() {
         store::normalize(&fs::read_to_string(output).unwrap()).unwrap(),
         path
     );
-    std::env::remove_var("FAST_PROJECT_PROBE_FILE");
+    std::env::remove_var("CODENEST_PROBE_FILE");
 }
 
 /// 忽略父项目仍应发现其子项目，排除名称则继续阻止整棵子树。
@@ -359,7 +406,7 @@ fn add_and_import_respect_directory_identity() {
 fn missing_manual_project_recovers_on_refresh() {
     let fixture = Fixture::new();
     let path = fixture.directory("manual");
-    let mut store = Store::open(fixture.root.join("db")).unwrap();
+    let mut store = Store::open(fixture.root.join("db"), None).unwrap();
     let mut data = store.data.clone();
     let (id, _) = store::add_manual_project(&mut data, &path).unwrap();
     data.projects[0].last_opened = 123;

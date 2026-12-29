@@ -58,7 +58,7 @@ function Invoke-SampleGit([string]$Repository, [string[]]$Arguments) {
 }
 
 # 路径均位于本次创建的临时目录中，包含中文和空格，用于检验参数边界。
-$sampleRoot = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('fast-project-git-' + [Guid]::NewGuid().ToString('N')))).FullName
+$sampleRoot = (New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('codenest-git-' + [Guid]::NewGuid().ToString('N')))).FullName
 $repositoryA = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '样本 A')).FullName
 $repositoryB = (New-Item -ItemType Directory -Path (Join-Path $sampleRoot '样本 B')).FullName
 $emptyConfig = (New-Item -ItemType File -Path (Join-Path $sampleRoot 'empty.config')).FullName

@@ -57,7 +57,7 @@ impl IndexEdit {
                     format!("无法锁定 Git 暂存区：{e}")
                 }
             })?;
-        let draft = git_dir.join(format!("fast-project-index-{}", uuid::Uuid::new_v4()));
+        let draft = git_dir.join(format!("codenest-index-{}", uuid::Uuid::new_v4()));
         let transaction = Self {
             git_dir,
             index,

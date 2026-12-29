@@ -1,5 +1,5 @@
 use crate::model::*;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -37,24 +37,38 @@ pub fn prepare_import(mut data: Snapshot) -> Result<Snapshot, String> {
     Ok(data)
 }
 
+/// 从同一条记录读取完整快照，SQLite 会同时读取 WAL 中已提交的数据。
+fn read_payload(connection: &Connection) -> Result<Option<String>, String> {
+    connection
+        .query_row(
+            "SELECT payload FROM application_state WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 impl Store {
-    /// 打开或创建 SQLite 数据库；遇到未知配置版本时返回错误而不重置用户数据。
-    pub fn open(directory: PathBuf) -> Result<Self, String> {
+    /// 仅当 CodeNest 尚无快照时读取旧库。校验失败时不写入，新启动可重试。
+    pub fn open(directory: PathBuf, legacy: Option<&Path>) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let connection =
             Connection::open(directory.join("projects.sqlite3")).map_err(|e| e.to_string())?;
         connection.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS application_state (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);").map_err(|e| e.to_string())?;
-        let saved: Option<String> = connection
-            .query_row(
-                "SELECT payload FROM application_state WHERE id=1",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| e.to_string())?;
-        let mut data = match saved {
+        let mut saved = read_payload(&connection)?;
+        let empty = saved.is_none();
+        if let Some(legacy) = legacy.filter(|_| empty) {
+            let path = legacy.join("projects.sqlite3");
+            if path.try_exists().map_err(|e| e.to_string())? {
+                let old = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+                    .map_err(|e| format!("无法打开旧版数据库：{e}"))?;
+                saved = read_payload(&old).map_err(|e| format!("无法读取旧版配置：{e}"))?;
+            }
+        }
+        let mut data = match &saved {
             Some(json) => {
-                serde_json::from_str(&json).map_err(|e| format!("数据库中的配置无法读取：{e}"))?
+                serde_json::from_str(json).map_err(|e| format!("数据库中的配置无法读取：{e}"))?
             }
             None => {
                 let mut data = Snapshot::default();
@@ -73,6 +87,15 @@ impl Store {
             }
         };
         validate(&data)?;
+        // 单条插入原子保存校验后的旧快照。并发写入时让主键冲突中止迁移，绝不覆盖。
+        if let Some(json) = saved.filter(|_| empty) {
+            connection
+                .execute(
+                    "INSERT INTO application_state(id,payload) VALUES(1,?1)",
+                    [json],
+                )
+                .map_err(|e| format!("迁移旧版配置失败：{e}"))?;
+        }
         for project in &mut data.projects {
             project.available = Path::new(&project.path).is_dir();
         }

@@ -1,11 +1,17 @@
 [package]
-name = "fast-project"
+name = "codenest"
+# 让命令行和桌面打包工具都使用保留品牌大小写的 Windows 程序名。
+default-run = "CodeNest"
 version = "0.1.0"
 description = "轻量本地项目管理器"
 edition = "2021"
 
+[[bin]]
+name = "CodeNest"
+path = "src/main.rs"
+
 [lib]
-name = "fast_project_lib"
+name = "codenest_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

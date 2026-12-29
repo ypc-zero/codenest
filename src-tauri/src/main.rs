@@ -3,5 +3,5 @@
 
 /// Windows 应用入口，核心逻辑在库中以支持独立测试。
 fn main() {
-    fast_project_lib::run()
+    codenest_lib::run()
 }

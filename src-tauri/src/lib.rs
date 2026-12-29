@@ -459,12 +459,25 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let directory = app.path().app_local_data_dir()?;
-            let store = Store::open(directory).map_err(std::io::Error::other)?;
+            // 旧版和新版各自维护 SQLite 快照；保留旧文件，允许回退到历史版本。
+            let legacy = directory.with_file_name("local.fast-project.desktop");
+            let store =
+                Store::open(directory.clone(), Some(&legacy)).map_err(std::io::Error::other)?;
             app.manage(AppState {
                 store: Mutex::new(store),
                 operation_busy: Arc::new(AtomicBool::new(false)),
                 cancel: AtomicBool::new(false),
             });
+            // Windows 的 localStorage 属于 WebView2 配置目录。已有用户沿用原配置，
+            // 避免直接拷贝可能被占用的浏览器数据库。全新安装使用新版默认路径。
+            let mut window = tauri::WebviewWindowBuilder::from_config(
+                app.handle(),
+                &app.config().app.windows[0],
+            )?;
+            if !directory.join("EBWebView").exists() && legacy.join("EBWebView").is_dir() {
+                window = window.data_directory(legacy);
+            }
+            window.build()?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -491,7 +504,7 @@ pub fn run() {
             import_config
         ])
         .run(tauri::generate_context!())
-        .expect("Fast Project 启动失败，请检查用户数据目录权限");
+        .expect("CodeNest 启动失败，请检查用户数据目录权限");
 }
 
 #[cfg(test)]
