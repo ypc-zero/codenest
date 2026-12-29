@@ -2,7 +2,7 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { Check, Code, Copy, FolderOpen, GitBranch, LayoutGrid, List, MoreHorizontal, PanelRight, Pencil, Plus, Search, Star, Terminal, Trash2, X } from '@lucide/vue'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { act, addProject, choosePath, clone, copyPath, data, defaultTool, launch, launching, pending, projectDraft, saveProjectField } from '@/composables/useWorkspace'
+import { act, addProject, clone, copyPath, data, defaultTool, launch, launching, pending, projectDraft, repairProject as repair, saveProjectField } from '@/composables/useWorkspace'
 import { ask } from '@/composables/useDialog'
 import { appearance } from '@/composables/useAppearance'
 import { filterProjects, projectMark, projectName, projectPathLabel, projectRange } from '@/lib/projects'
@@ -186,11 +186,6 @@ async function removeProjects(ids: string[]) {
   const confirmed = new Set(ids)
   const visible = filtered.value.filter(p => confirmed.has(p.id)).map(p => p.id)
   if (visible.length && await act({ type: 'remove_projects', ids: visible }, '项目记录已移除')) clearSelection()
-}
-/** 修正失效路径，保留原项目标识及资料。 */
-async function repair(project: Project) {
-  const path = await choosePath()
-  if (path) await act({ type: 'repair_project', id: project.id, path }, '路径已修正')
 }
 /** 先查项目覆盖的默认工具，未配置或停用时交给选择器。 */
 function openDefault(project: Project, kind: 'editor' | 'terminal' = 'editor') {

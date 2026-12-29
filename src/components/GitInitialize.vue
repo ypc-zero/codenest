@@ -14,14 +14,14 @@ const props = defineProps<{
   /** 仅指本标签已发出的初始化操作。 */ initializing: boolean
 }>()
 /** 上层统一处理写入、状态读回和错误反馈。 */
-const emit = defineEmits<{ initialize: [request: InitRequest]; refresh: []; back: [] }>()
+const emit = defineEmits<{ initialize: [request: InitRequest]; refresh: []; repair: []; back: [] }>()
 /** 各类目录错误的标题和恢复建议，底层诊断原样补充显示。 */
 const reasons: Record<GitDirectory['kind'], [string, string]> = {
   plain: ['此目录尚未使用 Git', ''],
   repository: ['无法读取已有仓库', '请检查仓库状态后重新读取。'],
   bare: ['这是一个裸仓库', '请打开含有工作树的目录，才能查看文件和提交改动。'],
   missingGit: ['未找到 Git', '请安装 Git for Windows，确认终端可以运行 git，再重新打开 CodeNest。'],
-  unavailable: ['项目目录无法访问', '请检查磁盘连接和访问权限，或在项目总览中修正路径。'],
+  unavailable: ['项目目录无法访问', '请检查磁盘连接和访问权限。项目已移动时，可重新选择目录并保留原有资料。'],
   blocked: ['无法安全初始化', '请检查当前目录和上级目录中的 Git 数据，然后重新读取。'],
 }
 /** 预览阶段只修改表单状态，不触发目录写入。 */
@@ -78,6 +78,7 @@ function confirm() {
       <p v-if="directory.message && directory.message !== reasons[directory.kind][1]" class="diagnostic">{{ directory.message }}</p>
       <footer>
         <button class="btn" type="button" @click="emit('back')">返回总览</button>
+        <button v-if="directory.kind === 'unavailable'" class="btn" type="button" :disabled="busy || previewGit || !active" @click="emit('repair')">修正路径</button>
         <button class="btn primary" type="button" :disabled="busy" @click="emit('refresh')">重新读取</button>
       </footer>
     </section>

@@ -65,8 +65,8 @@ export function saveProjectField(id: string, field: 'alias' | 'description', val
   })
 }
 
-/** 允许单字段编辑在队列内合并最新资料。浏览器修改只保存到预览专用 localStorage。 */
-export function act(request: Action | (() => Extract<Action, { type: 'save_project' }>), message = '已保存') {
+/** 在队列内使用最新资料保存字段或修正路径。浏览器修改只保存到预览专用 localStorage。 */
+export function act(request: Action | (() => Extract<Action, { type: 'save_project' | 'repair_project' }>), message = '已保存') {
   return change(async () => {
     const action = typeof request === 'function' ? request() : request
     const previous = data.value
@@ -115,6 +115,19 @@ export async function choosePath(folder = true): Promise<string | null> {
   if (!native) { notify('请在桌面应用中选择本机文件或目录', true); return null }
   try { return await open({ directory: folder, multiple: false, title: folder ? '选择项目目录' : '选择可执行程序', filters: folder ? undefined : [{ name: '可执行程序', extensions: ['exe'] }] }) as string | null }
   catch (error) { notify(String(error), true); return null }
+}
+
+/** 列表和 Git 入口共用的路径修正。选择目录期间如有其他操作改换路径，拒绝覆盖新记录。 */
+export async function repairProject(project: Project): Promise<boolean> {
+  const { id, path: previous } = project
+  const path = await choosePath()
+  if (!path) return false
+  return act(() => {
+    if (data.value.projects.find(item => item.id === id)?.path !== previous) {
+      throw new Error('项目已移除或路径已改变，请重新选择项目。')
+    }
+    return { type: 'repair_project', id, path }
+  }, '路径已修正')
 }
 
 /** 添加或找到真实目录，返回可用于虚拟列表定位的项目标识；取消或失败返回空。 */

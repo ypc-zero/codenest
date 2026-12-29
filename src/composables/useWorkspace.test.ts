@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
 import { previewData } from '@/lib/preview'
-import { act, addProject, data, launch, notice, pending, projectDraft, saveProjectField } from './useWorkspace'
+import { act, addProject, data, launch, notice, pending, projectDraft, repairProject, saveProjectField } from './useWorkspace'
 
 // 桌面命令由 Rust 测试覆盖。这里固定命令返回值，校验界面收到成功或失败后的状态。
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: vi.fn() }))
@@ -62,6 +62,22 @@ describe('桌面命令结果与项目列表同步', () => {
     expect(await saveProjectField(id, 'alias', '过期')).toBe(false)
     expect(await projectDraft(id)).toBeNull()
     expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('修正路径保留原项目，取消或期间路径发生变化时不再覆盖', async () => {
+    const item = data.value.projects[0]
+    const snapshot = previewData()
+    snapshot.projects[0].path = '新路径'
+    vi.mocked(open).mockResolvedValueOnce(null).mockResolvedValue('新路径')
+    vi.mocked(invoke).mockResolvedValueOnce(snapshot)
+    expect(await repairProject(item)).toBe(false)
+    const stale = repairProject(item)
+    item.path = '已被另一个操作修正'
+    expect(await stale).toBe(false)
+    expect(invoke).not.toHaveBeenCalled()
+    expect(await repairProject(item)).toBe(true)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('apply_action', { action: { type: 'repair_project', id: item.id, path: '新路径' } })
+    expect(data.value.projects[0].path).toBe('新路径')
   })
 
   it('重复添加返回原标识，即使选择器返回的是不同路径拼写', async () => {
