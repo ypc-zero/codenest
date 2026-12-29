@@ -1,3 +1,4 @@
+mod git;
 mod launcher;
 mod model;
 mod scanner;
@@ -6,6 +7,7 @@ mod store;
 use model::{now, Snapshot};
 use std::{
     fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -47,6 +49,104 @@ impl Drop for WorkspaceOperation {
 #[tauri::command]
 async fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
     Ok(state.store.lock().map_err(|_| "数据锁异常")?.data.clone())
+}
+
+/// 从已保存的项目取得路径。锁仅用于读取配置，运行 Git 期间允许扫描和编辑继续。
+fn git_project_path(state: &AppState, project_id: &str) -> Result<PathBuf, String> {
+    let store = state.store.lock().map_err(|_| "数据锁异常")?;
+    store
+        .data
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .map(|project| PathBuf::from(&project.path))
+        .ok_or_else(|| "项目记录已移除，请返回项目列表".into())
+}
+
+/// 从已保存的项目解析目录，在阻塞任务池执行 Git 操作，期间不持有数据库锁。
+async fn run_project_git<T: Send + 'static>(
+    state: &AppState,
+    project_id: &str,
+    operation: impl FnOnce(PathBuf) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let directory = git_project_path(state, project_id)?;
+    tauri::async_runtime::spawn_blocking(move || operation(directory))
+        .await
+        .map_err(|e| format!("后台 Git 操作失败：{e}"))?
+}
+
+/// 在后台读取所选工作树，首页和其他项目不会触发查询。
+#[tauri::command]
+async fn git_repository(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::GitRepository, String> {
+    run_project_git(&state, &project_id, |dir| git::repository(&dir)).await
+}
+
+/// 使用用户选中的改动层与仓库相对路径读取差异，重命名项同时传入旧路径。
+#[tauri::command]
+async fn git_file_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    layer: git::GitLayer,
+    path: String,
+    original_path: Option<String>,
+    expected: Option<String>,
+) -> Result<git::GitDiff, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::file_diff(
+            &dir,
+            layer,
+            &path,
+            original_path.as_deref(),
+            expected.as_deref(),
+        )
+    })
+    .await
+}
+
+/// 打开 Git 文件或在资源管理器定位。编辑器从已保存设置中取得，不接受前端指定的程序。
+#[tauri::command]
+async fn git_open_file(
+    state: State<'_, AppState>,
+    project_id: String,
+    root: String,
+    path: String,
+    reveal: bool,
+) -> Result<(), String> {
+    let (project, editor) = {
+        let store = state.store.lock().map_err(|_| "数据锁异常")?;
+        let project = store
+            .data
+            .projects
+            .iter()
+            .find(|item| item.id == project_id)
+            .ok_or("项目记录已移除")?;
+        let editor = if reveal {
+            None
+        } else {
+            let id = project
+                .editor_id
+                .as_ref()
+                .or(store.data.settings.editor_id.as_ref())
+                .ok_or("请先设置默认编辑器")?;
+            let tool = store
+                .data
+                .tools
+                .iter()
+                .find(|tool| &tool.id == id && tool.enabled && tool.kind == "editor")
+                .ok_or("默认编辑器不可用，请检查打开方式")?;
+            Some(tool.clone())
+        };
+        (project.clone(), editor)
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let file = git::changed_file(std::path::Path::new(&project.path), &root, &path)?;
+        launcher::open_file(editor.as_ref(), &project, &file)
+    })
+    .await
+    .map_err(|e| format!("打开 Git 文件失败：{e}"))?
 }
 
 /// 编辑操作串行提交；扫描时禁止修改来源结构，避免来源规则中途变化。
@@ -284,6 +384,9 @@ pub fn run() {
             apply_action,
             undo_removal,
             add_project,
+            git_repository,
+            git_file_diff,
+            git_open_file,
             start_scan,
             cancel_scan,
             open_project,

@@ -141,6 +141,27 @@ pub fn expand(template: &str, project: &Project) -> String {
 
 /// 启动已保存工具，参数保持独立；终端在新控制台中运行。
 pub fn launch(tool: &Tool, project: &Project) -> Result<(), String> {
+    launch_target(tool, project, None)
+}
+
+/// Git 文件操作只接受后端核验后的绝对路径。编辑器复用项目默认设置，资源管理器直接选中文件。
+pub fn open_file(editor: Option<&Tool>, project: &Project, file: &Path) -> Result<(), String> {
+    // Git for Windows 返回的根目录可含正斜杠，资源管理器的 /select 参数使用原生分隔符。
+    #[cfg(windows)]
+    let native_file = file.to_string_lossy().replace('/', "\\");
+    #[cfg(windows)]
+    let file = Path::new(&native_file);
+    if let Some(tool) = editor {
+        return launch_target(tool, project, Some(file));
+    }
+    let windows = std::env::var_os("SystemRoot").ok_or("找不到 Windows 目录")?;
+    let mut command = Command::new(PathBuf::from(windows).join("explorer.exe"));
+    command.arg("/select,").arg(file);
+    spawn(command)
+}
+
+/// 打开单文件时只替换独立的路径参数，保留自定义选项、项目名称和原工作目录。
+fn launch_target(tool: &Tool, project: &Project, file: Option<&Path>) -> Result<(), String> {
     if !tool.enabled {
         return Err("此工具已停用".into());
     }
@@ -154,9 +175,19 @@ pub fn launch(tool: &Tool, project: &Project) -> Result<(), String> {
         return Err("工作目录必须是存在的绝对目录".into());
     }
     let mut command = Command::new(program);
-    command
-        .args(tool.args.iter().map(|arg| expand(arg, project)))
-        .current_dir(cwd);
+    command.current_dir(cwd);
+    let mut extra_target = file;
+    for arg in &tool.args {
+        if let Some(path) = file.filter(|_| arg == "{project_path}") {
+            command.arg(path);
+            extra_target = None;
+        } else {
+            command.arg(expand(arg, project));
+        }
+    }
+    if let Some(path) = extra_target {
+        command.arg(path);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -167,6 +198,11 @@ pub fn launch(tool: &Tool, project: &Project) -> Result<(), String> {
             0x08000000
         });
     }
+    spawn(command)
+}
+
+/// 启动后立即返回；由后台线程回收子进程。
+fn spawn(mut command: Command) -> Result<(), String> {
     let mut child = command.spawn().map_err(|e| format!("启动程序失败：{e}"))?;
     std::thread::spawn(move || {
         let _ = child.wait();
