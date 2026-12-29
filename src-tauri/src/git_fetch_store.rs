@@ -1,16 +1,13 @@
 //! 把可取消的传输与真实仓库中的引用事务分开。Git 对象可复用，临时引用不对历史页可见。
 
 use super::target::{Target, CHANGED};
-use crate::git::{bounded, git_command, tracking::query, validate_oid, write, METADATA_LIMIT};
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::Command,
+use crate::git::{
+    bounded, git_command,
+    transport::{self, Sandbox},
+    validate_oid, write, METADATA_LIMIT,
 };
-use tempfile::TempDir;
+use std::{collections::BTreeMap, path::Path, process::Command};
 
-/// 准备失败时只给出固定提示，配置文件和 Git 原始输出可能包含私有路径与连接信息。
-const PREPARE: &str = "无法准备临时获取目录，请检查 Git 版本、磁盘空间和目录权限。";
 /// 引用锁冲突或版本变化都保留原锁，不尝试删除其他 Git 进程的文件。
 const PUBLISH: &str = "无法更新跟踪分支，请检查引用是否已变化或被其他 Git 操作锁定。";
 /// 非标准符号引用不参与批量更新，避免通过别名影响用户在另一处看到的引用。
@@ -22,24 +19,10 @@ type Tips = BTreeMap<String, String>;
 /// 使用一次性裸仓保存下载期间的引用和锁，只把对象写入原仓库的 Git 对象库。
 /// TempDir 随任务释放，无论下载成功、失败还是中途取消，都不在原仓库留下临时引用。
 pub(super) struct Download {
-    /// 只有本任务实例拥有此目录，不接收前端提供的临时目录或文件路径。
-    directory: TempDir,
-    /// 由 Git 解析的原对象库绝对路径，不拼接项目的 .git 以兼容关联工作树。
-    objects: PathBuf,
+    /// 临时裸仓和共享对象库共同定义这次下载的隔离边界。
+    sandbox: Sandbox,
     /// 启动前已有的引用，生成最终事务时用作每个目标的期望旧值。
     before: Tips,
-}
-
-/// 临时仓库只使用进程参数提供的配置，避免个人配置、条件 include 或默认模板再次指定远端。
-fn isolated(path: &Path) -> Command {
-    let mut cmd = git_command(path);
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .arg("--no-replace-objects");
-    cmd
 }
 
 /// 按 Git 的结构化字段检查所有跟踪引用。仅允许自己的远端 HEAD 指向同一前缀下的分支。
@@ -118,79 +101,31 @@ fn apply(mut cmd: Command, before: &Tips, after: &Tips) -> Result<(), String> {
 }
 
 impl Download {
-    /// 建立和原仓库一致的对象格式。复制已有远端分支的标识供 Git 协商，避免每次重传全部历史。
+    /// 下载前把已有远端分支复制到临时裸仓，协商时避免反复下载整个历史。
     pub(super) fn prepare(target: &Target) -> Result<Self, String> {
-        let info = query(
-            &target.root,
-            &[
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-path",
-                "objects",
-                "--show-object-format",
-                "--is-shallow-repository",
-            ],
-        )?
-        .ok_or(PREPARE)?;
-        let mut fields = std::str::from_utf8(&info).map_err(|_| PREPARE)?.lines();
-        let objects = PathBuf::from(fields.next().ok_or(PREPARE)?);
-        let format = fields.next().ok_or(PREPARE)?;
-        if !objects.is_absolute() || !matches!(format, "sha1" | "sha256") {
-            return Err(PREPARE.into());
-        }
-        if fields.next() != Some("false") {
-            return Err("此仓库包含浅克隆边界，请在终端获取以保留原有深度。".into());
-        }
-        let directory = tempfile::Builder::new()
-            .prefix("codenest-fetch-")
-            .tempdir()
-            .map_err(|_| PREPARE)?;
-        let mut init = isolated(directory.path());
-        init.args([
-            "init",
-            "--bare",
-            "--quiet",
-            "--template=",
-            "--initial-branch=idle",
-        ])
-        .arg(format!("--object-format={format}"));
-        write::execute(init, None).map_err(|_| PREPARE)?;
+        let sandbox = Sandbox::prepare(&target.root)?;
         let before = tips(git_command(&target.root), &target.view.remote)?;
-        let download = Self {
-            directory,
-            objects,
-            before,
-        };
+        let download = Self { sandbox, before };
         apply(
-            download.command(&target.root),
+            download.sandbox.command(&target.root),
             &Tips::new(),
             &download.before,
         )?;
         Ok(download)
     }
 
-    /// 工作目录仍是原项目根，保证相对文件远端的含义不变。仅引用与配置定位到临时仓库。
-    fn command(&self, root: &Path) -> Command {
-        let mut cmd = isolated(root);
-        cmd.env("GIT_DIR", self.directory.path())
-            .env("GIT_OBJECT_DIRECTORY", &self.objects);
-        cmd
-    }
-
-    /// 用 Git 的进程级配置固定已展开的单一地址。命令行、临时配置文件和引用日志都不含地址。
+    /// 只向确认后的获取进程传入单一连接，其他查询保持离线。
     pub(super) fn transport(&self, target: &Target) -> Command {
-        let mut cmd = self.command(&target.root);
-        cmd.env("GIT_CONFIG_COUNT", target.connection.len().to_string());
-        for (index, (key, value)) in target.connection.iter().enumerate() {
-            cmd.env(format!("GIT_CONFIG_KEY_{index}"), key)
-                .env(format!("GIT_CONFIG_VALUE_{index}"), value);
-        }
-        cmd
+        transport::connect(
+            self.sandbox.command(&target.root),
+            &target.connection,
+            target.protocol,
+        )
     }
 
     /// 读取已完整传输的引用，确保真实仓库还与传输前一致。最终事务仍使用旧值校验防止竞态。
     pub(super) fn finish(&self, target: &Target) -> Result<Tips, String> {
-        let received = tips(self.command(&target.root), &target.view.remote)?;
+        let received = tips(self.sandbox.command(&target.root), &target.view.remote)?;
         if tips(git_command(&target.root), &target.view.remote)? != self.before {
             return Err(CHANGED.into());
         }
