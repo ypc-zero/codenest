@@ -149,10 +149,22 @@ struct GitOutput {
 }
 
 impl GitOutput {
+    /// Git for Windows 会对某些管理路径按字节计长。仓库仍在磁盘上，不能把这类
+    /// 失败当作普通目录。只匹配 Git 自己的完整诊断，保留其他失败的原有处理。
+    fn directory_hint(&self) -> Option<&'static str> {
+        (self.status.code() == Some(128)
+            && self.stdout.is_empty()
+            && self.stderr.trim_end() == "fatal: '$GIT_DIR' too big")
+            .then_some("Git 无法读取过长的仓库管理路径。请核对主仓库所在路径和关联工作树的 core.worktree 设置，确认终端可运行 git status 后重新读取。")
+    }
+
     /// 检查退出状态，同时给可预期的普通目录和裸仓库提供中文说明。
     fn checked(self) -> Result<Vec<u8>, String> {
         if self.status.success() {
             return Ok(self.stdout);
+        }
+        if let Some(hint) = self.directory_hint() {
+            return Err(hint.into());
         }
         if self.stderr.contains("not a git repository") {
             return Err("这个项目目录不属于 Git 仓库。".into());

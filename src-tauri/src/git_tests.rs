@@ -85,6 +85,29 @@ impl Drop for Fixture {
     }
 }
 
+/// 管理路径过长的诊断只适用于 Git 的明确拒绝。其他错误即使引述同一行也不能被替换。
+#[cfg(windows)]
+#[test]
+fn long_admin_path_provides_specific_read_only_advice() {
+    use std::os::windows::process::ExitStatusExt;
+    let failure = |code: u32, stderr: &str| GitOutput {
+        status: std::process::ExitStatus::from_raw(code),
+        stdout: Vec::new(),
+        stderr: stderr.to_owned(),
+    };
+    let message = "fatal: '$GIT_DIR' too big\r\n";
+    let advice = failure(128, message).checked().unwrap_err();
+    assert!(advice.contains("仓库管理路径") && advice.contains("git status"));
+    assert!(!advice.contains("$GIT_DIR"));
+    assert!(failure(1, message).directory_hint().is_none());
+    let mut with_stdout = failure(128, message);
+    with_stdout.stdout = b"partial output".to_vec();
+    assert!(with_stdout.directory_hint().is_none());
+    assert!(failure(128, &format!("其他诊断\n{message}"))
+        .directory_hint()
+        .is_none());
+}
+
 /// 文件打开入口只接受匹配仓库的当前改动，校验过程不会拉起外部程序。
 #[test]
 fn open_file_checks_root_and_current_changes() {

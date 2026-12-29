@@ -168,6 +168,10 @@ fn probe(mut cmd: Command) -> Result<Option<(&'static str, String)>, String> {
             _ => ("blocked", "此处属于 Git 管理目录或工作树状态异常。".into()),
         }));
     }
+    // 工作台首次进入与手动重读应给出相同的恢复建议，不提供覆盖已有仓库的操作。
+    if let Some(hint) = result.directory_hint() {
+        return Err(hint.into());
+    }
     if result.status.code() != Some(128)
         || !result.stdout.is_empty()
         || result.stderr.trim_end() != NOT_REPOSITORY
