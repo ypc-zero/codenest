@@ -35,6 +35,11 @@ function preferredRemote(item: GitTracking) {
   return item.remotes.length === 1 ? item.remotes[0] : ''
 }
 
+/** 原生命令返回中文字符串，本地校验抛出 Error。两者都只显示给用户的提示正文。 */
+function messageOf(cause: unknown) {
+  return cause instanceof Error ? cause.message : String(cause)
+}
+
 /** 将跟踪查询与获取预览分开计数，晚到的结果不能改变用户已经确认的目标。 */
 export function useGitRemote(ctx: RemoteContext) {
   /** 当前工作树的上游快照，只有本地查询可以赋值。 */
@@ -90,7 +95,7 @@ export function useGitRemote(ctx: RemoteContext) {
     return !previewGit && opened.value && ctx.active() && !ctx.updating.value && !loading.value
       && !fetching.value && !checking.value && !!view?.token && !!repo && !!repo.writeToken
       && view.expected === repo.writeToken && view.root === repo.root && view.remote === selected.value
-      && !!tracking.value?.remotes.includes(view.remote)
+      && !problem.value && readKey === statusKey.value && !!tracking.value?.remotes.includes(view.remote)
   })
 
   /** 丢弃敏感操作前的确认状态，不保留完整连接信息或重试请求。 */
@@ -127,7 +132,7 @@ export function useGitRemote(ctx: RemoteContext) {
       }
       preview.value = { ...result, expected: repo.writeToken }
     } catch (cause) {
-      if (current === checkSequence) problem.value = String(cause)
+      if (current === checkSequence) problem.value = messageOf(cause)
     } finally {
       if (current === checkSequence) checking.value = false
     }
@@ -152,12 +157,13 @@ export function useGitRemote(ctx: RemoteContext) {
       tracking.value = result
       if (opened.value && !problem.value) {
         const remote = result.remotes.includes(selected.value) ? selected.value : preferredRemote(result)
-        await choose(remote)
+        // 预检有自己的序号和忙碌状态。改选远端后，旧预检不能继续阻塞当前目标。
+        void choose(remote)
       }
     } catch (cause) {
       if (request === readSequence && key === statusKey.value) {
         tracking.value = null
-        error.value = String(cause)
+        error.value = messageOf(cause)
       }
     } finally {
       if (request === readSequence) {
@@ -211,7 +217,7 @@ export function useGitRemote(ctx: RemoteContext) {
       await ctx.fetchRemote({ remote: view.remote, expected: view.expected, token: view.token, operationId: id })
       if (operation.value?.id === id) opened.value = false
     } catch (cause) {
-      if (operation.value?.id === id && opened.value) problem.value = String(cause)
+      if (operation.value?.id === id && opened.value) problem.value = messageOf(cause)
     } finally {
       if (operation.value?.id === id) {
         operation.value = null
@@ -239,6 +245,13 @@ export function useGitRemote(ctx: RemoteContext) {
   watch(projectKey, reset, { flush: 'sync' })
   // 只有前台标签为引用变化付出查询成本。后台移走的仓库不能继续展示过期的确认入口。
   watch(() => [ctx.active(), ctx.updating.value, statusKey.value, ctx.repository.value?.writeToken, fetching.value], () => {
+    // 读回可能重建同名分支的相同版本。主动撤销在途查询，否则相同的键会让旧请求阻止新预检。
+    if (!fetching.value && ctx.updating.value && (loading.value || checking.value)) {
+      ++readSequence
+      readKey = null
+      loading.value = false
+      invalidatePreview()
+    }
     if (!ctx.active()) {
       close()
       return
@@ -255,7 +268,8 @@ export function useGitRemote(ctx: RemoteContext) {
       close()
     }
     if (readKey !== statusKey.value) void read()
-    else if (opened.value && preview.value && preview.value.expected !== repo.writeToken) void choose(selected.value)
+    else if (opened.value && selected.value && !problem.value && !loading.value && !checking.value
+      && preview.value?.expected !== repo.writeToken) void choose(selected.value)
   }, { immediate: true })
 
   return { opened, tracking, selected, preview, checking, loading, error, problem, summary, label,

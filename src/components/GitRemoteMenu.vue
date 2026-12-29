@@ -80,7 +80,7 @@ function refresh() {
                 <dt>上游</dt><dd><bdi class="mono">{{ tracking.upstream || '—' }}</bdi><span v-if="tracking.upstreamRemote === '.'">（本地分支）</span></dd>
               </dl>
               <p :class="{ attention }">{{ summary }}</p>
-              <p class="quiet">按本机已有引用计算，远端可能已有新提交。</p>
+              <p v-if="tracking.upstreamRemote && tracking.upstreamRemote !== '.'" class="quiet">按本机已有引用计算，远端可能已有新提交。</p>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>在终端中添加远端后，可在这里重新读取。</p>

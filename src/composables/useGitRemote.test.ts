@@ -83,6 +83,40 @@ describe('工作台上游与远端获取', () => {
     expect(fetchRemote).not.toHaveBeenCalled()
   })
 
+  it('上游查询期间短暂读回相同版本时，读回完成后恢复面板预检', async () => {
+    const old = deferred<GitTracking>()
+    vi.mocked(loadGitTracking).mockReturnValueOnce(old.promise)
+    const { menu, updating, repository, fetchRemote } = mount()
+    menu.open()
+    updating.value = true
+    await settle()
+    old.finish(local)
+    await settle()
+    expect(menu.canConfirm.value).toBe(false)
+    repository.value = { ...snapshot }
+    updating.value = false
+    await settle()
+    expect(menu.canConfirm.value).toBe(true)
+    expect(previewGitFetch).toHaveBeenCalledTimes(1)
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it('工作树暂时消失后不等待旧上游请求，迟到结果不覆盖同分支新状态', async () => {
+    const old = deferred<GitTracking>()
+    vi.mocked(loadGitTracking).mockReturnValueOnce(old.promise)
+    const { menu, updating, repository } = mount()
+    updating.value = true
+    repository.value = null
+    await settle()
+    repository.value = { ...snapshot }
+    updating.value = false
+    await settle()
+    expect(menu.label.value).toBe('↑2 ↓3')
+    old.finish({ ...local, behind: 9 })
+    await settle()
+    expect(menu.label.value).toBe('↑2 ↓3')
+  })
+
   it('先核对当前上游远端，切换目标会作废旧预览，迟到的结果不能覆盖新选择', async () => {
     const stale = deferred<FetchPreview>()
     vi.mocked(previewGitFetch).mockReturnValueOnce(stale.promise)
@@ -93,6 +127,7 @@ describe('工作台上游与远端获取', () => {
     await menu.confirm()
     expect(fetchRemote).not.toHaveBeenCalled()
     await menu.choose('backup')
+    expect(menu.canConfirm.value).toBe(true)
     stale.finish(target)
     await settle()
     expect(menu.preview.value?.remote).toBe('backup')
@@ -179,7 +214,7 @@ describe('工作台上游与远端获取', () => {
     const { menu, fetchRemote } = mount()
     menu.open()
     await settle()
-    expect(menu.error.value).toContain('检出状态')
+    expect(menu.error.value).toBe('检出状态已变化，请刷新仓库后重试。')
     vi.mocked(previewGitFetch).mockResolvedValueOnce({ ...target, remote: '错误' })
     menu.retry()
     await settle()
