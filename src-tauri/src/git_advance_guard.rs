@@ -13,6 +13,47 @@ use std::{
 /// 直接传给 ls-files 的路径参数总字节预算，给 Windows 的命令行引号、Git 选项及可执行文件路径留出余量。
 const PATH_ARGUMENT_LIMIT: usize = 16 * 1024;
 
+/// 工作树清单不完整、分支被重复检出或唯一持有者与本次操作的真实根目录不一致时，统一拒绝移动共享引用。
+const CHECKOUT_CONFLICT: &str = "无法确认当前分支仅由这一棵工作树检出，请先检查关联工作树。";
+
+/// 按 NUL 分隔的工作树记录配对路径和分支，保留路径中的空格和换行。只有目标分支的持有者需要解析
+/// 真实路径，其他分支对应的离线或待清理工作树不应阻止本次快进。
+fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> {
+    let mut command = git_command(root);
+    command.args(["worktree", "list", "--porcelain", "-z"]);
+    let bytes = bounded(command, STATUS_LIMIT, "关联工作树清单")?;
+    let entries =
+        std::str::from_utf8(&bytes).map_err(|_| "无法识别关联工作树的路径或分支编码。")?;
+    let expected = format!("refs/heads/{branch}");
+    let folded = expected.to_uppercase();
+    let mut owner = None;
+    for entry in entries.split_terminator("\0\0") {
+        let mut fields = entry.split('\0');
+        let path = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+            .ok_or(CHECKOUT_CONFLICT)?;
+        for name in fields.filter_map(|field| field.strip_prefix("branch ")) {
+            if name == expected {
+                if owner.replace(Path::new(path)).is_some() {
+                    return Err(CHECKOUT_CONFLICT.into());
+                }
+            } else if cfg!(windows) && name.to_uppercase() == folded {
+                // 强制检出可以绕过 Git 的名称占用检查。大小写变体在 Windows 上可能实际共用同一松散引用。
+                return Err(CHECKOUT_CONFLICT.into());
+            }
+        }
+    }
+    let owner = owner
+        .filter(|path| path.is_absolute())
+        .ok_or(CHECKOUT_CONFLICT)?;
+    let actual = owner.canonicalize().map_err(|_| CHECKOUT_CONFLICT)?;
+    if actual != root.canonicalize().map_err(|_| CHECKOUT_CONFLICT)? {
+        return Err(CHECKOUT_CONFLICT.into());
+    }
+    Ok(())
+}
+
 /// 快进还会写入 ORIG_HEAD 和当前分支。提前拒绝已有的引用锁，避免工作树更新后才发现分支不能移动。
 /// ORIG_HEAD 属于本工作树，分支引用属于公共目录。reftable 用统一的表清单锁代替各分支的松散引用锁。
 fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), String> {
@@ -47,18 +88,29 @@ fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), S
             return Err(format!("Git 正在更新{name}，请稍后刷新再快进。"));
         }
     }
-    // 外部工具可强制将同一分支检出到两棵树。只移动共享引用会让另一棵树的索引与 HEAD 分离。
-    let mut command = git_command(root);
-    command.args(["worktree", "list", "--porcelain", "-z"]);
-    let entries = bounded(command, STATUS_LIMIT, "关联工作树清单")?;
-    let expected = format!("branch refs/heads/{branch}");
-    if entries
-        .split(|byte| *byte == 0)
-        .filter(|row| *row == expected.as_bytes())
-        .count()
-        != 1
-    {
-        return Err("无法确认当前分支仅由这一棵工作树检出，请先检查关联工作树。".into());
+    protect_checkout(root, branch)
+}
+
+/// Windows 下两个尚未落盘的目标可能占用同一路径，或一个目标文件恰好是另一个目标的上级目录。
+/// 为每个文件名补上目录分隔符后排序，相同路径和所有下级路径都会紧随该项，检查相邻项即可。
+/// 例如 FOO/ 与 FOO/BAR/ 冲突，FOO-NEW/ 则不会误报，也不能插入两者之间掩盖冲突。
+fn protect_target_paths(paths: Vec<&str>) -> Result<(), String> {
+    let mut targets: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let mut key = path.to_uppercase();
+            key.push('/');
+            (key, path)
+        })
+        .collect();
+    targets.sort_unstable();
+    for pair in targets.windows(2) {
+        if pair[1].0.starts_with(&pair[0].0) {
+            return Err(format!(
+                "快进目标在 Windows 上存在大小写重名或文件与目录冲突，请先核对“{}”和“{}”。",
+                pair[0].1, pair[1].1
+            ));
+        }
     }
     Ok(())
 }
@@ -180,6 +232,7 @@ pub fn check(
     let paths = std::str::from_utf8(&bytes).map_err(|_| "快进改动路径编码无法识别。")?;
     let mut fields = paths.split_terminator('\0');
     let mut tracked = BTreeSet::new();
+    let mut targets = Vec::new();
     while let Some(status) = fields.next() {
         if !matches!(status, "A" | "M" | "D" | "T") {
             return Err("无法识别快进改动类型，请刷新后重试。".into());
@@ -194,9 +247,23 @@ pub fn check(
             return Err(format!("快进会覆盖{kind}，请先处理此路径：{path}"));
         }
         protect_path(root, path, status == "A")?;
+        // 删除项只在原提交中存在。其余改动除核对磁盘外，还需检查它们在目标中能否同时存在。
+        if cfg!(windows) && status != "D" {
+            targets.push(path);
+        }
         if status != "A" {
             tracked.insert(path);
         }
+    }
+    if !targets.is_empty() {
+        // 同路径的上游改动已在上面拒绝，剩余未暂存删除的路径仍在目标树中。磁盘查不到这些文件，
+        // 也不能让新增的大小写变体重建已删除文件，或把它们改成新文件的上级目录。
+        targets.extend(
+            local
+                .into_iter()
+                .filter_map(|(path, status)| (status == 'D').then_some(path)),
+        );
+        protect_target_paths(targets)?;
     }
     protect_index(root, tracked)?;
     protect_references(root, &git_dir, &snapshot.branch)
