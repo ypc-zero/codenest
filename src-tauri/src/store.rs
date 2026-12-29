@@ -2,18 +2,39 @@ use crate::model::*;
 use rusqlite::{Connection, OptionalExtension};
 use serde::Deserialize;
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
 
 /// 数据库连接与当前快照；通过外层 Mutex 串行化每次短事务。
 pub struct Store {
+    /// 仅保留最近一次移除前的快照，下一次成功写入即失效，不进入备份。
+    removal: Option<(std::time::Instant, Snapshot)>,
     /// 只有此连接写入业务数据，避免多个快照互相覆盖。
     connection: Connection,
     /// 最近成功提交的内存快照。
     pub data: Snapshot,
     /// 用户应用数据目录，备份存放在同目录。
     pub directory: PathBuf,
+}
+
+/// 导入前核对目录身份。可访问目录采用扫描器使用的规范路径；
+/// 离线路径保留原文，使用路径组件比较等价的分隔符、末尾分隔符和单点。
+pub fn prepare_import(mut data: Snapshot) -> Result<Snapshot, String> {
+    validate(&data)?;
+    let mut identities = HashSet::new();
+    for project in &mut data.projects {
+        let canonical = normalize(&project.path);
+        project.available = canonical.is_ok();
+        if let Ok(path) = canonical {
+            project.path = path;
+        }
+        if !identities.insert(PathBuf::from(&project.path)) {
+            return Err(format!("多个项目指向同一目录：{}", project.path));
+        }
+    }
+    Ok(data)
 }
 
 impl Store {
@@ -56,6 +77,7 @@ impl Store {
             project.available = Path::new(&project.path).is_dir();
         }
         Ok(Self {
+            removal: None,
             connection,
             data,
             directory,
@@ -69,8 +91,30 @@ impl Store {
         let transaction = self.connection.transaction().map_err(|e| e.to_string())?;
         transaction.execute("INSERT INTO application_state(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload", [json]).map_err(|e| e.to_string())?;
         transaction.commit().map_err(|e| e.to_string())?;
+        self.removal = None;
         self.data = next;
         Ok(())
+    }
+
+    /// 移除成功后才允许撤销，保留同一时刻的项目资料、顺序和来源忽略列表。
+    pub fn commit_action(&mut self, action: Action) -> Result<(), String> {
+        let removing = matches!(action, Action::RemoveProjects { .. });
+        let mut next = self.data.clone();
+        apply(&mut next, action)?;
+        let previous = removing.then(|| self.data.clone());
+        self.commit(next)?;
+        self.removal = previous.map(|snapshot| (std::time::Instant::now(), snapshot));
+        Ok(())
+    }
+
+    /// 撤销只能恢复服务端留存的最近一次移除，拒绝过期或跨越后续写入的请求。
+    pub fn undo_removal(&mut self) -> Result<(), String> {
+        let (_, previous) = self
+            .removal
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(10))
+            .ok_or("撤销已过期或项目清单已更新，请重新添加项目")?;
+        self.commit(previous.clone())
     }
 
     /// 导入前保存可直接重新导入的 JSON 备份，失败则停止导入。
@@ -178,15 +222,26 @@ pub fn merge_project(data: &mut Snapshot, path: String, source: Option<&Source>)
     true
 }
 
-/// 应用单个经过限定的编辑动作，所有动作均在克隆快照上执行以支持失败回滚。
+/// 手动添加或定位已有目录，同时解除该路径在所有来源中的忽略标记。
+pub fn add_manual_project(data: &mut Snapshot, input: &str) -> Result<(String, bool), String> {
+    let path = normalize(input)?;
+    for source in &mut data.sources {
+        source.ignored.retain(|p| p != &path);
+    }
+    let created = merge_project(data, path.clone(), None);
+    let project = data
+        .projects
+        .iter()
+        .find(|p| p.path == path)
+        .ok_or("项目不存在")?;
+    Ok((project.id.clone(), created))
+}
+
+/// 在快照副本上应用业务动作，失败时由调用方保留原数据。
 pub fn apply(data: &mut Snapshot, action: Action) -> Result<(), String> {
     match action {
         Action::AddProject { path } => {
-            let path = normalize(&path)?;
-            for source in &mut data.sources {
-                source.ignored.retain(|p| p != &path);
-            }
-            merge_project(data, path, None);
+            add_manual_project(data, &path)?;
         }
         Action::SaveProject { project } => {
             let target = data
@@ -222,6 +277,7 @@ pub fn apply(data: &mut Snapshot, action: Action) -> Result<(), String> {
             p.updated_at = now();
         }
         Action::RemoveProjects { ids } => {
+            let ids: HashSet<_> = ids.into_iter().collect();
             for p in data.projects.iter().filter(|p| ids.contains(&p.id)) {
                 for s in data
                     .sources
@@ -241,6 +297,7 @@ pub fn apply(data: &mut Snapshot, action: Action) -> Result<(), String> {
             group_id,
             favorite,
         } => {
+            let ids: HashSet<_> = ids.into_iter().collect();
             for p in data.projects.iter_mut().filter(|p| ids.contains(&p.id)) {
                 if change_group {
                     p.group_id = group_id.clone();

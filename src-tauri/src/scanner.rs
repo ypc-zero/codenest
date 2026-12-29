@@ -1,10 +1,15 @@
 use crate::{
-    model::{now, Source},
+    model::{now, Project, Source},
     store::merge_project,
-    AppState,
+    AppState, WorkspaceOperation,
 };
 use serde::Serialize;
-use std::{fs, path::PathBuf, sync::atomic::Ordering};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::Ordering,
+};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// 扫描进度事件，不伪造无法确定的总进度百分比。
@@ -117,17 +122,18 @@ pub(crate) fn walk_source(
                     continue;
                 }
             };
+            // 忽略的是当前项目记录；只有排除规则、隐藏目录或联接才跳过整棵子树。
+            if depth + 1 < source.depth {
+                stack.push((PathBuf::from(&path), depth + 1));
+            }
             if source.ignored.contains(&path) {
                 progress.skipped += 1;
                 continue;
             }
-            if found(path.clone())? {
+            if found(path)? {
                 progress.added += 1;
             } else {
                 progress.existing += 1;
-            }
-            if depth + 1 < source.depth {
-                stack.push((PathBuf::from(path), depth + 1));
             }
             if progress.processed % 16 == 0 {
                 report(progress);
@@ -167,27 +173,78 @@ fn scan_source(app: &AppHandle, source: &Source, progress: &mut Progress) -> Res
         },
     )?;
     if !progress.cancelled {
-        let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
-        let mut next = store.data.clone();
-        for p in next
-            .projects
-            .iter_mut()
-            .filter(|p| p.source_ids.contains(&source.id))
-        {
-            p.available = std::path::Path::new(&p.path).is_dir();
+        refresh_availability(&state, |p| p.source_ids.contains(&source.id))?;
+    }
+    Ok(())
+}
+
+/// 在锁外探测目录，只向当前仍指向同一路径的记录写回差异，保留并发编辑和路径修正。
+pub(crate) fn refresh_availability(
+    state: &AppState,
+    include: impl Fn(&Project) -> bool,
+) -> Result<(), String> {
+    let paths: Vec<_> = state
+        .store
+        .lock()
+        .map_err(|_| "数据锁异常")?
+        .data
+        .projects
+        .iter()
+        .filter(|p| include(p))
+        .map(|p| (p.id.clone(), p.path.clone()))
+        .collect();
+    let mut results = HashMap::new();
+    for (id, path) in paths {
+        if state.cancel.load(Ordering::Relaxed) {
+            break;
         }
+        let available = Path::new(&path).is_dir();
+        results.insert(id, (path, available));
+    }
+    if results.is_empty() {
+        return Ok(());
+    }
+    let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
+    let mut next = store.data.clone();
+    let mut changed = false;
+    for project in &mut next.projects {
+        if let Some((path, available)) = results.get(&project.id) {
+            if &project.path == path && project.available != *available {
+                project.available = *available;
+                changed = true;
+            }
+        }
+    }
+    if changed {
         store.commit(next)?;
     }
     Ok(())
 }
 
 /// 后台顺序扫描来源，取消与编辑动作可以在项目边界穿插执行。
-pub fn run(app: AppHandle, sources: Vec<Source>) {
+pub(crate) fn run(
+    app: AppHandle,
+    sources: Vec<Source>,
+    refresh_all: bool,
+    operation: WorkspaceOperation,
+) {
     let state = app.state::<AppState>();
     let mut progress = Progress {
         running: true,
         ..Default::default()
     };
+    // 没有启用来源负责的记录（包括纯手动项目）也能通过工作台“刷新”恢复状态。
+    let enabled_ids: HashSet<_> = sources.iter().map(|s| s.id.clone()).collect();
+    if refresh_all {
+        progress.source = "项目目录状态".into();
+        let _ = app.emit("scan-progress", &progress);
+        if let Err(error) = refresh_availability(&state, |p| {
+            !p.source_ids.iter().any(|id| enabled_ids.contains(id))
+        }) {
+            progress.failed += 1;
+            progress.error = error;
+        }
+    }
     for source in sources {
         if state.cancel.load(Ordering::Relaxed) {
             progress.cancelled = true;
@@ -224,6 +281,6 @@ pub fn run(app: AppHandle, sources: Vec<Source>) {
     }
     progress.running = false;
     progress.cancelled |= state.cancel.load(Ordering::Relaxed);
-    state.scanning.store(false, Ordering::SeqCst);
+    drop(operation);
     let _ = app.emit("scan-progress", &progress);
 }

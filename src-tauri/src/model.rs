@@ -173,7 +173,7 @@ pub fn validate_template(value: &str) -> Result<(), String> {
         .replace("{project_name}", "")
         .replace("{project_alias}", "");
     if stripped.contains(['{', '}']) {
-        return Err("启动参数含未知变量，请使用项目路径、名称或别名变量".into());
+        return Err("启动参数含未知变量，请使用项目路径或名称变量".into());
     }
     if value.contains('\0') {
         return Err("启动参数不能包含空字符".into());
@@ -225,7 +225,7 @@ pub fn validate(data: &Snapshot) -> Result<(), String> {
             return Err("项目路径必须为绝对路径且不能重复".into());
         }
         if p.alias.chars().count() > 80 || p.description.chars().count() > 500 {
-            return Err("别名最多 80 字，说明最多 500 字".into());
+            return Err("自定义项目名称最多 80 字，说明最多 500 字".into());
         }
         if !group_exists(&p.group_id)
             || !tool_exists(&p.editor_id, "editor")

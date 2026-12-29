@@ -8,7 +8,7 @@ use std::{
     fs,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
 };
 use store::{Action, Store};
@@ -18,10 +18,29 @@ use tauri::{Manager, State};
 pub struct AppState {
     /// 持久化存储。
     store: Mutex<Store>,
-    /// 防止重复启动扫描。
-    scanning: AtomicBool,
+    /// 扫描、替换配置和修改来源共用的排他标记。
+    operation_busy: Arc<AtomicBool>,
     /// 用户取消请求，后台遍历在每个目录边界读取。
     cancel: AtomicBool,
+}
+
+/// 操作开始前占用标记；所有退出路径（包括扫描线程提前退出）都会释放。
+pub(crate) struct WorkspaceOperation(Arc<AtomicBool>);
+
+impl WorkspaceOperation {
+    /// 原子占用工作区，防止扫描使用已被导入或编辑替换的来源。
+    fn begin(busy: &Arc<AtomicBool>) -> Result<Self, String> {
+        busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .map_err(|_| "正在扫描、导入或更新来源，请在当前操作结束后重试")?;
+        Ok(Self(Arc::clone(busy)))
+    }
+}
+
+impl Drop for WorkspaceOperation {
+    /// 正常结束或出错时允许下一项工作开始。
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 /// 获取最近一次提交的数据快照。
@@ -33,19 +52,51 @@ async fn get_snapshot(state: State<'_, AppState>) -> Result<Snapshot, String> {
 /// 编辑操作串行提交；扫描时禁止修改来源结构，避免来源规则中途变化。
 #[tauri::command]
 async fn apply_action(state: State<'_, AppState>, action: Action) -> Result<Snapshot, String> {
-    if state.scanning.load(Ordering::SeqCst)
-        && matches!(
-            action,
-            Action::SaveSource { .. } | Action::RemoveSource { .. } | Action::RestoreIgnored { .. }
-        )
-    {
-        return Err("请先取消扫描，再修改项目来源".into());
-    }
+    let _operation = if matches!(
+        action,
+        Action::SaveSource { .. } | Action::RemoveSource { .. } | Action::RestoreIgnored { .. }
+    ) {
+        Some(WorkspaceOperation::begin(&state.operation_busy)?)
+    } else {
+        None
+    };
+    let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
+    store.commit_action(action)?;
+    Ok(store.data.clone())
+}
+
+/// 在同一把锁内验证撤销有效性并恢复清单，前端不参与构造恢复数据。
+#[tauri::command]
+async fn undo_removal(state: State<'_, AppState>) -> Result<Snapshot, String> {
+    let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
+    store.undo_removal()?;
+    Ok(store.data.clone())
+}
+
+/// 手动添加的确认结果，用实际目录对应的标识定位新增或已有的项目。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddedProject {
+    /// 本次持久化成功后的完整数据。
+    snapshot: Snapshot,
+    /// 新增或合并后的项目标识。
+    project_id: String,
+    /// 仅首次添加该目录时为真。
+    created: bool,
+}
+
+/// 在同一事务中完成目录去重、手动标记和定位，避免前端比较路径拼写。
+#[tauri::command]
+async fn add_project(state: State<'_, AppState>, path: String) -> Result<AddedProject, String> {
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
     let mut next = store.data.clone();
-    store::apply(&mut next, action)?;
+    let (project_id, created) = store::add_manual_project(&mut next, &path)?;
     store.commit(next)?;
-    Ok(store.data.clone())
+    Ok(AddedProject {
+        snapshot: store.data.clone(),
+        project_id,
+        created,
+    })
 }
 
 /// 扫描请求立即返回，耗时目录访问在阻塞任务池运行并发送进度事件。
@@ -55,32 +106,26 @@ async fn start_scan(
     state: State<'_, AppState>,
     source_id: Option<String>,
 ) -> Result<(), String> {
-    if state
-        .scanning
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return Err("已有扫描正在进行".into());
-    }
-    let sources = match state.store.lock() {
-        Ok(store) => store
+    let operation = WorkspaceOperation::begin(&state.operation_busy)?;
+    let refresh_all = source_id.is_none();
+    let sources = {
+        let store = state.store.lock().map_err(|_| "数据锁异常")?;
+        let sources = store
             .data
             .sources
             .iter()
             .filter(|s| s.enabled && source_id.as_ref().is_none_or(|id| &s.id == id))
             .cloned()
-            .collect::<Vec<_>>(),
-        Err(_) => {
-            state.scanning.store(false, Ordering::SeqCst);
-            return Err("数据锁异常".into());
+            .collect::<Vec<_>>();
+        if sources.is_empty() && (!refresh_all || store.data.projects.is_empty()) {
+            return Err("没有可刷新的项目或启用来源，请先添加目录".into());
         }
+        sources
     };
-    if sources.is_empty() {
-        state.scanning.store(false, Ordering::SeqCst);
-        return Err("没有可扫描的启用来源，请先添加目录".into());
-    }
     state.cancel.store(false, Ordering::SeqCst);
-    tauri::async_runtime::spawn_blocking(move || scanner::run(app, sources));
+    tauri::async_runtime::spawn_blocking(move || {
+        scanner::run(app, sources, refresh_all, operation)
+    });
     Ok(())
 }
 
@@ -96,6 +141,15 @@ async fn open_project(
     state: State<'_, AppState>,
     project_id: String,
     tool_id: String,
+) -> Result<Snapshot, String> {
+    open_stored_project(&state, &project_id, &tool_id)
+}
+
+/// 启动已存工具，按实际结果更新目录状态；失败时保留最近成功打开时间。
+fn open_stored_project(
+    state: &AppState,
+    project_id: &str,
+    tool_id: &str,
 ) -> Result<Snapshot, String> {
     let (project, tool) = {
         let store = state.store.lock().map_err(|_| "数据锁异常")?;
@@ -116,14 +170,24 @@ async fn open_project(
                 .ok_or("工具不存在")?,
         )
     };
-    launcher::launch(&tool, &project)?;
+    let launched = launcher::launch(&tool, &project);
+    let available = launched.is_ok() || std::path::Path::new(&project.path).is_dir();
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
     let mut next = store.data.clone();
-    if let Some(p) = next.projects.iter_mut().find(|p| p.id == project_id) {
-        p.last_opened = now();
-        p.available = true;
+    if let Some(p) = next
+        .projects
+        .iter_mut()
+        .find(|p| p.id == project_id && p.path == project.path)
+    {
+        if launched.is_ok() || p.available != available {
+            if launched.is_ok() {
+                p.last_opened = now();
+            }
+            p.available = available;
+            store.commit(next)?;
+        }
     }
-    store.commit(next)?;
+    launched?;
     Ok(store.data.clone())
 }
 
@@ -179,20 +243,14 @@ async fn preview_import(path: String) -> Result<Snapshot, String> {
     }
     let data: Snapshot = serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
         .map_err(|e| format!("JSON 格式错误：{e}"))?;
-    model::validate(&data)?;
-    Ok(data)
+    store::prepare_import(data)
 }
 
 /// 用户确认后替换预览过的配置，先备份且不触发任何启动或扫描。
 #[tauri::command]
-async fn import_config(state: State<'_, AppState>, mut data: Snapshot) -> Result<Snapshot, String> {
-    if state.scanning.load(Ordering::SeqCst) {
-        return Err("请先取消扫描，再导入配置".into());
-    }
-    model::validate(&data)?;
-    for p in &mut data.projects {
-        p.available = std::path::Path::new(&p.path).is_dir();
-    }
+async fn import_config(state: State<'_, AppState>, data: Snapshot) -> Result<Snapshot, String> {
+    let _operation = WorkspaceOperation::begin(&state.operation_busy)?;
+    let data = store::prepare_import(data)?;
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
     store.backup()?;
     store.commit(data)?;
@@ -216,7 +274,7 @@ pub fn run() {
             let store = Store::open(directory).map_err(std::io::Error::other)?;
             app.manage(AppState {
                 store: Mutex::new(store),
-                scanning: AtomicBool::new(false),
+                operation_busy: Arc::new(AtomicBool::new(false)),
                 cancel: AtomicBool::new(false),
             });
             Ok(())
@@ -224,6 +282,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
             apply_action,
+            undo_removal,
+            add_project,
             start_scan,
             cancel_scan,
             open_project,

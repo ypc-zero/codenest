@@ -54,6 +54,33 @@ fn source(path: String) -> Source {
     }
 }
 
+/// 撤销恢复被移除的全部资料及来源忽略项，不能回滚其后已保存的操作。
+#[test]
+fn undo_removal_restores_ignored_paths_and_respects_later_writes() {
+    let fixture = Fixture::new();
+    let path = fixture.directory("repo");
+    let mut store = Store::open(fixture.root.clone()).unwrap();
+    let rule = source(store::normalize(&fixture.root.to_string_lossy()).unwrap());
+    let mut snapshot = store.data.clone();
+    snapshot.sources.push(rule.clone());
+    store::merge_project(&mut snapshot, path.clone(), Some(&rule));
+    snapshot.projects[0].alias = "别名".into();
+    let ids = vec![snapshot.projects[0].id.clone()];
+    store.commit(snapshot).unwrap();
+    store
+        .commit_action(Action::RemoveProjects { ids: ids.clone() })
+        .unwrap();
+    assert_eq!(store.data.sources[0].ignored, vec![path]);
+    store.undo_removal().unwrap();
+    assert_eq!(store.data.projects[0].alias, "别名");
+    assert!(store.data.sources[0].ignored.is_empty());
+    assert!(store.undo_removal().is_err());
+    store.commit_action(Action::RemoveProjects { ids }).unwrap();
+    store.commit(store.data.clone()).unwrap();
+    assert!(store.undo_removal().is_err());
+    assert!(store.data.projects.is_empty());
+}
+
 /// 重复扫描不得覆盖用户资料，移除记录只添加忽略项而不删除目录。
 #[test]
 fn rescan_preserves_metadata_and_remove_keeps_files() {
@@ -275,4 +302,105 @@ fn launcher_starts_process_in_project_directory() {
         path
     );
     std::env::remove_var("FAST_PROJECT_PROBE_FILE");
+}
+
+/// 忽略父项目仍应发现其子项目，排除名称则继续阻止整棵子树。
+#[test]
+fn ignored_project_does_not_hide_children() {
+    let fixture = Fixture::new();
+    let mut origin = source(store::normalize(&fixture.root.to_string_lossy()).unwrap());
+    origin.depth = 2;
+    origin.ignored.push(fixture.directory("parent"));
+    let child = fixture.directory("parent/child");
+    fixture.directory("target/child");
+    let mut found = Vec::new();
+    let mut progress = Progress::default();
+    walk_source(
+        &origin,
+        &mut progress,
+        || false,
+        |path| {
+            found.push(path);
+            Ok(true)
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(found, vec![child]);
+    assert_eq!((progress.added, progress.skipped), (1, 2));
+}
+
+/// 核对手动添加的返回标识、导入等价路径去重和离线项目保留。
+#[test]
+fn add_and_import_respect_directory_identity() {
+    let fixture = Fixture::new();
+    let path = fixture.directory("project");
+    let alias = format!("{path}/.");
+    let mut data = Snapshot::default();
+    let (id, created) = store::add_manual_project(&mut data, &path).unwrap();
+    assert!(created);
+    assert_eq!(
+        store::add_manual_project(&mut data, &alias).unwrap(),
+        (id, false)
+    );
+    let mut duplicate = data.projects[0].clone();
+    duplicate.id = "duplicate".into();
+    duplicate.path = alias;
+    data.projects.push(duplicate);
+    assert!(store::prepare_import(data.clone()).is_err());
+    data.projects[1].path = fixture.root.join("offline").to_string_lossy().into_owned();
+    let result = store::prepare_import(data).unwrap();
+    assert!(result.projects[0].available);
+    assert!(!result.projects[1].available);
+}
+
+/// 从真实启动失败到工作台刷新恢复，同一条手动记录应保留最近打开时间和备注。
+#[test]
+fn missing_manual_project_recovers_on_refresh() {
+    let fixture = Fixture::new();
+    let path = fixture.directory("manual");
+    let mut store = Store::open(fixture.root.join("db")).unwrap();
+    let mut data = store.data.clone();
+    let (id, _) = store::add_manual_project(&mut data, &path).unwrap();
+    data.projects[0].last_opened = 123;
+    data.projects[0].alias = "原别名".into();
+    data.tools[0].enabled = true;
+    data.tools[0].program = std::env::current_exe()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let tool_id = data.tools[0].id.clone();
+    store.commit(data).unwrap();
+    let state = crate::AppState {
+        store: std::sync::Mutex::new(store),
+        operation_busy: Default::default(),
+        cancel: Default::default(),
+    };
+    fs::remove_dir(&path).unwrap();
+    assert!(crate::open_stored_project(&state, &id, &tool_id)
+        .unwrap_err()
+        .contains("目录不可用"));
+    assert!(!state.store.lock().unwrap().data.projects[0].available);
+    fixture.directory("manual");
+    crate::scanner::refresh_availability(&state, |p| p.source_ids.is_empty()).unwrap();
+    let store = state.store.lock().unwrap();
+    let project = &store.data.projects[0];
+    assert!(project.available);
+    assert_eq!(
+        (project.last_opened, project.alias.as_str()),
+        (123, "原别名")
+    );
+}
+
+/// 一个线程持有扫描或导入资格时，另一个请求立即失败；持有者退出后可以重试。
+#[test]
+fn scan_and_import_cannot_overlap() {
+    let busy = std::sync::Arc::default();
+    let first = crate::WorkspaceOperation::begin(&busy).unwrap();
+    let other = busy.clone();
+    std::thread::spawn(move || assert!(crate::WorkspaceOperation::begin(&other).is_err()))
+        .join()
+        .unwrap();
+    drop(first);
+    assert!(crate::WorkspaceOperation::begin(&busy).is_ok());
 }
