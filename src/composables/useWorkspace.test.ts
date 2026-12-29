@@ -1,11 +1,17 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
+import type { ScanProgress, Snapshot } from '@/lib/types'
 import { previewData } from '@/lib/preview'
-import { act, addProject, data, launch, notice, pending, projectDraft, repairProject, saveProjectField } from './useWorkspace'
+import {
+  act, addProject, cancelScan, cloneBlocked, cloneProject, data, importConfig, initialize, lastScan, launch,
+  notice, notify, pending, projectDraft, repairProject, saveProjectField, scan, scanBusy, scanCancelling, scanSyncing, startScan,
+} from './useWorkspace'
 
 // 桌面命令由 Rust 测试覆盖。这里固定命令返回值，校验界面收到成功或失败后的状态。
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => true, invoke: vi.fn() }))
+vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn() }))
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn(), save: vi.fn() }))
 
 describe('桌面命令结果与项目列表同步', () => {
@@ -102,5 +108,264 @@ describe('桌面命令结果与项目列表同步', () => {
     expect(invoke).toHaveBeenLastCalledWith('get_snapshot')
     expect(data.value.projects[0].available).toBe(false)
     expect(notice.value).toEqual({ text: '项目目录不可用', error: true })
+  })
+})
+
+/** 由测试决定原生回执的先后次序，不依赖真实目录、网络或定时延迟。 */
+function delayed<T>() {
+  /** 返回指定的启动、取消或快照结果。 */
+  let finish!: (value: T) => void
+  /** 在指定时刻模拟原生命令拒绝。 */
+  let fail!: (reason: string) => void
+  /** 与命令 mock 共享的单次回执。 */
+  const promise = new Promise<T>((resolve, reject) => { finish = resolve; fail = reject })
+  return { promise, finish, fail }
+}
+
+/** 经真实初始化注册的监听器分发扫描事件，默认模拟一次包含不同计数的正常完成。 */
+function emitScan(update: Partial<ScanProgress> = {}) {
+  /** 全量扫描可以停在最后一个来源，不能据此推断扫描范围。 */
+  const payload: ScanProgress = {
+    running: false, source: '最后一个来源', processed: 16, added: 2, existing: 9,
+    skipped: 4, failed: 1, cancelled: false, error: '', ...update,
+  }
+  /** 使用监听器收到的事件名和回调，避免绕过桌面订阅逻辑。 */
+  const [[event, receive]] = vi.mocked(listen).mock.calls
+  expect(event).toBe('scan-progress')
+  receive({ event, id: 1, payload })
+}
+
+/** 发出终态后通过工作区的读接口等待清单队列排空。 */
+async function finishScan(update: Partial<ScanProgress> = {}) {
+  vi.mocked(invoke).mockResolvedValueOnce(previewData())
+  emitScan(update)
+  await projectDraft('demo-0')
+}
+
+describe('扫描启动、取消与清单同步', () => {
+  /** 每个用例均从同一份独立示例清单开始，不复用上一轮监听器。 */
+  let unlisten: () => void
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    vi.resetAllMocks()
+    notice.value = lastScan.value = null
+    vi.mocked(listen).mockResolvedValue(vi.fn())
+    vi.mocked(invoke).mockResolvedValueOnce(previewData()).mockResolvedValueOnce('示例数据目录')
+    unlisten = await initialize()
+    vi.mocked(invoke).mockClear()
+  })
+
+  afterEach(() => {
+    unlisten()
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    expect(pending.value).toBe(0)
+    expect(scanBusy.value).toBe(false)
+    expect(scanCancelling.value).toBe(false)
+  })
+
+  it('启动时立即登记取消，运行进度和重复操作都不会新增请求，直到真实终态才解除互斥', async () => {
+    /** 启动回执晚于用户点击和第一次进度。 */
+    const starting = delayed<void>()
+    vi.mocked(invoke).mockReturnValueOnce(starting.promise)
+    /** 不等待启动，模拟来源设置和侧栏在同一轮内连续触发。 */
+    const started = startScan('demo-source')
+    expect(scan.value.running).toBe(true)
+    await cancelScan()
+    expect(scanCancelling.value).toBe(true)
+    emitScan({ running: true, processed: 3 })
+    await Promise.all([cancelScan(), startScan()])
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('start_scan', { sourceId: 'demo-source' })
+    expect(scan.value.processed).toBe(3)
+    starting.finish()
+    await started
+    await cancelScan()
+    emitScan({ running: true, processed: 8 })
+    expect(scanCancelling.value).toBe(true)
+    expect(scan.value.cancelled).toBe(false)
+    expect(cloneBlocked.value).toContain('扫描')
+    expect(await importConfig(previewData())).toBe(false)
+    expect(vi.mocked(invoke).mock.calls).toEqual([['start_scan', { sourceId: 'demo-source' }], ['cancel_scan']])
+    await finishScan({ cancelled: true })
+    expect(notice.value?.text).toBe('扫描已取消，已导入项目保留')
+    vi.advanceTimersByTime(5000)
+    expect(notice.value).toBeNull()
+    expect(lastScan.value).toMatchObject({
+      scope: '本地项目', processed: 16, added: 2, existing: 9, skipped: 4, failed: 1, cancelled: true,
+    })
+    expect(cloneBlocked.value).toBe('')
+  })
+
+  it('启动失败撤回待发取消，保留上次摘要并可再次启动', async () => {
+    await startScan()
+    await finishScan()
+    /** 启动被拒绝不能产生新的扫描统计。 */
+    const previous = lastScan.value
+    vi.mocked(invoke).mockRejectedValueOnce('没有可刷新的项目')
+    await Promise.all([startScan(), cancelScan()])
+    expect(scanBusy.value).toBe(false)
+    expect(scanCancelling.value).toBe(false)
+    expect(lastScan.value).toBe(previous)
+    expect(notice.value).toEqual({ text: '没有可刷新的项目', error: true })
+    await cancelScan()
+    await startScan()
+    expect(scan.value.running).toBe(true)
+    expect(invoke).not.toHaveBeenCalledWith('cancel_scan')
+    await finishScan()
+    expect(notice.value?.text).toBe('没有可刷新的项目')
+  })
+
+  it('取消命令失败可以重试，命令成功后仍以正常完成事件为准', async () => {
+    await startScan()
+    vi.mocked(invoke).mockRejectedValueOnce('未能请求取消')
+    await cancelScan()
+    expect(scanCancelling.value).toBe(false)
+    expect(scan.value.running).toBe(true)
+    expect(notice.value).toEqual({ text: '未能请求取消', error: true })
+    notice.value = null
+    await cancelScan()
+    expect(scanCancelling.value).toBe(true)
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['start_scan', 'cancel_scan', 'cancel_scan'])
+    await finishScan()
+    expect(lastScan.value).toMatchObject({ scope: '全部来源', cancelled: false })
+    expect(notice.value).toEqual({ text: '扫描完成：新增 2 项', error: false })
+  })
+
+  it.each(['成功', '失败'])('旧启动迟到的%s回执既不补发取消也不打断下一次扫描', async result => {
+    /** 极短任务的终态与清单都先于启动命令回执到达。 */
+    const first = delayed<void>()
+    vi.mocked(invoke).mockReturnValueOnce(first.promise)
+    /** 第一轮还未确认启动即已登记取消。 */
+    const previous = startScan()
+    await cancelScan()
+    await finishScan()
+    await startScan()
+    if (result === '成功') first.finish()
+    else first.fail('过期启动错误')
+    await previous
+    expect(invoke).not.toHaveBeenCalledWith('cancel_scan')
+    expect(scan.value.running).toBe(true)
+    expect(scanCancelling.value).toBe(false)
+    expect(notice.value?.error).toBe(false)
+    await finishScan()
+  })
+
+  it('旧取消命令的迟到错误不撤销新任务的取消状态，也不覆盖提示', async () => {
+    await startScan()
+    /** 第一次取消命令在下一轮开始后才失败。 */
+    const first = delayed<void>()
+    vi.mocked(invoke).mockReturnValueOnce(first.promise)
+    /** 不等待第一轮的取消回执，让真实终态先到达。 */
+    const cancelling = cancelScan()
+    await cancelScan()
+    await finishScan()
+    await startScan()
+    await cancelScan()
+    first.fail('过期取消错误')
+    await cancelling
+    expect(scanCancelling.value).toBe(true)
+    expect(notice.value?.error).toBe(false)
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'cancel_scan')).toHaveLength(2)
+    await finishScan({ cancelled: true })
+  })
+
+  it('终态只读取一次清单，读取前不报完成，后续保存使用扫描同步后的最新项目', async () => {
+    await startScan()
+    /** 让清单保持未返回，验证终态和数据可用之间的窗口。 */
+    const reading = delayed<Snapshot>()
+    vi.mocked(invoke).mockReturnValueOnce(reading.promise)
+    emitScan()
+    emitScan({ running: true })
+    emitScan()
+    await Promise.all([startScan(), cancelScan()])
+    expect(scanSyncing.value).toBe(true)
+    expect(scan.value.running).toBe(false)
+    expect(cloneBlocked.value).toContain('更新项目清单')
+    expect(await importConfig(previewData())).toBe(false)
+    expect(pending.value).toBe(1)
+    expect(notice.value).toBeNull()
+    expect(lastScan.value).toBeNull()
+    /** 快照中有一条先前不存在的记录，资料保存必须等它入列。 */
+    const refreshed = previewData()
+    refreshed.projects.push({ ...refreshed.projects[0], id: 'new', name: '扫描新项目' })
+    /** 保存后更新字段，不能被稍后返回的旧清单覆盖。 */
+    const saved = structuredClone(refreshed)
+    saved.projects.at(-1)!.alias = '新别名'
+    vi.mocked(invoke).mockResolvedValueOnce(saved)
+    /** 提交时项目仍未同步，实际组装字段时必须已经可读。 */
+    const writing = saveProjectField('new', 'alias', '新别名')
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['start_scan', 'get_snapshot'])
+    reading.finish(refreshed)
+    expect(await writing).toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('apply_action', { action: { type: 'save_project', project: saved.projects.at(-1) } })
+    expect(data.value).toEqual(saved)
+    expect(lastScan.value?.added).toBe(2)
+  })
+
+  it('扫描中的资料保存先落地，终态再读清单，保存错误不会被扫描完成提示覆盖', async () => {
+    await startScan()
+    /** 扫描不阻塞项目资料编辑，终态也不能越过尚未结束的保存。 */
+    const saving = delayed<Snapshot>()
+    /** 终态快照显示新项目状态，和保存前的快照可以区分。 */
+    const refreshed = previewData()
+    refreshed.projects[0].available = false
+    vi.mocked(invoke).mockReturnValueOnce(saving.promise).mockResolvedValueOnce(refreshed)
+    /** 本次保存会失败，错误应保持可见直到用户关闭。 */
+    const writing = saveProjectField('demo-0', 'alias', '尚未写入')
+    emitScan()
+    await Promise.resolve()
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['start_scan', 'apply_action'])
+    expect(pending.value).toBe(2)
+    saving.fail('保存失败')
+    expect(await writing).toBe(false)
+    expect(await projectDraft('demo-0')).toEqual(refreshed.projects[0])
+    expect(lastScan.value?.added).toBe(2)
+    vi.advanceTimersByTime(5000)
+    expect(notice.value).toEqual({ text: '保存失败', error: true })
+  })
+
+  it('读取失败时不报扫描成功，并提示当前项目清单未能更新', async () => {
+    await startScan()
+    vi.mocked(invoke).mockRejectedValueOnce('读取失败')
+    emitScan()
+    await projectDraft('demo-0')
+    expect(notice.value).toEqual({ text: '更新项目清单失败：读取失败', error: true })
+    expect(lastScan.value).toMatchObject({ added: 2, syncError: '更新项目清单失败：读取失败' })
+  })
+
+  it('清单同步失败仍保留实际终态、先前的清单和未关闭错误，下一轮扫描可以恢复', async () => {
+    /** 失败时必须保留与界面编辑状态对应的原快照。 */
+    const previous = data.value
+    await startScan()
+    notify('资料保存失败', true)
+    vi.mocked(invoke).mockRejectedValueOnce('读取中断')
+    emitScan({ error: '来源不可读', cancelled: true })
+    await projectDraft('demo-0')
+    expect(data.value).toBe(previous)
+    expect(notice.value).toEqual({ text: '资料保存失败', error: true })
+    expect(lastScan.value).toMatchObject({ syncError: '更新项目清单失败：读取中断', error: '来源不可读', cancelled: true })
+    notice.value = null
+    await startScan()
+    await finishScan({ error: '扫描错误' })
+    expect(notice.value).toEqual({ text: '扫描错误', error: true })
+    expect(lastScan.value?.syncError).toBe('')
+  })
+
+  it('克隆、导入和保存排队期间，侧栏或命令面板不能抢先启动扫描', async () => {
+    /** 只模拟已加入工作区队列的本地克隆回执，不与任何仓库交互。 */
+    const cloning = cloneProject(async () => ({ target: '示例目录', added: null, warning: null }))
+    await Promise.all([startScan(), cloning])
+    vi.mocked(invoke).mockResolvedValueOnce(previewData()).mockResolvedValueOnce(previewData())
+    /** 配置导入从提交时就拥有互斥权。 */
+    const importing = importConfig(previewData())
+    await Promise.all([startScan(), importing])
+    /** 字段保存的最新快照应用前同样不接收新扫描。 */
+    const saving = saveProjectField('demo-0', 'alias', '示例')
+    await Promise.all([startScan(), saving])
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['import_config', 'apply_action'])
+    await startScan()
+    expect(scan.value.running).toBe(true)
+    await finishScan()
   })
 })
