@@ -1,7 +1,6 @@
-<!-- 与桌面版一致的 CodeNest 代码巢图标，针对小尺寸标签页加粗线条。 -->
+<!-- 与桌面版一致的 CodeNest 隅巢图标，针对小尺寸标签页精简内层并加粗线条。 -->
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <rect width="256" height="256" rx="54" fill="#1E1D1A"/>
-  <path d="M44 126 L112 190 Q128 204 144 190 L212 126" fill="none" stroke="#FAF9F6" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
-  <path d="M74 96 L116 136 Q128 147 140 136 L182 96" fill="none" stroke="#B7B1A4" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="104" y="54" width="48" height="48" rx="11" transform="rotate(45 128 78)" fill="#D99B26"/>
+  <path d="M122 54 H82 C66 54 54 66 54 82 V174 C54 190 66 202 82 202 H174 C190 202 202 190 202 174 V134" fill="none" stroke="#FAF9F6" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="122" y="54" width="76" height="76" rx="20" fill="#D99B26"/>
 </svg>

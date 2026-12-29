@@ -94,7 +94,7 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   --accent-h: #1D4ED8;
   --accent-ink: #FFFFFF;
   --brand-inner: #BFDBFE;
-  --brand-core: #FFFFFF;
+  --brand-core: #BFDBFE;
   --focus: #2563EB;
   --focus-soft: rgba(37, 99, 235, 0.15);
   --star: #D97706;

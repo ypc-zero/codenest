@@ -40,7 +40,7 @@ function wheel(event: WheelEvent) {
 <template>
   <header class="titlebar" aria-label="窗口与标签栏" @mousedown="drag">
     <div class="tb-brand">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 256 256" class="ic ic-sm" fill="none"><path d="M44 126 L112 190 Q128 204 144 190 L212 126" stroke="currentColor" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/><path d="M74 96 L116 136 Q128 147 140 136 L182 96" stroke="var(--brand-inner)" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/><rect x="104" y="54" width="48" height="48" rx="11" transform="rotate(45 128 78)" fill="var(--brand-core)"/></svg></span>
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 256 256" class="ic ic-sm" fill="none"><path d="M122 54 H82 C66 54 54 66 54 82 V174 C54 190 66 202 82 202 H174 C190 202 202 190 202 174 V134" stroke="currentColor" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"/><rect x="122" y="54" width="76" height="76" rx="20" fill="var(--brand-core)"/></svg></span>
       <strong>CodeNest</strong>
       <span v-if="!native" class="preview-label" title="示例资料与本机数据隔离，启动工具和扫描请使用桌面应用">预览</span>
     </div>
