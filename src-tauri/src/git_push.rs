@@ -108,7 +108,10 @@ fn check_upstream(
     ahead: u64,
     behind: u64,
 ) -> Result<(), String> {
-    if !pair.direct || pair.reference != connection.reference {
+    if !pair.direct
+        || pair.reference != connection.reference
+        || !connection.points_to(&pair.head, Some(&pair.target))
+    {
         return Err("上游映射不是唯一的直接跟踪引用，请先检查 Git 跟踪设置。".into());
     }
     for (suffix, expected) in [("remote", &pair.remote), ("merge", &pair.source)] {
@@ -225,7 +228,7 @@ impl Plan {
         })
     }
 
-    /// 预览、持锁重读、启动前复核和回写前复核均使用同一个版本。
+    /// 持锁后完整重算一次预览，后续传输只使用这次计算得到的固定地址与提交。
     fn confirmed(
         project: &Path,
         expected: &str,
@@ -237,6 +240,27 @@ impl Plan {
             return Err(CHANGED.into());
         }
         Ok(plan)
+    }
+
+    /// 连接和回写前仍核对工作树、索引、HEAD、进行中的操作、钩子、配置和两端引用。
+    /// 两端对象不变且没有替换历史或浅边界时，已计算的祖先关系和独有提交数也不会改变。
+    fn recheck(&self, project: &Path, expected: &str) -> Result<(), String> {
+        let snapshot = write::checked_snapshot(project, expected).map_err(|_| CHANGED)?;
+        let root = Path::new(&self.view.root);
+        if snapshot.root != self.view.root
+            || snapshot.branch != self.view.branch
+            || snapshot.head_state != "branch"
+            || snapshot.head_oid.as_ref() != Some(&self.view.comparison.target)
+            || common_dir(root)? != self.common
+        {
+            return Err(CHANGED.into());
+        }
+        check_repository(root, &snapshot, &self.common)?;
+        self.connection
+            .as_ref()
+            .ok_or(CHANGED)?
+            .recheck(root, &snapshot.branch, &self.view.remote)
+            .map_err(|_| CHANGED.into())
     }
 
     /// 所有目标均来自已经核对的原生状态。
@@ -316,9 +340,11 @@ impl Job {
             .0
             .local(|| common_dir(&Worktree::find_root(project)?))?;
         let _guard = WriteGuard::repository(&common)?;
-        let recheck = || Plan::confirmed(project, expected, token, &common);
-        let plan = self.0.local(recheck)?;
-        plan.update()?.send(&self.0, || recheck().map(|_| ()))?;
+        let plan = self
+            .0
+            .local(|| Plan::confirmed(project, expected, token, &common))?;
+        let recheck = || plan.recheck(project, expected);
+        plan.update()?.send(&self.0, recheck)?;
         let sync = self
             .0
             .local(recheck)

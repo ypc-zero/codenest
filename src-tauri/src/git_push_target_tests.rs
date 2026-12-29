@@ -94,6 +94,29 @@ fn selects_an_unpublished_branch_without_mutating_either_repository() {
     assert!(!root.join(".git/FETCH_HEAD").exists());
 }
 
+/// 同一个已解析的连接只能复用于有效配置、完整引用和别名关系仍一致的仓库。
+#[test]
+fn recheck_observes_changed_settings_or_tips_without_rebuilding_the_plan() {
+    let dir = sample();
+    let root = &dir.path().join("local");
+    git(root, &["commit", "--allow-empty", "-m", "固定本地提交"]);
+    let head = git(root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let first = check(root).unwrap();
+    assert!(first.points_to(&head, None));
+    first.recheck(root, LOCAL, "origin").unwrap();
+    git(root, &["update-ref", "refs/remotes/origin/main", &head]);
+    assert!(first.recheck(root, LOCAL, "origin").is_err());
+    let tracked = check(root).unwrap();
+    assert!(tracked.points_to(&head, Some(&head)));
+    tracked.recheck(root, LOCAL, "origin").unwrap();
+    git(root, &["config", "http.extraHeader", "X-Changed: sample"]);
+    assert!(tracked.recheck(root, LOCAL, "origin").is_err());
+    git(root, &["config", "--unset", "http.extraHeader"]);
+    tracked.recheck(root, LOCAL, "origin").unwrap();
+    git(root, &["commit", "--allow-empty", "-m", "外部更新"]);
+    assert!(tracked.recheck(root, LOCAL, "origin").is_err());
+}
+
 /// 更具体的 URL 规则会覆盖普通命令行参数，最终连接配置中不能遗留这类重定向例外。
 #[test]
 fn pins_http_url_despite_host_specific_redirects_and_rejects_passwords() {

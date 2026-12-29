@@ -34,6 +34,54 @@ pub(super) struct Connection {
     pub reference: String,
     /// 绑定工作树、分支、目标、传输配置和引用映射的进程内版本，执行前需重新计算。
     pub version: String,
+    /// 完整预检时分别读取的本地分支和跟踪分支。首次发布要求第二项真正缺失。
+    tips: [Option<String>; 2],
+    /// 影响推送的有效配置摘要，仅在本次操作存活，避免传输前后反复解析所有映射。
+    config: u64,
+}
+
+/// 用 Git 解析包含关系，保留重复项、来源和顺序。只核对会影响推送的部分，原始值不进入模型。
+fn config_version(root: &Path, branch: &str) -> Result<u64, String> {
+    let bytes = query(
+        root,
+        &[
+            "config", "--null", "--includes", "--show-origin", "--get-regexp",
+            r"^(branch|remote|url|core|credential|http|ssh|protocol|transfer|push|hook|extensions|include|includeif)\.",
+        ],
+    )?.ok_or(REMOTE)?;
+    // --show-origin 与 --null 会将来源及配置项交替输出，每个配置项的首个换行分隔键与值。
+    // 只排除其他分支的偏好。键中存在点或非 ASCII 字符时仍按分支全名逐字比较。
+    let mut version = VERSIONS.build_hasher();
+    let mut fields = bytes.strip_suffix(&[0]).ok_or(REMOTE)?.split(|b| *b == 0);
+    while let Some(origin) = fields.next() {
+        let item = fields.next().ok_or(REMOTE)?;
+        let key = item.split(|b| *b == b'\n').next().ok_or(REMOTE)?;
+        if let Some(local) = key.strip_prefix(b"branch.") {
+            if local.rsplitn(2, |b| *b == b'.').nth(1) != Some(branch.as_bytes()) {
+                continue;
+            }
+        }
+        (origin, item).hash(&mut version);
+    }
+    Ok(version.finish())
+}
+
+impl Connection {
+    /// 不接受配置与引用分批读取期间产生的混合状态。
+    pub(super) fn points_to(&self, head: &str, previous: Option<&str>) -> bool {
+        self.tips[0].as_deref() == Some(head) && self.tips[1].as_deref() == previous
+    }
+
+    /// 已经固定传输地址和两端提交之后，只需核对可变输入，无需重新遍历提交图和解析两套 URL。
+    /// 引用枚举同时检查别名和大小写冲突，首次发布依然会复核悬空的符号引用。
+    pub(super) fn recheck(&self, root: &Path, branch: &str, remote: &str) -> Result<(), String> {
+        if self.tips != verify_references(root, branch, remote, &self.reference)?
+            || self.config != config_version(root, branch)?
+        {
+            return Err(REFERENCE.into());
+        }
+        Ok(())
+    }
 }
 
 /// 逐层检查引用是否重名或彼此占用父目录。大小写不敏感的文件系统会沿用已存在的目录名，
@@ -97,19 +145,19 @@ fn verify_references(
     branch: &str,
     remote: &str,
     reference: &str,
-) -> Result<(), String> {
+) -> Result<[Option<String>; 2], String> {
     let local = format!("refs/heads/{branch}");
     let head = format!("refs/remotes/{remote}/HEAD");
     let names = [local.as_str(), reference];
     let folded = reference.to_lowercase();
-    let mut present = [false; 2];
+    let mut tips = [None, None];
     // 仅给普通前缀加 --ignore-case 仍可能漏掉 refs/Remotes/ 等非标准大小写，使用递归通配匹配。
     let refs = query(
         root,
         &[
             "for-each-ref",
             "--ignore-case",
-            "--format=%(refname)%00%(symref)",
+            "--format=%(refname)%00%(symref)%00%(objectname)",
             "--",
             "refs/heads/**",
             "refs/remotes/**",
@@ -117,10 +165,11 @@ fn verify_references(
     )?
     .ok_or(REFERENCE)?;
     for row in std::str::from_utf8(&refs).map_err(|_| REFERENCE)?.lines() {
-        let (name, alias) = row.split_once('\0').ok_or(REFERENCE)?;
+        let (name, record) = row.split_once('\0').ok_or(REFERENCE)?;
+        let (alias, oid) = record.split_once('\0').ok_or(REFERENCE)?;
         for (i, expected) in names.iter().enumerate() {
             if name == *expected && alias.is_empty() {
-                present[i] = true;
+                tips[i] = Some(oid.to_owned());
             } else if overlaps(name, expected) {
                 return Err(REFERENCE.into());
             }
@@ -133,12 +182,14 @@ fn verify_references(
         }
     }
     // for-each-ref 会略过目标不存在的符号引用，首次发布前必须再区分悬空别名和真正缺失。
-    for (name, exists) in names.into_iter().zip(present) {
-        if !exists && query(root, &["symbolic-ref", "--quiet", "--no-recurse", name])?.is_some() {
+    for (name, tip) in names.into_iter().zip(&tips) {
+        if tip.is_none()
+            && query(root, &["symbolic-ref", "--quiet", "--no-recurse", name])?.is_some()
+        {
             return Err(REFERENCE.into());
         }
     }
-    Ok(())
+    Ok(tips)
 }
 
 /// 读取推送独有的限制及影响复核的原始配置。按 NUL 逐项散列，保留重复项、顺序和嵌入的换行。
@@ -243,6 +294,7 @@ pub(super) fn select(
     {
         return Err(REFERENCE.into());
     }
+    let config = config_version(root, branch)?;
     target::validate_name(root, remote).map_err(|_| REMOTE)?;
     let (original, mut specs) = target::settings(root, remote).map_err(|_| REMOTE)?;
     verify_mapping(remote, destination, &mut specs)?;
@@ -277,14 +329,16 @@ pub(super) fn select(
     if matches!(protocol, "http" | "https") {
         super::transport::pin_endpoint(&mut settings);
     }
-    verify_references(root, branch, remote, &reference)?;
-    (root, branch, remote, destination).hash(&mut version);
+    let tips = verify_references(root, branch, remote, &reference)?;
+    (root, branch, remote, destination, config, &tips).hash(&mut version);
     (original, specs, &settings).hash(&mut version);
     Ok(Connection {
         protocol,
         endpoint,
         settings,
         reference,
+        tips,
+        config,
         version: format!("{:016x}", version.finish()),
     })
 }
