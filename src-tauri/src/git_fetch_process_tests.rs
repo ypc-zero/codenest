@@ -64,7 +64,10 @@ impl Sample {
     /// 确认主程序和实际启动过的助手均已退出，不能仅检查主程序的返回值。
     fn assert_tree_gone(&self) {
         for role in ["parent", "helper"] {
-            assert!(self.0.join(format!("{role}.ready")).exists());
+            assert!(
+                self.0.join(format!("{role}.ready")).exists(),
+                "检查退出前未观察到进程启动：{role}"
+            );
             assert!(
                 until(Duration::from_secs(2), || self.released(role)),
                 "进程未清理：{role}"
@@ -389,11 +392,21 @@ fn running_cancellation_reaps_only_its_own_tree() {
 #[test]
 fn timeout_reaps_the_tree_and_warns_about_refs() {
     let sample = Sample::new();
-    let timeout = Duration::from_secs(2);
-    let start = Instant::now();
-    let error = execute(sample.command("tree"), &AtomicBool::new(false), timeout).unwrap_err();
-    assert!(error.contains("超时") && error.contains("本地引用可能已变化"));
-    assert!(start.elapsed() >= timeout && start.elapsed() < START_LIMIT);
+    // 超时从创建进程前计起。先给父子两级进程留足常规启动预算，再观察无输出的挂起阶段。
+    // 只给测试样本增加启动时间，生产传输的截止时间与超时后的退出预算均保持独立。
+    let timeout = START_LIMIT + Duration::from_secs(2);
+    thread::scope(|scope| {
+        let ready = scope.spawn(|| {
+            sample.ready("parent");
+            sample.ready("helper");
+        });
+        let start = Instant::now();
+        let error = execute(sample.command("tree"), &AtomicBool::new(false), timeout).unwrap_err();
+        let elapsed = start.elapsed();
+        ready.join().unwrap();
+        assert!(error.contains("超时") && error.contains("本地引用可能已变化"));
+        assert!(elapsed >= timeout && elapsed < timeout + Duration::from_secs(2));
+    });
     sample.assert_tree_gone();
 }
 
