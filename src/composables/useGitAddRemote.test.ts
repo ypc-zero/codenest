@@ -54,7 +54,7 @@ function workbench(headState: GitRepository['headState'] = 'branch') {
   scopes.push(scope)
   /** 直接走正式控制器，避免把待校验的业务逻辑放入模拟实现。 */
   const state = scope.run(() => useGitAddRemote({
-    projectId: () => id.value, active: () => active.value, repository, revision, updating, remotes, addRemote, restoreFocus,
+    projectId: () => id.value, active: () => active.value, repository, revision, updating, remotes, readingRemotes: ref(false), addRemote, restoreFocus,
   }))!
   return { state, id, active, repository, revision, updating, remotes, addRemote, restoreFocus, scope }
 }

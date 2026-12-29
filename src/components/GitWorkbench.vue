@@ -72,7 +72,7 @@ const linkState = useGitLinkUpstream({
 /** 添加远端属于仓库配置，无论当前有没有分支或提交，都要以完整远端清单检查名称。 */
 const addRemoteState = useGitAddRemote({
   projectId: () => props.project.id, active: () => props.active, repository, revision, updating,
-  remotes: computed(() => remoteState.tracking.value?.remotes ?? []), addRemote,
+  remotes: computed(() => remoteState.tracking.value?.remotes ?? []), readingRemotes: remoteState.loading, addRemote,
   restoreFocus: () => remoteMenu.value?.focusTrigger(),
 })
 const identityState = useGitIdentity({

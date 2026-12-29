@@ -34,7 +34,7 @@ function dialog(names: string[] = []) {
   const addRemote = vi.fn<(request: AddRemoteRequest) => Promise<void>>().mockResolvedValue(undefined)
   /** 模拟仍无提交的工作树；浏览器样例和正式预检分别使用自己的根目录。 */
   const state = scope.run(() => useGitAddRemote({
-    projectId: () => '项目', active: () => true, revision: ref(1), updating: ref(false), remotes: ref(names),
+    projectId: () => '项目', active: () => true, revision: ref(1), updating: ref(false), remotes: ref(names), readingRemotes: ref(false),
     repository: ref({
       root: isTauri() ? checked.root : '演示工作树', headState: 'unborn', branch: 'main', changes: [], writeToken: isTauri() ? '版本' : '',
     }),

@@ -13,6 +13,7 @@ interface AddRemoteContext {
   /** 工作台手动刷新、切回窗口或读回引用时变化的版本号。 */ revision: Readonly<Ref<number>>
   /** 本标签或其他标签正在写入或重新查询时禁止发起新操作。 */ updating: Readonly<Ref<boolean>>
   /** 已配置的远端名，仅用来提示重名和选择默认名称，不含连接地址。 */ remotes: Readonly<Ref<readonly string[]>>
+  /** 仓库读回后远端清单可能仍未返回。允许编辑，清单就绪前不能发起下一次预检。 */ readingRemotes: Readonly<Ref<boolean>>
   /** 经用户确认后交给原工作台串行写入并读回，不由弹窗发起获取。 */ addRemote: (request: AddRemoteRequest) => Promise<void>
   /** 退出动画完成后将键盘焦点交还给仍可见的「远端与上游」入口。 */ restoreFocus: () => void
 }
@@ -65,7 +66,8 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   /** 只比较仓库归属、版本和工作台互斥状态，新增远端不依赖 HEAD 是否指向分支。 */
   function available() {
     return opened.value && ctx.active() && !!ctx.projectId() && !!openedRoot && ctx.repository.value?.root === openedRoot
-      && !ctx.updating.value && (previewGit || (native && canAddGitRemote() && !!ctx.repository.value.writeToken?.trim()))
+      && !ctx.updating.value && !ctx.readingRemotes.value
+      && (previewGit || (native && canAddGitRemote() && !!ctx.repository.value.writeToken?.trim()))
   }
 
   /** 二次确认时重新核对预检身份与实际名称，不能只依靠按钮上一次渲染的禁用状态。 */
@@ -102,7 +104,7 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
 
   /** 默认仅在 origin 可用时填入；只读演示中使用与预览接口一致的固定名称。 */
   function open() {
-    if (opened.value || busy.value || !ctx.active() || ctx.updating.value || !ctx.projectId() || !ctx.repository.value) return
+    if (opened.value || busy.value || !ctx.active() || ctx.updating.value || ctx.readingRemotes.value || !ctx.projectId() || !ctx.repository.value) return
     focusProject = ''
     openedRoot = ctx.repository.value.root
     input.remote = originTaken.value ? (previewGit ? 'mirror' : '') : 'origin'
@@ -211,13 +213,13 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   })
   // 仓库对象整体替换、令牌原地变化、引用重新读取和同名远端出现都必须同步失效。
   watch([
-    ctx.revision, ctx.updating, ctx.repository, () => ctx.repository.value?.writeToken,
+    ctx.revision, ctx.updating, ctx.readingRemotes, ctx.repository, () => ctx.repository.value?.writeToken,
     () => ctx.repository.value?.branch, () => ctx.repository.value?.headState, () => ctx.remotes.value.slice(),
   ], invalidate, { flush: 'sync' })
   if (getCurrentScope()) onScopeDispose(() => reset())
 
   return {
-    opened, phase, input, preview, problem, native, demo: previewGit, originTaken, nameError, addressError,
+    opened, phase, input, preview, problem, native, demo: previewGit, originTaken, nameError, addressError, readingRemotes: ctx.readingRemotes,
     busy, canInspect, canConfirm, open, close, restoreFocus, inspect, back, confirm,
   }
 }

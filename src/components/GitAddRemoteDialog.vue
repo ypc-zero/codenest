@@ -10,7 +10,7 @@ const props = defineProps<{
 }>()
 /** 直接绑定控制器的响应式状态，避免为展示复制仓库地址或保存确认令牌。 */
 const {
-  opened, phase, input, preview, problem, native, demo, originTaken, nameError, addressError,
+  opened, phase, input, preview, problem, native, demo, originTaken, nameError, addressError, readingRemotes,
   busy, canInspect, canConfirm, close, restoreFocus, inspect, back, confirm,
 } = props.state
 /** origin 不可用时从名称框开始，避免默认选中任何已有远端。 */
@@ -116,7 +116,7 @@ watch(phase, step => { if (step !== 'checking') void focusStep() })
       <div v-else class="form-footer">
         <button type="button" class="btn" @click="close">取消</button>
         <button ref="previewButton" form="add-remote-form" type="submit" class="btn primary add-remote-preview" :disabled="!canInspect">
-          {{ phase === 'checking' ? '正在检查…' : '预览配置' }}
+          {{ readingRemotes ? '正在刷新远端…' : phase === 'checking' ? '正在检查…' : '预览配置' }}
         </button>
       </div>
     </DialogContent>

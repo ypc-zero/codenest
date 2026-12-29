@@ -139,7 +139,7 @@ async function mount(id: string) {
     /** 添加远端与上游选择共用跟踪读回和原生写入互斥，未提交时也可新建远端配置。 */
     const add = useGitAddRemote({
       ...context, projectId: () => project.value.id, remotes: computed(() => menu.tracking.value?.remotes ?? []),
-      addRemote: work.addRemote, restoreFocus: vi.fn(),
+      readingRemotes: menu.loading, addRemote: work.addRemote, restoreFocus: vi.fn(),
     })
     return { work, project, active, menu, dialog, link, add }
   })!
@@ -316,6 +316,53 @@ describe('工作台推送、首次发布与跟踪读回', () => {
       add.open()
       expect(add.input).toEqual({ remote: '', address: '' })
     }
+  })
+
+  it('添加被拒后先等远端读回，快速改填地址不能在旧清单上预检或丢失新输入', async () => {
+    /** 后续跟踪查询刻意晚于工作树读回，重现系统 Git 较忙时的响应顺序。 */
+    let released!: () => void
+    /** 第一次写入因其他客户端改过配置而停止，现有 origin 没有被替换。 */
+    let rereading = false
+    /** 重试时采用另一份合法输入，读回不能覆盖它。 */
+    const retry = 'https://git.example/team/retry'
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_tracking') {
+        if (rereading) await new Promise<void>(resolve => { released = resolve })
+        return { ...tracking, remotes: ['origin'] }
+      }
+      if (name === 'git_add_remote_preview') return {
+        root: repo.root, remote: 'backup', endpoint: 'HTTPS · git.example',
+        fetchSpec: '+refs/heads/*:refs/remotes/backup/*', token: '预检结果',
+      }
+      if (name === 'git_add_remote') {
+        rereading = true
+        throw new Error('配置已变化')
+      }
+      return respond(name, fields)
+    })
+    const { add, menu } = await mount('快速重试')
+    add.open()
+    add.input.remote = 'backup'
+    add.input.address = 'https://git.example/team/first'
+    await add.inspect()
+    expect(add.canConfirm.value).toBe(true)
+    await add.confirm()
+    await settle()
+    expect(menu.loading.value).toBe(true)
+    expect(add.problem.value).toContain('变化')
+    add.input.address = retry
+    expect(add.canInspect.value).toBe(false)
+    await add.inspect()
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_add_remote_preview')).toHaveLength(1)
+    released()
+    await menu.waitForTracking()
+    await settle()
+    expect(add.canInspect.value).toBe(true)
+    expect(add.input.address).toBe(retry)
+    await add.inspect()
+    expect(add.canConfirm.value).toBe(true)
+    expect(add.problem.value).toBe('')
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_add_remote')).toHaveLength(1)
   })
 
   it('发布预览与确认分别展示完整同名目标和可达范围，取消后等结果再读回同树和关联标签', async () => {
