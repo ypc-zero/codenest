@@ -2,6 +2,10 @@ import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { summarizeGitTab, type GitTabStatus } from '@/lib/gitTabs'
+import {
+  initializeGit, inspectGitDirectory, saveGitIdentity, type GitDirectory, type GitIdentity,
+  type IdentityRequest, type InitRequest,
+} from '@/lib/gitSetup'
 
 /** 应用会话内按项目及其当前路径保存提交草稿，避免切换仓库或修正路径后串用说明。 */
 const drafts = reactive(new Map<string, string>())
@@ -17,7 +21,7 @@ const unreadWriteErrors = new Map<string, string>()
 let querySequence = 0
 
 /** 暂存与取消只改索引，提交与切换分支还会改变 HEAD 或共享引用。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch'
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity'
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
 export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: GitTabStatus | null) => void) {
@@ -38,6 +42,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   let diffRequest = 0
   /** 仓库状态和当前改动。只有用户点选条目后才请求该文件的差异。 */
   const repository = ref<GitRepository | null>(null)
+  /** 仓库查询失败后补充的只读诊断，初始化入口只接受 plain 状态。 */
+  const directory = ref<GitDirectory | null>(null)
   const selected = ref<GitChange | null>(null)
   const diff = ref<GitDiff | null>(null)
   /** 状态与差异分别保留加载和失败状态，读取文件失败时仍可选择其他文件。 */
@@ -48,7 +54,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 写入与读回期间禁用重复提交；失败提示与读回状态分别显示。 */
   const writing = ref<WriteKind | null>(null)
   /** 别的项目正在修改同一工作树时，不使用旧内容发起新的写入。 */
-  const peerWriting = computed(() => !writing.value && !!repository.value && writingRoots.has(repository.value.root))
+  const peerWriting = computed(() => !writing.value && writingRoots.has(repository.value?.root ?? directory.value?.path ?? ''))
   const feedback = ref<{ text: string; error: boolean } | null>(null)
   /** 提交后或写入被拒后，已访问的历史页应丢弃旧引用快照。 */
   const historyRevision = ref(0)
@@ -116,7 +122,16 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
           if (!readAgain) break
         } catch (error) {
           // 写入期间短暂失败且已收到新通知时，使用最新读回结果。不同项目仍由请求编号隔离。
-          if (request !== repositoryRequest || !readAgain) throw error
+          if (request !== repositoryRequest) return
+          if (!readAgain) {
+            // 只补充目录分类，诊断本身失败时保留最早的状态错误，不将其误判为普通目录。
+            const detail = await inspectGitDirectory(projectId).catch(() => null)
+            if (request !== repositoryRequest) return
+            if (!readAgain) {
+              directory.value = detail?.kind === 'repository' ? null : detail
+              throw error
+            }
+          }
         }
         refreshHistory = true
       }
@@ -129,6 +144,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
         if (!feedback.value?.error && repository.value?.writeToken !== result.writeToken) feedback.value = null
         clearRepository()
       }
+      directory.value = null
       repository.value = result
       publish?.(summarizeGitTab(result, sequence))
       if (selection) {
@@ -162,6 +178,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       projectId = id
       contextKey.value = key
       writing.value = null
+      directory.value = null
     }
     feedback.value = null
     await reload(same ? selected.value : null)
@@ -193,8 +210,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 在当前状态生成的版本上执行一次写入，随后重读磁盘。失败时同样刷新，便于核对外部变化再重试。 */
   async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: string, change?: GitChange) {
     const key = contextKey.value
-    if (!repository.value || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return false
-    const root = repository.value.root
+    const root = kind === 'initialize' ? directory.value?.path : repository.value?.root
+    if (!root || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return false
     writingRoots.add(root)
     const version = contextVersion
     const submitted = message.value
@@ -221,14 +238,43 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
     if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
-    const refsChanged = kind === 'branch' || kind === 'commit' || attention
+    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || attention
     finishedWrite.value = { owner, root, refsChanged }
     if (version !== contextVersion) return false
     feedback.value = { text: result, error: attention }
     if (refsChanged) historyRevision.value++
-    await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
+    // 身份保存自带配置读回，成功时无需丢弃暂存区和当前补丁。初始化无论成败都重新识别目录。
+    if (kind !== 'identity' || attention) {
+      await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
+    }
     if (version === contextVersion) writing.value = null
     return version === contextVersion && !attention
+  }
+
+  /** 确认时仍须是同一普通目录，已有文件不会因用户在另一窗口创建它而被前端覆盖。 */
+  async function initialize(request: InitRequest) {
+    const current = directory.value
+    if ((isVisible && !isVisible()) || current?.kind !== 'plain' || repository.value || !request.expected
+      || request.expected !== current.token || (current.hasIgnore && request.template !== null)) return false
+    const id = projectId
+    return write('initialize', () => initializeGit(id, request), '仓库已初始化，文件尚未暂存。')
+  }
+
+  /** 复用工作树互斥与错误恢复机制，只有当前标签仍对应同一工作树时才交付保存结果。 */
+  async function saveIdentity(root: string, request: IdentityRequest): Promise<GitIdentity> {
+    if ((isVisible && !isVisible()) || root !== repository.value?.root || !request.expected) {
+      throw new Error('仓库已变化，请重新读取提交身份。')
+    }
+    const id = projectId
+    const version = contextVersion
+    let saved: GitIdentity | undefined
+    await write('identity', async () => {
+      saved = await saveGitIdentity(id, request)
+      return saved.warning
+    }, '已保存此仓库的提交身份。')
+    if (version !== contextVersion || repository.value?.root !== root) throw new Error('工作树已变化，请重新读取提交身份。')
+    if (!saved) throw new Error(feedback.value?.error ? feedback.value.text : '工作树正在更新，请稍后重试。')
+    return saved
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -287,8 +333,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   }
 
   return {
-    repository, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
+    repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, switchBranch, select, toggleStaged, commit, dispose,
+    open, synchronize, initialize, saveIdentity, switchBranch, select, toggleStaged, commit, dispose,
   }
 }

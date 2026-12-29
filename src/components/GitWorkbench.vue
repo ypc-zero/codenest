@@ -3,13 +3,16 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import {
   ArrowLeft, CheckCircle2, CodeXml, Copy, FileText, FolderOpen, GitBranch,
-  GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert,
+  GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert, UserRound,
 } from '@lucide/vue'
 import { projectName } from '@/lib/projects'
 import { storageKey } from '@/lib/storage'
-import { copyPath, defaultTool, launch, launching, notify } from '@/composables/useWorkspace'
+import { copyPath, defaultTool, launch, launching, notify, repairProject } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitHistory from './GitHistory.vue'
+import GitInitialize from './GitInitialize.vue'
+import GitIdentityDialog from './GitIdentityDialog.vue'
+import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import GitBranchMenu from './GitBranchMenu.vue'
 import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
@@ -25,9 +28,9 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
   return tool ? [tool] : []
 }))
 const {
-  repository, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
+  repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, switchBranch, select, toggleStaged, commit, dispose,
+  open, synchronize, initialize, saveIdentity, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -35,6 +38,24 @@ const historyVisited = ref(false)
 const historyView = ref<InstanceType<typeof GitHistory> | null>(null)
 /** 自动同步保留屏幕内容。读回完成前停用依赖旧快照的写操作。 */
 const updating = computed(() => repositoryLoading.value || !!writing.value || peerWriting.value)
+/** 初次提交和待提交时显示配置摘要，手动刷新也要核对终端刚修改的配置。 */
+const refreshCount = ref(0)
+const identityState = useGitIdentity({
+  project: () => props.project, active: () => props.active, repository, updating,
+  revision: computed(() => historyRevision.value + refreshCount.value), saveIdentity,
+})
+const { identity, summary, missing, loading: readingIdentity, editing: editingIdentity, open: editIdentity } = identityState
+/** 空仓库和已有仓库的干净状态不能混用。 */
+const firstCommit = computed(() => repository.value?.headState === 'unborn')
+/** 首次提交只指出当前待做的一步，用户始终自行选择暂存范围。 */
+const nextAction = computed(() => {
+  if (!repository.value?.changes.length) return '向项目目录添加文件，然后刷新。'
+  if (!stagedCount.value) return '先暂存要提交的文件。'
+  if (missing.value) return '设置此仓库的姓名和邮箱。'
+  return message.value.trim() ? '核对暂存内容后创建首次提交。' : '填写提交说明，创建首次提交。'
+})
+/** 上一次提交被 Git 以身份缺失拒绝时提供直接恢复入口，避免自动重试提交。 */
+const identityRejected = computed(() => feedback.value?.error && feedback.value.text.includes('Git 提交身份未配置完整'))
 /** 演示允许查看分支和确认页面，但不能写入。 */
 const writeDisabled = computed(() => previewGit || updating.value)
 const busy = computed(() => repositoryLoading.value || (currentView.value === 'history' && historyView.value?.busy))
@@ -54,6 +75,7 @@ function showHistory() {
 /** 在任一页手动刷新都会更新顶栏和工作树状态，历史页还会重新加载首屏。 */
 function refresh() {
   if (writing.value || peerWriting.value || repositoryLoading.value) return
+  refreshCount.value++
   void open(props.project.id, props.project.path)
   if (currentView.value === 'history') void historyView.value?.reload()
   else historyDirty = historyVisited.value
@@ -96,12 +118,15 @@ const partial = computed(() => {
 const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).length)
 const commitHint = computed(() => conflicted.value ? '请先处理仓库中的冲突。'
   : !stagedCount.value ? '先暂存要提交的文件。' : '提交全部已暂存改动，使用本机 Git 的钩子和签名设置。')
-const canCommit = computed(() => !writeDisabled.value && !conflicted.value && !!stagedCount.value && !!message.value.trim())
+const canCommit = computed(() => !writeDisabled.value && !editingIdentity.value && !readingIdentity.value
+  && !conflicted.value && !!stagedCount.value && !!message.value.trim())
 
 /** 只响应提交框内的快捷键，忽略中文输入法确认、长按和后台标签。 */
 function submit(event: Event) {
   if (event instanceof KeyboardEvent && (event.isComposing || event.repeat)) return
-  if (props.active && currentView.value === 'changes' && canCommit.value) void commit()
+  if (!props.active || currentView.value !== 'changes' || !canCommit.value) return
+  if (missing.value) editIdentity()
+  else void commit()
 }
 
 /** 分栏偏好独立于业务快照，默认 272px，窄窗保留至少一半空间展示差异。 */
@@ -164,6 +189,13 @@ async function fileAction(action: 'copy' | 'stage' | 'reveal' | 'open') {
 }
 
 watch([() => props.active, repository, currentView], () => dismiss())
+/** 外部移走仓库后撤下旧历史，避免普通目录继续展示失效的提交和文件。 */
+watch(directory, value => {
+  if (!value) return
+  currentView.value = 'changes'
+  historyVisited.value = false
+  historyDirty = false
+})
 watch(() => !!message.value.trim(), changed => emit('draft', changed), { immediate: true })
 /** 修正路径或切换项目时重新识别仓库；文件内容仍只在用户选中后按需读取。 */
 watch([() => props.project.id, () => props.project.path], () => {
@@ -177,6 +209,7 @@ watch([() => props.project.id, () => props.project.path], () => {
 onMounted(() => window.addEventListener('focus', synchronize))
 onUnmounted(() => {
   window.removeEventListener('focus', synchronize)
+  identityState.reset()
   dispose()
 })
 </script>
@@ -192,12 +225,14 @@ onUnmounted(() => {
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
+        <button v-if="repository" type="button" class="btn ghost xs icon" aria-label="配置提交身份" title="查看或设置此仓库的提交身份"
+          :disabled="updating || !active" @click="editIdentity"><UserRound class="ic ic-sm" /></button>
         <button v-for="tool in shortcuts" :key="tool.id" type="button" class="btn ghost xs icon"
           :disabled="!project.available || !!launching" :title="'使用 ' + tool.name + ' 打开项目'"
           :aria-label="'使用 ' + tool.name + ' 打开项目'" @click="launch(project, tool)">
           <component :is="tool.kind === 'editor' ? CodeXml : Terminal" class="ic ic-sm" />
         </button>
-        <div class="seg" role="group" aria-label="Git 视图">
+        <div v-if="!directory" class="seg" role="group" aria-label="Git 视图">
           <button type="button" :class="{ active: currentView === 'changes' }" :aria-pressed="currentView === 'changes'" @click="currentView = 'changes'">
             改动 {{ repository?.changes.length ?? '' }}
           </button>
@@ -211,16 +246,38 @@ onUnmounted(() => {
 
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
-    <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}</p>
+    <p v-else-if="feedback" class="write-result" :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
+      v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
+    <div v-if="repository && (firstCommit || (stagedCount && currentView === 'changes'))" class="identity-row">
+      <template v-if="firstCommit">
+        <strong>首次提交</strong>
+        <button v-if="currentView === 'history'" type="button" class="btn xs" @click="currentView = 'changes'">前往改动</button>
+        <span v-else>{{ nextAction }}</span>
+      </template>
+      <span v-else>提交身份</span>
+      <button type="button" class="btn ghost xs identity-summary" :disabled="updating || !active"
+        :title="summary + ' · 查看配置来源'" :class="{ attention: missing || identity?.warning || identityState.error.value }" @click="editIdentity">
+        <UserRound class="ic ic-xs" /><span>{{ summary }}</span>
+        <TriangleAlert v-if="identity?.warning" class="ic ic-xs" :title="identity.warning" />
+      </button>
+    </div>
     <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
     <div v-show="currentView === 'changes'" class="changes-view">
       <p v-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
         {{ writing === 'stage' ? '正在暂存文件…' : '正在取消暂存…' }}
       </p>
-      <div v-if="repositoryLoading && !repository" class="empty-state" role="status">正在读取 Git 仓库…</div>
+      <GitInitialize v-if="directory" :key="project.path" :directory="directory" :active="active" :busy="updating"
+        :initializing="writing === 'initialize'" @back="emit('back')" @initialize="initialize" @refresh="refresh" @repair="repairProject(project)" />
+      <div v-else-if="repositoryLoading && !repository" class="empty-state" role="status">正在读取 Git 仓库…</div>
       <div v-else-if="repositoryError" class="empty-state" role="alert">
         <TriangleAlert class="ic" /><h3>无法读取 Git 仓库</h3><p>{{ repositoryError }}</p>
         <button type="button" class="btn primary" @click="refresh">重新读取</button>
+      </div>
+      <div v-else-if="firstCommit && !repository?.changes.length" class="empty-state" role="status">
+        <FolderOpen class="ic" /><h3>仓库还没有提交</h3>
+        <p>新建或复制文件到项目目录，刷新后选择要暂存的文件。</p>
+        <p class="mono">{{ repository?.root }}</p>
+        <button type="button" class="btn" :disabled="updating" @click="refresh">刷新文件</button>
       </div>
       <div v-else-if="repository && !repository.changes.length" class="empty-state" role="status">
         <CheckCircle2 class="ic" /><h3>工作区干净</h3><p>当前没有暂存或未暂存改动。</p>
@@ -282,12 +339,13 @@ onUnmounted(() => {
           <span class="commit-len" :class="{ over: titleLength > 50 }">{{ titleLength }}/50</span>
         </div>
         <span v-if="conflicted" class="tag warn">请先处理冲突</span>
-        <button type="submit" class="btn primary" :title="commitHint" :disabled="!canCommit">
-          <GitCommitHorizontal class="ic ic-sm" />{{ writing === 'commit' ? '正在提交…' : '提交 ' + stagedCount + ' 项' }}
+        <button type="submit" class="btn primary" :title="missing ? '设置身份后，再由你确认提交。' : commitHint" :disabled="!canCommit">
+          <GitCommitHorizontal class="ic ic-sm" />{{ writing === 'commit' ? '正在提交…' : missing ? '先设置身份' : firstCommit ? '首次提交 ' + stagedCount + ' 项' : '提交 ' + stagedCount + ' 项' }}
         </button>
       </form>
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
+    <GitIdentityDialog :state="identityState" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"
@@ -326,6 +384,13 @@ onUnmounted(() => {
 .empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
 .write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .write-result[role='alert'] { color: var(--danger-ink); background: var(--danger-bg); }
+.write-result button { margin-left:8px; }
+.identity-row { display:flex; align-items:center; flex-wrap:wrap; gap:4px 9px; padding:4px 11px; border-bottom:1px solid var(--line); background:var(--island-alt); font-size:11.7px; color:var(--ink-2); }
+.identity-row strong { color:var(--ink); font-weight:600; }
+.identity-summary { min-width:0; max-width:100%; margin-left:auto; }
+.identity-summary span { text-overflow:ellipsis; overflow:hidden; white-space:nowrap; }
+.identity-summary .ic { flex:none; }
+.identity-summary.attention { color:var(--warn-ink); background:var(--warn-bg); }
 .git-menu-shield { position: fixed; inset: 0; z-index: 95; }
 .commit-bar { align-items: center; }
 @container (max-width: 580px) {
