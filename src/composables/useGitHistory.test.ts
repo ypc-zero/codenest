@@ -63,7 +63,7 @@ describe('Git 历史页的引用、图和详情', () => {
     expect(view.labels.value.has('remote')).toBe(false)
     expect(view.labels.value.get('old')?.[0].kind).toBe('tag')
     await view.filter('all', true)
-    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['merge', 'side', 'remote'], 0, 60)
+    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['merge', 'remote', 'side'], 0, 60)
     await view.filter('refs/remotes/origin/dev', true)
     expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['remote'], 0, 60)
     await view.filter('refs/remotes/origin/dev', false)
@@ -109,6 +109,24 @@ describe('Git 历史页的引用、图和详情', () => {
     expect(view.parent.value).toBe('side')
     expect(view.diff.value?.content).toBe('+保留内容')
     expect(loadHistoryPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('全部分支的起点集合不变时，移动 HEAD 保留已翻页的行和选中详情', async () => {
+    const view = useGitHistory()
+    await view.open('A')
+    vi.mocked(loadHistoryPage).mockResolvedValueOnce({ commits: [merge], hasMore: true })
+      .mockResolvedValueOnce({ commits: [side, base], hasMore: false })
+    await view.filter('all', true)
+    await view.more()
+    await view.selectCommit(side)
+    const rows = view.rows.value
+    const detail = view.detail.value
+    vi.mocked(loadHistoryRefs).mockResolvedValueOnce({ ...refs, head: 'side' })
+    await view.synchronize()
+    expect(view.snapshot.value?.head).toBe('side')
+    expect(view.rows.value).toBe(rows)
+    expect(view.detail.value).toBe(detail)
+    expect(loadHistoryPage).toHaveBeenCalledTimes(3)
   })
 
   it('外部切换 HEAD 或删除当前筛选分支后从正确起点重建历史', async () => {

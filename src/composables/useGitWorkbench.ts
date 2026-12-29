@@ -154,9 +154,11 @@ export function useGitWorkbench(isVisible?: () => boolean) {
     await reload(same ? selected.value : null)
   }
 
-  /** 仅前台工作树在重新激活时重读。进行中的写入会在结束后主动触发读回。 */
+  /** 仅在前台核对。原生命令执行中由写入者负责读回，读回期间其他标签可能已完成下一次写入。 */
   async function synchronize() {
-    if (!projectId || writing.value || peerWriting.value || (isVisible && !isVisible())) return
+    if (!projectId || peerWriting.value || (isVisible && !isVisible())) return
+    // 原生命令返回后已释放工作树锁，当前标签仍处于写入反馈阶段。此时不能吞掉后续激活或写入通知。
+    if (writing.value && !repositoryLoading.value) return
     await reload(selected.value, false, true)
   }
 

@@ -27,7 +27,8 @@ function revisionTips(snapshot: HistoryRefs, scope: string, remotes: boolean): s
   for (const item of snapshot.refs) {
     if (item.kind === 'local' || (remotes && item.kind === 'remote')) tips.add(item.oid)
   }
-  return [...tips]
+  // 后端将完整对象标识放在 BTreeSet 中排序。只变更 HEAD 的指向时不应丢弃已加载的全部分支历史。
+  return [...tips].sort()
 }
 
 /** 单个历史页的状态。列表、父提交比较和文件查询各自校验请求序号。 */

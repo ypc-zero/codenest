@@ -489,6 +489,39 @@ describe('标签再次显示与同一工作树同步', () => {
     expect(loadGitRepository).toHaveBeenCalledTimes(5)
   })
 
+  it('写完后慢读回期间另一标签完成第二次写入，返回原页只展示第二次写入后的状态', async () => {
+    const active = ref('root')
+    const root = useGitWorkbench(() => active.value === 'root')
+    const nested = useGitWorkbench(() => active.value === 'nested')
+    const slow = deferred<GitRepository>()
+    const final = { ...repository('shared'), branch: 'nested-update', writeToken: '第二次写入' }
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('shared'))
+    vi.mocked(setGitStaged).mockResolvedValue(undefined)
+    vi.mocked(switchGitBranch).mockResolvedValue(null)
+    await root.open('root')
+    await nested.open('nested')
+    vi.mocked(loadGitRepository).mockReturnValueOnce(slow.promise)
+    const stage = root.toggleStaged(unstaged)
+    await vi.waitFor(() => expect(root.repositoryLoading.value).toBe(true))
+    active.value = 'nested'
+    await nextTick()
+    await vi.waitFor(() => expect(nested.repositoryLoading.value).toBe(false))
+    vi.mocked(loadGitRepository).mockResolvedValue(final)
+    const request: BranchRequest = { name: final.branch, create: true, expected: 'snapshot-shared', targetOid: null }
+    expect(await nested.switchBranch(request)).toBe(true)
+    active.value = 'root'
+    await nextTick()
+    expect(root.writing.value).toBe('stage')
+    slow.resolve(repository('shared'))
+    await stage
+    expect(root.repository.value?.branch).toBe(final.branch)
+    expect(root.repository.value?.writeToken).toBe(final.writeToken)
+    expect(root.historyRevision.value).toBe(1)
+    expect(root.writing.value).toBeNull()
+    root.dispose()
+    nested.dispose()
+  })
+
   it('后台提交结束时当前关联工作树只检查历史引用，保持自己的分支与选择', async () => {
     const first = useGitWorkbench(() => false)
     const second = useGitWorkbench(() => true)
