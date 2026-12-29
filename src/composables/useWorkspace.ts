@@ -14,7 +14,7 @@ export const scan = ref<ScanProgress>({ running: false, source: '', processed: 0
 /** 尚未完成的资料提交数。 */
 export const pending = ref(0)
 /** 用户反馈；错误保留到手动关闭。 */
-export const notice = ref<{ text: string; error: boolean } | null>(null)
+export const notice = ref<{ text: string; error: boolean; undo?: () => void } | null>(null)
 /** 启动中的项目标识，避免双击重复启动。 */
 export const launching = ref<string | null>(null)
 /** 桌面数据库目录。 */
@@ -25,9 +25,10 @@ let queue: Promise<unknown> = Promise.resolve()
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
 
 /** 显示可读反馈，不输出内部请求和敏感参数。 */
-export function notify(text: string, error = false) {
-  clearTimeout(noticeTimer); notice.value = { text, error }
-  if (!error) noticeTimer = setTimeout(() => { notice.value = null }, 3500)
+export function notify(text: string, error = false, undo?: () => void) {
+  clearTimeout(noticeTimer)
+  notice.value = undo ? { text, error, undo } : { text, error }
+  if (!error) noticeTimer = setTimeout(() => { notice.value = null }, undo ? 5000 : 3500)
 }
 
 /** 将可能为 Vue Proxy 的业务对象复制为可序列化普通对象。 */
@@ -45,14 +46,45 @@ async function change(job: () => Promise<Snapshot>, message = ''): Promise<boole
   return result
 }
 
-/** 执行业务动作；浏览器修改只保存到预览专用 localStorage。 */
-export function act(action: Action, message = '已保存') {
+/** 读取刚提交的资料，避免在行内输入框失焦保存期间打开旧版本的完整表单。 */
+export async function projectDraft(id: string): Promise<Project | null> {
+  await queue
+  const current = data.value.projects.find(project => project.id === id)
+  return current ? clone(current) : null
+}
+
+/** 仅更新用户刚改过的字段，等前一次保存结束后再用最新快照组装完整资料。 */
+export function saveProjectField(id: string, field: 'alias' | 'description', value: string) {
+  return act(() => {
+    const current = data.value.projects.find(project => project.id === id)
+    if (!current) throw new Error('项目已移除，无法保存资料')
+    return { type: 'save_project', project: { ...current, [field]: value } }
+  })
+}
+
+/** 允许单字段编辑在队列内合并最新资料。浏览器修改只保存到预览专用 localStorage。 */
+export function act(request: Action | (() => Extract<Action, { type: 'save_project' }>), message = '已保存') {
   return change(async () => {
-    if (native) return invoke<Snapshot>('apply_action', { action: clone(action) })
-    const next = previewAction(clone(data.value), clone(action))
-    localStorage.setItem('fast-project-preview-v1', JSON.stringify(next))
+    const action = typeof request === 'function' ? request() : request
+    const previous = data.value
+    const next = native
+      ? await invoke<Snapshot>('apply_action', { action: clone(action) })
+      : previewAction(clone(previous), clone(action))
+    if (!native) localStorage.setItem('fast-project-preview-v1', JSON.stringify(next))
+    if (action.type === 'remove_projects') {
+      // 实际恢复数据由后端持有，浏览器仅恢复本次操作前的演示资料。
+      notify(message || '已移除管理记录', false, () => {
+        notice.value = null
+        void change(async () => {
+          if (native) return invoke<Snapshot>('undo_removal')
+          if (toRaw(data.value) !== next) throw new Error('清单已更新，无法撤销')
+          localStorage.setItem('fast-project-preview-v1', JSON.stringify(previous))
+          return previous
+        }, '已撤销移除')
+      })
+    } else if (notice.value?.undo) notice.value = null
     return next
-  }, message)
+  }, typeof request !== 'function' && request.type === 'remove_projects' ? '' : message)
 }
 
 /** 初始化快照和扫描监听；返回监听清理函数。 */
@@ -71,7 +103,7 @@ export async function initialize(): Promise<() => void> {
   })
   if (!await change(() => invoke<Snapshot>('get_snapshot'))) { unlisten(); throw new Error('本地数据库未能加载，请检查错误详情后重试') }
   directory.value = await invoke<string>('data_directory')
-  if (data.value.settings.refreshOnStart && data.value.sources.some(s => s.enabled)) void startScan()
+  if (data.value.settings.refreshOnStart && (data.value.projects.length || data.value.sources.some(s => s.enabled))) void startScan()
   return unlisten
 }
 
@@ -82,8 +114,19 @@ export async function choosePath(folder = true): Promise<string | null> {
   catch (error) { notify(String(error), true); return null }
 }
 
-/** 添加一个真实项目，去重与规范化由 Rust 完成。 */
-export async function addProject() { const path = await choosePath(); if (path) await act({ type: 'add_project', path }, '项目已添加') }
+/** 添加或找到真实目录，返回可用于虚拟列表定位的项目标识；取消或失败返回空。 */
+export async function addProject(): Promise<string | null> {
+  const path = await choosePath()
+  if (!path) return null
+  let projectId: string | null = null
+  await change(async () => {
+    const result = await invoke<{ snapshot: Snapshot; projectId: string; created: boolean }>('add_project', { path })
+    projectId = result.projectId
+    notify(result.created ? '项目已添加' : '项目已存在，已定位到原记录')
+    return result.snapshot
+  })
+  return projectId
+}
 
 /** 启动后台扫描并立即展示忙碌状态。 */
 export async function startScan(sourceId: string | null = null) {
@@ -107,7 +150,11 @@ export async function launch(project: Project, tool: Tool) {
   if (!native) { notify('界面预览不会启动本机程序，请使用桌面应用', true); return }
   if (launching.value) return
   launching.value = project.id
-  try { await change(() => invoke<Snapshot>('open_project', { projectId: project.id, toolId: tool.id }), `已请求使用 ${tool.name} 打开项目`) }
+  try {
+    const opened = await change(() => invoke<Snapshot>('open_project', { projectId: project.id, toolId: tool.id }), `已请求使用 ${tool.name} 打开项目`)
+    // 后端可能在启动失败时已写回目录失效状态；无成功提示的读取会保留错误消息。
+    if (!opened) await change(() => invoke<Snapshot>('get_snapshot'))
+  }
   finally { launching.value = null }
 }
 
@@ -123,13 +170,20 @@ export async function exportConfig() {
 
 /** 导入仅返回待确认快照，不直接改写数据库。 */
 export async function previewImport(): Promise<Snapshot | null> {
-  if (!native) { notify('请在桌面应用中导入配置', true); return null }
+  // 演示环境只供体验确认流程，输入始终为内置示例，不读取用户文件。
+  if (!native) return previewData()
   try { const path = await open({ multiple: false, filters: [{ name: 'JSON 配置', extensions: ['json'] }] }); return path ? await invoke<Snapshot>('preview_import', { path }) : null }
   catch (error) { notify(String(error), true); return null }
 }
 
 /** 保存用户确认过的导入内容，后端先备份再事务替换。 */
-export function importConfig(snapshot: Snapshot) { return change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份') }
+export function importConfig(snapshot: Snapshot) {
+  if (native) return change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份')
+  return change(async () => {
+    localStorage.setItem('fast-project-preview-v1', JSON.stringify(snapshot))
+    return snapshot
+  }, '已恢复浏览器示例资料')
+}
 
 /** 打开固定的应用数据目录。 */
 export async function revealData() { try { await invoke('reveal_data') } catch (error) { notify(String(error), true) } }
