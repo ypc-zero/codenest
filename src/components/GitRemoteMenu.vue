@@ -26,6 +26,8 @@ const {
 const dismiss = ref<HTMLButtonElement>()
 /** 比较弹窗从临时面板进入。关闭时原按钮已卸载，将焦点交还给仍可见的顶栏触发器。 */
 const trigger = ref<HTMLButtonElement>()
+/** 从浮层进入比较弹窗时，由弹窗管理键盘焦点，防止退出动画把它抢回云按钮。 */
+let openingComparison = false
 
 /** 只向当前可见标签恢复焦点，避免后台标签或正在更新的仓库抢占键盘。 */
 function focusTrigger() {
@@ -43,8 +45,10 @@ const attention = computed(() => !!error.value || tracking.value?.state === 'gon
 
 /** 打开面板不会自动联网，关闭后仍允许从原项目返回执行中的任务。 */
 function toggle(value: boolean) {
-  if (value) open()
-  else close()
+  if (value) {
+    openingComparison = false
+    open()
+  } else close()
 }
 
 /** 下拉框只允许选择原生端识别出的远端名。 */
@@ -66,6 +70,7 @@ const hasRemoteUpstream = computed(() => !!tracking.value?.upstream && !!trackin
 function compare(direction: 'advance' | 'push') {
   if (!props.active || props.busy || fetching.value || loading.value || tracking.value?.state !== 'tracking') return
   if (direction === 'push' && !hasRemoteUpstream.value) return
+  openingComparison = true
   close()
   if (direction === 'push') emit('push')
   else emit('advance')
@@ -84,7 +89,7 @@ function compare(direction: 'advance' | 'push') {
     </PopoverTrigger>
     <PopoverPortal>
       <PopoverContent as-child align="start" :side-offset="6" :collision-padding="8"
-        @open-auto-focus.prevent="nextTick(() => dismiss?.focus())" @close-auto-focus="!active && $event.preventDefault()">
+        @open-auto-focus.prevent="nextTick(() => dismiss?.focus())" @close-auto-focus="(!active || openingComparison) && $event.preventDefault()">
         <section class="remote-panel" aria-label="远端与上游详情">
           <header>
             <strong>远端与上游</strong>
@@ -106,6 +111,7 @@ function compare(direction: 'advance' | 'push') {
               </dl>
               <p :class="{ attention }">{{ summary }}</p>
               <p v-if="tracking.upstreamRemote && tracking.upstreamRemote !== '.'" class="quiet">按本机已有引用计算，远端可能已有新提交。</p>
+              <p v-else-if="tracking.state === 'tracking' && tracking.upstreamRemote === '.'" class="quiet">上游是本地分支，没有可推送的远端目标。</p>
               <div v-if="tracking.state === 'tracking'" class="compare-actions">
                 <button class="btn xs compare-upstream" type="button" :disabled="busy || loading || fetching" @click="compare('advance')">
                   <GitCompare class="ic ic-xs" />预览上游

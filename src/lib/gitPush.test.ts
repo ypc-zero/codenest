@@ -1,9 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { previewGitPush } from './gitPush'
+import { cancelGitPush, previewGitPush, pushGitCurrent } from './gitPush'
 
 /** 精确记录命令边界，所有场景都禁止启动真实 Git 或连接远端。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
+
+/** 仅三项确认参数来自推送窗口。额外混入的项目、目标和选项都不能进入原生写入。 */
+const request = {
+  expected: '预览时的工作树', token: '原生推送令牌', operationId: '7161495c-75c7-41f3-8f88-02917d5958d4',
+  projectId: '其他项目', remote: '其他远端', destination: 'refs/heads/其他分支', options: ['--force'],
+}
 
 describe('推送预览与只读演示', () => {
   beforeEach(() => {
@@ -19,7 +25,21 @@ describe('推送预览与只读演示', () => {
     await previewGitPush('甲', '当前版本')
     vi.mocked(isTauri).mockReturnValue(false)
     await expect(previewGitPush('甲', '当前版本')).rejects.toThrow('桌面')
+    await expect(pushGitCurrent('甲', request)).rejects.toThrow('桌面')
+    await expect(cancelGitPush('甲', request.operationId)).rejects.toThrow('桌面')
     expect(invoke).toHaveBeenCalledExactlyOnceWith('git_push_preview', { projectId: '甲', expected: '当前版本' })
+  })
+
+  it('确认和取消仅传约定字段，保留跟踪警告与取消回执', async () => {
+    /** 即使调用方传入额外字段，原生端只能收到已经核对的两个版本和操作标识。 */
+    const { expected, token, operationId } = request
+    vi.mocked(invoke).mockResolvedValueOnce('请核对跟踪状态').mockResolvedValueOnce(false)
+    await expect(pushGitCurrent('甲', request)).resolves.toBe('请核对跟踪状态')
+    await expect(cancelGitPush('甲', operationId)).resolves.toBe(false)
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ['git_push_current', { projectId: '甲', expected, token, operationId }],
+      ['git_cancel_push', { projectId: '甲', operationId }],
+    ])
   })
 
   it.each([
@@ -70,6 +90,10 @@ describe('推送预览与只读演示', () => {
       expect(first.commits).toEqual([])
       expect(files).toEqual([])
     }
+    // 即使演示页面后来获得桌面标识，也不能绕过预览模式的只读限制。
+    vi.mocked(isTauri).mockReturnValue(true)
+    await expect(push.pushGitCurrent('甲', request)).rejects.toThrow('桌面')
+    await expect(push.cancelGitPush('甲', request.operationId)).rejects.toThrow('桌面')
     expect(invoke).not.toHaveBeenCalled()
   })
 })

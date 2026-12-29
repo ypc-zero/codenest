@@ -44,6 +44,7 @@ export async function previewGitAdvance(projectId: string, expected: string): Pr
 /** 两个方向都从 target 继续分页，排除 head 已包含的历史。 */
 export async function loadIncomingPage(projectId: string, comparison: IncomingComparison, offset: number, limit: number): Promise<HistoryPage> {
   if (previewGit) {
+    /** 演示也从固定的比较方向取分页，避免推送预览混入上游独有历史。 */
     const { commits } = (await import('./gitPreview')).previewChanges(comparison)
     return { commits: commits.slice(offset, offset + limit), hasMore: commits.length > offset + limit }
   }

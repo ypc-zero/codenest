@@ -1,0 +1,316 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { computed, effectScope, h, nextTick, ref } from 'vue'
+import { renderToString } from 'vue/server-renderer'
+import { useGitAdvance } from '@/composables/useGitAdvance'
+import { useGitRemote } from '@/composables/useGitRemote'
+import { useGitWorkbench } from '@/composables/useGitWorkbench'
+import type { GitRepository } from '@/lib/git'
+import type { PushPreview } from '@/lib/gitPush'
+import type { GitTracking } from '@/lib/gitRemote'
+import GitAdvanceDialog from './GitAdvanceDialog.vue'
+import GitRemoteMenu from './GitRemoteMenu.vue'
+
+/** 保留真实预览、工作台和命令封装，仅替换桌面边界。整个用例不会连接仓库或访问磁盘。 */
+vi.mock('@tauri-apps/api/core', () => ({
+  isTauri: () => true,
+  invoke: (name: string, fields: Record<string, unknown>) => ipc(name, fields),
+}))
+/** 服务端渲染没有浏览器挂载点。只将两个浮层的内容留在原位，以检查实际生成的中文界面。 */
+vi.mock('reka-ui', async original => {
+  /** 无额外 DOM 的插槽容器，保留弹窗和菜单的真实内容。 */
+  const { defineComponent } = await import('vue')
+  /** 浮层不做跨节点传送，其他组件继续使用项目已安装的实现。 */
+  const portal = defineComponent({ inheritAttrs: false, setup: (_, { slots }) => () => slots.default?.() })
+  return { ...await original<typeof import('reka-ui')>(), DialogPortal: portal, PopoverPortal: portal }
+})
+
+/** 主项目与子目录共享索引。文件有不同层的同名改动，避免读回时误选另一层。 */
+const repo: GitRepository = {
+  root: 'D:/项目/工作树', branch: 'topic', headState: 'branch', writeToken: '索引版本',
+  changes: [
+    { path: '说明.txt', originalPath: null, status: 'M', layer: 'staged' },
+    { path: '说明.txt', originalPath: null, status: 'M', layer: 'unstaged' },
+  ],
+}
+/** 实际上游在第二个远端，分支短名也与本地不同。 */
+const tracking: GitTracking = {
+  root: repo.root, branch: repo.branch, headState: 'branch', remotes: ['backup', 'team'],
+  state: 'tracking', upstream: 'team/release', upstreamRemote: 'team', ahead: 1, behind: 0,
+}
+/** 用完整 SHA-256 标识检查确认页不会缩略、调换或拼装目标。 */
+const preview: PushPreview = {
+  root: repo.root, branch: repo.branch, upstream: 'team/release', remote: 'team',
+  destination: 'refs/heads/release', endpoint: 'HTTPS · git.example', ahead: 1, behind: 0,
+  comparison: { head: 'a'.repeat(64), base: 'a'.repeat(64), target: 'b'.repeat(64), version: '固定范围' },
+  blockedReason: null, token: '确认版本',
+}
+/** 每次测试独立决定推送的结束顺序、成功警告或拒绝内容。 */
+const push = vi.fn<() => Promise<string | null>>()
+/** 只有推送明确成功且写回跟踪引用后，模拟的本地记录才会与远端同步。 */
+let synchronized = false
+/** 捕捉所有命令，未声明的命令一律拒绝，便于发现不应发生的联网或仓库写入。 */
+const ipc = vi.fn<(name: string, fields: Record<string, unknown>) => Promise<unknown>>()
+/** 只模拟本机已有的分支和文件，获取目标切换不修改跟踪关系。 */
+async function respond(name: string, fields: Record<string, unknown>) {
+  switch (name) {
+    case 'git_repository': return fields.projectId === '乙' ? { ...repo, root: 'D:/其他工作树' } : repo
+    case 'git_tracking': return { ...tracking, root: fields.projectId === '乙' ? 'D:/其他工作树' : repo.root, ahead: synchronized ? 0 : 1 }
+    case 'git_file_diff': return { kind: 'patch', content: '+' + fields.layer }
+    case 'git_fetch_preview': return { root: repo.root, remote: fields.remote, endpoint: '获取主机', scope: '分支', token: '获取版本' }
+    case 'git_push_preview': return preview
+    case 'git_incoming_page': return { commits: [
+      { oid: preview.comparison.target, subject: '本地提交', author: '甲', date: '', parents: [preview.comparison.head] },
+    ], hasMore: false }
+    case 'git_incoming_files': return [{ path: '已提交.txt', originalPath: null, status: 'M' }]
+    case 'git_push_current': {
+      /** 警告或拒绝后仍需重新核对本机跟踪记录，不能由界面直接将领先计数清零。 */
+      const warning = await push()
+      synchronized = warning === null
+      return warning
+    }
+    case 'git_cancel_push': return true
+    default: throw new Error('意外的桌面命令 ' + name)
+  }
+}
+
+/** 同步清理已挂载的工作台和 Vue 监听，防止其他用例接到本轮的写入通知。 */
+const cleanups: Array<() => void> = []
+/** 排空 IPC 包装及跟踪查询各自的微任务，让测试按实际完成顺序运行。 */
+async function settle() {
+  for (let index = 0; index < 8; index++) await nextTick()
+}
+
+/** 与工作台组件使用相同的组合逻辑，既验证菜单与弹窗的内容，也覆盖写入完成后的联动。 */
+async function mount(id: string) {
+  /** 单独保管每个项目标签的监听。 */
+  const scope = effectScope()
+  /** 工作台、远端面板和比较弹窗共用同一个版本和写入状态。 */
+  const tab = scope.run(() => {
+    /** 当前项目可切换路径或标识，以模拟挂载期间切仓。 */
+    const project = ref({ id, path: repo.root })
+    /** 非前台项目不能发出新的写入。 */
+    const active = ref(true)
+    /** 仓库读回和同树互斥由真实工作台执行。 */
+    const work = useGitWorkbench(() => active.value)
+    /** 复用工作台的真实版本递增和跨标签忙碌状态。 */
+    const context = {
+      project: () => project.value, active: () => active.value, repository: work.repository, revision: work.historyRevision,
+      updating: computed(() => work.repositoryLoading.value || !!work.writing.value || work.peerWriting.value),
+    }
+    /** 获取与推送共享互斥，预览方向和远端选择则各自独立。 */
+    const menu = useGitRemote({ ...context, fetchRemote: work.fetchRemote })
+    /** 操作交给真实工作台，只在最外层截获 IPC。 */
+    const dialog = useGitAdvance({ ...context, synchronize: work.synchronize, fastForward: work.fastForward, pushCurrent: work.pushCurrent })
+    return { work, project, active, menu, dialog }
+  })!
+  cleanups.push(() => { tab.work.dispose(); scope.stop() })
+  await tab.work.open(id, repo.root)
+  await settle()
+  return tab
+}
+
+describe('工作台普通推送与跟踪读回', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    synchronized = false
+    ipc.mockImplementation(respond)
+    push.mockResolvedValue(null)
+  })
+  afterEach(() => {
+    for (const cleanup of cleanups.splice(0)) cleanup()
+  })
+
+  it('菜单可直接预览推送，改选获取远端不改变推送范围，确认前能看到完整目标与两个 OID', async () => {
+    /** 渲染菜单与弹窗的真实 Vue 模板，确保只读的预览与二次确认没有混用标题或操作。 */
+    const { menu, dialog } = await mount('甲')
+    menu.open()
+    await settle()
+    await menu.choose('backup')
+    /** 仅在有效的远端上游下提供推送入口。 */
+    const panel = () => renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false }))
+    /** 保留云图标面板既有的上游预览与获取选择器。 */
+    const actions = await panel()
+    for (const text of ['预览推送', '预览上游', '选择获取远端', '确认获取']) expect(actions).toContain(text)
+    expect(menu.selected.value).toBe('backup')
+    menu.close()
+    await dialog.inspect(false, 'push')
+    /** 同一弹窗在一次预览中展示两个步骤，底层数据始终不变。 */
+    const render = () => renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+    /** 整批预览要显示提交过的文件，不能把同名的工作区改动当成推送内容。 */
+    const first = await render()
+    expect(first).toContain('推送当前分支…')
+    expect(first).toContain('已提交.txt')
+    expect(first).not.toContain('确认快进')
+    dialog.review()
+    /** 确认内容保留完整路径、真实目标引用和两个完整对象标识。 */
+    const confirmation = await render()
+    for (const text of ['确认推送', repo.root, repo.branch, preview.remote, preview.endpoint, preview.destination,
+      preview.comparison.head, preview.comparison.target, '未提交']) expect(confirmation).toContain(text)
+    expect(confirmation).not.toContain('backup')
+    expect(ipc).toHaveBeenCalledWith('git_push_preview', { projectId: '甲', expected: repo.writeToken })
+    expect(push).not.toHaveBeenCalled()
+    dialog.close()
+    menu.open()
+    await settle()
+    menu.tracking.value = { ...tracking, state: 'none', upstream: null, upstreamRemote: null }
+    expect(await panel()).not.toContain('预览推送')
+    menu.tracking.value = { ...tracking, upstream: '本地上游', upstreamRemote: '.' }
+    expect(await panel()).toContain('没有可推送的远端目标')
+    expect(await panel()).not.toContain('预览推送')
+  })
+
+  it('从推送切回上游时恢复原来的提交标签、文件区和快进确认入口', async () => {
+    /** 推送关闭后复用原弹窗，不能残留远端目标、确认内容或推送按钮。 */
+    const { dialog } = await mount('切换方向')
+    await dialog.inspect(false, 'push')
+    dialog.close()
+    /** 另一次预览中本地只落后一个提交，使用上游独有历史。 */
+    ipc.mockImplementationOnce(async () => ({
+      root: repo.root, branch: repo.branch, upstream: preview.upstream, ahead: 0, behind: 1,
+      token: '快进版本', blockedReason: null, comparison: preview.comparison,
+    }))
+    await dialog.inspect()
+    /** 用原有桌面选择器核对共享视图的上游方向与操作。 */
+    const html = await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+    for (const text of ['上游预览', '上游独有提交', '上游文件变化', '快进当前分支…']) expect(html).toContain(text)
+    expect(html).not.toContain('推送当前分支')
+    dialog.review()
+    expect(await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))).toContain('确认快进')
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('已受理取消仍可能成功，结束前同树写入互斥，结束后各自读回历史与跟踪且保留草稿和选择', async () => {
+    /** 控制原生命令直到取消请求已受理后才返回成功。 */
+    let finish!: () => void
+    push.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(null) }))
+    /** 项目与子目录的文件路径相同，但当前改动层和草稿不同。 */
+    const { work, dialog, menu } = await mount('甲')
+    /** 模拟已打开的另一标签，检验原生写入完成通知与互斥。 */
+    const peer = await mount('甲的子目录')
+    work.message.value = '主项目草稿'
+    peer.work.message.value = '子目录草稿'
+    await work.select(repo.changes[1])
+    await peer.work.select(repo.changes[0])
+    await dialog.inspect(false, 'push')
+    dialog.review()
+    /** 发起后不等待，先核对真实工作台与按钮的忙碌状态。 */
+    const pending = dialog.confirm()
+    await settle()
+    expect(work.writing.value).toBe('push')
+    expect(peer.work.peerWriting.value).toBe(true)
+    await peer.work.toggleStaged(peer.work.repository.value!.changes[0])
+    await expect(peer.work.fetchRemote({ expected: repo.writeToken, token: '获取令牌', remote: 'team', operationId: '另一任务' }))
+      .rejects.toThrow('正在更新')
+    await work.synchronize()
+    await dialog.confirm()
+    /** 取消入口和远端可能已经更新的风险提示必须同时可见。 */
+    const progress = await renderToString(h(GitAdvanceDialog, { state: dialog, busy: true }))
+    expect(progress).toContain('取消推送')
+    expect(progress).toContain('远端可能已更新')
+    await dialog.cancelPush()
+    /** 从实际 IPC 参数验证取消始终绑定已发出的唯一任务。 */
+    const operationId = ipc.mock.calls.find(([name]) => name === 'git_push_current')?.[1].operationId
+    expect(operationId).toBeTruthy()
+    expect(ipc).toHaveBeenCalledWith('git_cancel_push', { projectId: '甲', operationId })
+    expect(work.writing.value).toBe('push')
+    expect(push).toHaveBeenCalledOnce()
+    expect(ipc.mock.calls.some(([name]) => name === 'git_set_staged' || name === 'git_fetch_remote')).toBe(false)
+    finish()
+    await pending
+    await settle()
+    expect(dialog.opened.value).toBe(false)
+    expect(work.feedback.value?.error).toBe(false)
+    expect(work.feedback.value?.text).toContain('推送')
+    expect(work.historyRevision.value).toBe(1)
+    expect(peer.work.historyRevision.value).toBe(1)
+    expect(menu.tracking.value?.ahead).toBe(0)
+    expect(peer.menu.tracking.value?.ahead).toBe(0)
+    expect(work.message.value).toBe('主项目草稿')
+    expect(peer.work.message.value).toBe('子目录草稿')
+    expect(work.selected.value?.layer).toBe('unstaged')
+    expect(peer.work.selected.value?.layer).toBe('staged')
+    expect(work.diff.value?.content).toBe('+unstaged')
+    expect(peer.work.diff.value?.content).toBe('+staged')
+    expect(peer.work.peerWriting.value).toBe(false)
+  })
+
+  it.each(['跟踪警告', '拒绝', '结果不明'])('推送返回%s后只读回本机状态，不自动获取或重新推送', async result => {
+    /** 只有非空的成功返回值才代表推送成功但跟踪记录需核对，拒绝原因直接展示。 */
+    const message = result === '跟踪警告' ? '本地跟踪引用未更新。'
+      : result === '拒绝' ? '上游提交已变化，请重新预览。' : '远端结果不明，可能已更新。请先获取核对。'
+    if (result === '跟踪警告') push.mockResolvedValueOnce(message)
+    else push.mockRejectedValueOnce(message)
+    /** 真实组合逻辑在三种状态下都要读回当前仓库和历史。 */
+    const { work, dialog, menu } = await mount('推送结果')
+    await dialog.inspect(false, 'push')
+    dialog.review()
+    await dialog.confirm()
+    await settle()
+    expect(work.feedback.value?.text).toContain(message)
+    if (result === '跟踪警告') {
+      expect(work.feedback.value?.text).toContain('推送成功')
+      expect(work.feedback.value).toMatchObject({ error: false, warning: true })
+      expect(dialog.opened.value).toBe(false)
+    } else {
+      expect(work.feedback.value).toEqual({ text: message, error: true })
+      expect(dialog.problem.value).toBe(message)
+      expect(dialog.opened.value).toBe(true)
+    }
+    expect(work.historyRevision.value).toBe(1)
+    expect(menu.tracking.value?.ahead).toBe(1)
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_tracking')).toHaveLength(2)
+    expect(ipc.mock.calls.filter(([name]) => name === 'git_repository')).toHaveLength(2)
+    expect(ipc.mock.calls.some(([name]) => name === 'git_fetch_remote')).toBe(false)
+    expect(dialog.preview.value).toBeNull()
+    await dialog.confirm()
+    expect(push).toHaveBeenCalledOnce()
+  })
+
+  it('窗口激活时同步撤销旧确认，旧索引、缺失任务标识或后台调用无法写入', async () => {
+    /** 令牌未变时，窗口激活也可能发现本地跟踪引用已经更新。 */
+    const { work, dialog, active } = await mount('过期')
+    await dialog.inspect(false, 'push')
+    dialog.review()
+    /** 窗口取得焦点时工作台走同一同步入口。 */
+    const refreshing = work.synchronize()
+    await dialog.confirm()
+    await refreshing
+    expect(dialog.confirming.value).toBe(false)
+    expect(dialog.problem.value).toContain('重新预览')
+    /** 即使绕过面板，工作台也不接受无效或后台标签的写入请求。 */
+    const request = { expected: repo.writeToken, token: '版本', operationId: '未发出的操作' }
+    await expect(work.pushCurrent({ ...request, expected: '其他版本' })).rejects.toThrow('变化')
+    await expect(work.pushCurrent({ ...request, operationId: '' })).rejects.toThrow('标识')
+    active.value = false
+    await expect(work.pushCurrent(request)).rejects.toThrow('变化')
+    expect(push).not.toHaveBeenCalled()
+  })
+
+  it('推送中切换到其他工作树，迟到的拒绝只在重新打开原项目和路径时显示', async () => {
+    /** 复现原生推送返回时使用者已切换仓库的情况。 */
+    let refuse!: (message: string) => void
+    push.mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject }))
+    /** 两个项目复用同一工作台实例，项目标识和路径共同决定草稿与反馈的归属。 */
+    const { work, dialog, project } = await mount('原项目')
+    work.message.value = '原项目说明'
+    await dialog.inspect(false, 'push')
+    dialog.review()
+    /** 冻结第一次推送，切仓时不允许自动联网或对新项目发出取消。 */
+    const pending = dialog.confirm()
+    await settle()
+    project.value = { id: '乙', path: 'D:/其他工作树' }
+    await work.open(project.value.id, project.value.path)
+    work.message.value = '另一项目说明'
+    refuse('远端结果不明，请先核对。')
+    await pending
+    expect(work.feedback.value).toBeNull()
+    expect(work.message.value).toBe('另一项目说明')
+    expect(dialog.opened.value).toBe(false)
+    expect(ipc.mock.calls.some(([name]) => name === 'git_cancel_push')).toBe(false)
+    project.value = { id: '原项目', path: repo.root }
+    await work.open(project.value.id, project.value.path)
+    expect(work.feedback.value?.text).toBe('远端结果不明，请先核对。')
+    expect(work.message.value).toBe('原项目说明')
+    expect(push).toHaveBeenCalledOnce()
+  })
+})

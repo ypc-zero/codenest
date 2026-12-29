@@ -1,20 +1,22 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
+import { isTauri } from '@tauri-apps/api/core'
 import type { GitRepository } from '@/lib/git'
 import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile } from '@/lib/gitHistory'
 import {
   previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
 } from '@/lib/gitAdvance'
-import { previewGitPush, type PushPreview } from '@/lib/gitPush'
+import { cancelGitPush, previewGitPush, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitAdvance } from './useGitAdvance'
 
 /** 屏蔽所有原生接口，精确控制每个请求的返回顺序。 */
 vi.mock('@/lib/git', () => ({ previewGit: false }))
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn() }))
 vi.mock('@/lib/gitAdvance', () => ({
   previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
 }))
 vi.mock('@/lib/gitHistory', () => ({ loadCommitDetail: vi.fn(), loadCommitDiff: vi.fn() }))
-vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn() }))
+vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn(), cancelGitPush: vi.fn() }))
 
 /** 第一页含合并提交。两侧用相同文件名，便于发现旧补丁错误复用。 */
 const tip: HistoryCommit = { oid: '新', subject: '新提交', author: '甲', parents: ['一', '二'], date: '' }
@@ -26,10 +28,14 @@ const preview: AdvancePreview = {
   root: repo.root, branch: repo.branch, upstream: 'origin/main', ahead: 0, behind: 2, blockedReason: null,
   token: '写入版本', comparison: { head: '旧', target: '新', base: '旧', version: '比较版本' },
 }
+/** 推送确认必须展示同一仓库内两个完整、不同的提交标识。 */
+const upstreamOid = '1'.repeat(40)
+/** 本地最新提交也用于核对预览返回的第一页，避免对其他端点的提交清单放行。 */
+const localTip: HistoryCommit = { ...tip, oid: '2'.repeat(40) }
 /** 本地 main 跟踪不同名的分支，推送比较使用反向的端点；分叉时两个方向的提交总数不同。 */
 const outgoing: PushPreview = {
   ...preview, upstream: 'mirror/release', remote: 'mirror', destination: 'refs/heads/release', endpoint: 'SSH · git.example',
-  ahead: 2, behind: 0, comparison: { head: '旧', target: '新', base: '旧', version: '推送比较版本' },
+  ahead: 2, behind: 0, comparison: { head: upstreamOid, target: localTip.oid, base: upstreamOid, version: '推送比较版本' },
 }
 
 /** 每个用例单独管理项目、标签和焦点事件，退出时停止观察。 */
@@ -41,19 +47,36 @@ function setup() {
   const updating = ref(false)
   const revision = ref(0)
   const fastForward = vi.fn(async () => {})
+  /** 只记录经两次点击交给工作台的推送请求，不触发真实进程。 */
+  const pushCurrent = vi.fn<(request: PushRequest) => Promise<void>>().mockResolvedValue(undefined)
   const synchronize = vi.fn(async () => { ++revision.value })
   const state = scope.run(() => useGitAdvance({
-    project: () => project.value, active: () => active.value, repository, updating, revision, synchronize, fastForward,
+    project: () => project.value, active: () => active.value, repository, updating, revision, synchronize, fastForward, pushCurrent,
   }))!
-  return { state, project, active, repository, updating, revision, synchronize, fastForward, dispose: () => scope.stop() }
+  return { state, project, active, repository, updating, revision, synchronize, fastForward, pushCurrent, dispose: () => scope.stop() }
+}
+
+/** 在不使用计时器的情况下分别控制推送、取消和加载的返回顺序，复现迟到的响应。 */
+function deferred<T>() {
+  /** 用例主动完成一次原生请求。 */
+  let finish!: (value: T) => void
+  /** 用例主动模拟桌面端返回的中文拒绝原因。 */
+  let refuse!: (reason: string) => void
+  /** 交给被测控制器等待的同一轮请求。 */
+  const promise = new Promise<T>((resolve, reject) => { finish = resolve; refuse = reject })
+  return { promise, finish, refuse }
 }
 
 describe('上游与推送预览和确认', () => {
   beforeEach(() => {
     vi.resetAllMocks()
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.mocked(cancelGitPush).mockResolvedValue(true)
     vi.mocked(previewGitAdvance).mockResolvedValue(preview)
     vi.mocked(previewGitPush).mockResolvedValue(outgoing)
-    vi.mocked(loadIncomingPage).mockResolvedValue({ commits: [tip, older], hasMore: false })
+    vi.mocked(loadIncomingPage).mockImplementation(async (_, comparison) => ({
+      commits: [comparison.target === localTip.oid ? localTip : tip, older], hasMore: false,
+    }))
     vi.mocked(loadIncomingFiles).mockResolvedValue([file])
     vi.mocked(loadIncomingDiff).mockResolvedValue({ kind: 'patch', content: '整批变化' })
     vi.mocked(loadCommitDetail).mockImplementation(async (_, oid, parent) => ({
@@ -65,7 +88,7 @@ describe('上游与推送预览和确认', () => {
   it('推送只按本地独有总数分页，复用净变化与父提交查询，重新预览不切换方向', async () => {
     /** 与快进共用一份弹窗状态，便于验证关闭后再次打开不会串用目标。 */
     const { state, fastForward, synchronize, dispose } = setup()
-    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [tip], hasMore: true })
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [localTip], hasMore: true })
       .mockResolvedValueOnce({ commits: [older], hasMore: false })
     await state.inspect(false, 'push')
     expect(previewGitPush).toHaveBeenCalledExactlyOnceWith('甲', repo.writeToken)
@@ -76,16 +99,17 @@ describe('上游与推送预览和确认', () => {
     expect(loadIncomingFiles).toHaveBeenCalledExactlyOnceWith('甲', outgoing.comparison)
     await state.more()
     expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', outgoing.comparison, 1, 60)
-    expect(state.commits.value).toEqual([tip, older])
+    expect(state.commits.value).toEqual([localTip, older])
     await state.showFile(file)
     expect(loadIncomingDiff).toHaveBeenCalledExactlyOnceWith('甲', outgoing.comparison, file)
-    await state.commit.selectCommit(tip, '二')
+    await state.commit.selectCommit(localTip, '二')
     await state.showFile(file)
-    expect(loadCommitDiff).toHaveBeenCalledExactlyOnceWith('甲', tip.oid, '二', file)
+    expect(loadCommitDiff).toHaveBeenCalledExactlyOnceWith('甲', localTip.oid, '二', file)
     await state.inspect(true)
     expect(synchronize).toHaveBeenCalledOnce()
     expect(previewGitPush).toHaveBeenCalledTimes(2)
     expect(state.canAdvance.value).toBe(false)
+    expect(state.canPush.value).toBe(true)
     state.close()
     await state.inspect()
     expect(state.outgoing.value).toBe(false)
@@ -127,6 +151,216 @@ describe('上游与推送预览和确认', () => {
     dispose()
   })
 
+  it.each([
+    ['后端受阻', { blockedReason: '不允许普通推送' }], ['缺少令牌', { token: null }],
+    ['缺少主机', { endpoint: '' }], ['本地上游', { remote: '.' }], ['非分支目标', { destination: 'refs/tags/v1' }],
+    ['基点不符', { comparison: { ...outgoing.comparison, base: '其他' } }],
+    ['提交缩写', { comparison: { ...outgoing.comparison, head: '1234', base: '1234' } }],
+  ] as const)('推送预检存在%s时保持只读，单向领先也不能放行', async (_, invalid) => {
+    /** 带有不完整目标或过期令牌的响应仍可浏览历史，但不能进入二次确认。 */
+    const { state, pushCurrent, dispose } = setup()
+    vi.mocked(previewGitPush).mockResolvedValueOnce({ ...outgoing, ...invalid })
+    await state.inspect(false, 'push')
+    expect(state.pushBlock.value).toBeTruthy()
+    expect(state.canConfirm.value).toBe(false)
+    state.review()
+    await state.confirm()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('浏览器即便拿到完整预览也不能确认推送', async () => {
+    vi.mocked(isTauri).mockReturnValue(false)
+    /** 演示令牌和运行环境分别核验，伪造可写快照不能替代桌面能力。 */
+    const { state, pushCurrent, dispose } = setup()
+    await state.inspect(false, 'push')
+    expect(state.pushBlock.value).toContain('桌面')
+    state.review()
+    await state.confirm()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('先查看单次提交才收到净变化时，先展示完整清单后再允许确认', async () => {
+    /** 模拟本地提交先于整批文件清单到达。 */
+    const waiting = deferred<HistoryFile[]>()
+    /** 切换到提交详情后收到的文件清单尚未展示给用户。 */
+    const { state, dispose } = setup()
+    vi.mocked(loadIncomingFiles).mockReturnValueOnce(waiting.promise)
+    /** 预览仍在读文件，但可以先查看已到达的提交。 */
+    const pending = state.inspect(false, 'push')
+    await nextTick()
+    await nextTick()
+    await state.commit.selectCommit(state.commits.value[0])
+    waiting.finish([file])
+    await pending
+    expect(state.canPush.value).toBe(false)
+    expect(state.pushBlock.value).toContain('全部变化')
+    state.commit.clearCommit()
+    await nextTick()
+    expect(state.canPush.value).toBe(true)
+    await state.commit.selectCommit(localTip)
+    expect(state.canPush.value).toBe(true)
+    dispose()
+  })
+
+  it('上一次预检等待中发生短暂读回，即使版本相同也不能覆盖重新打开的快进预览', async () => {
+    /** 延迟推送预检，直到同一工作树打开另一个方向的比较。 */
+    const waiting = deferred<PushPreview>()
+    /** 读回还未更新标签版本，忙碌开始时就必须废弃旧请求。 */
+    const { state, updating, dispose } = setup()
+    vi.mocked(previewGitPush).mockReturnValueOnce(waiting.promise)
+    /** 推送预检在另一次仓库同步前发出。 */
+    const pending = state.inspect(false, 'push')
+    updating.value = true
+    updating.value = false
+    expect(state.checking.value).toBe(false)
+    expect(state.problem.value).toContain('重新预览')
+    state.close()
+    await state.inspect()
+    waiting.finish(outgoing)
+    await pending
+    expect(state.outgoing.value).toBe(false)
+    expect(state.canAdvance.value).toBe(true)
+    expect(state.canPush.value).toBe(false)
+    expect(loadIncomingPage).toHaveBeenCalledOnce()
+    dispose()
+  })
+
+  it('净变化尚未读完、分页或补丁出错时禁止推送，空净变化仍可核对提交历史', async () => {
+    /** 控制文件查询比提交查询晚返回，用于区分尚未加载和两端内容一致。 */
+    const waiting = deferred<HistoryFile[]>()
+    /** 同一份快照内重试读取，绝不自动执行写入。 */
+    const { state, pushCurrent, dispose } = setup()
+    vi.mocked(loadIncomingFiles).mockReturnValueOnce(waiting.promise)
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [localTip], hasMore: true })
+      .mockRejectedValueOnce('下一页失败').mockResolvedValueOnce({ commits: [older], hasMore: false })
+    /** 等预检和首批提交返回，净变化仍挂起。 */
+    const pending = state.inspect(false, 'push')
+    await nextTick()
+    await nextTick()
+    expect(state.listing.value).toBe(true)
+    expect(state.canPush.value).toBe(false)
+    waiting.refuse('净变化失败')
+    await pending
+    expect(state.canPush.value).toBe(false)
+    await state.listFiles()
+    expect(state.canPush.value).toBe(true)
+    await state.more()
+    expect(state.canPush.value).toBe(false)
+    await state.more()
+    vi.mocked(loadIncomingDiff).mockRejectedValueOnce('补丁未读完')
+    await state.showFile(file)
+    expect(state.canPush.value).toBe(false)
+    await state.showFile(file)
+    expect(state.canPush.value).toBe(true)
+    vi.mocked(loadIncomingFiles).mockResolvedValueOnce([])
+    await state.inspect(true)
+    expect(state.net.value).toEqual([])
+    expect(state.canPush.value).toBe(true)
+    expect(pushCurrent).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each(['刷新引用', '换索引', '修正路径', '切后台', '其他写入', '关闭弹窗'])('推送确认后%s，立即点击也不能写入', async change => {
+    /** 操作发生在同一调用栈，不允许依赖下一次视图刷新才能拒绝旧确认。 */
+    const { state, revision, repository, project, active, updating, pushCurrent, dispose } = setup()
+    await state.inspect(false, 'push')
+    state.review()
+    expect(state.confirming.value).toBe(true)
+    if (change === '刷新引用') ++revision.value
+    if (change === '换索引') repository.value = { ...repo, writeToken: '另一个版本' }
+    if (change === '修正路径') project.value.path = 'D:/新位置'
+    if (change === '切后台') active.value = false
+    if (change === '其他写入') updating.value = true
+    if (change === '关闭弹窗') state.close()
+    await state.confirm()
+    expect(state.confirming.value).toBe(false)
+    expect(state.preview.value).toBeNull()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('仅显式确认启动推送，双击和取消回执都不解锁，拒绝保留原文且下一次确认换用新的 UUID', async () => {
+    /** 暂不结束真实写入的替身，即使已受理取消也保留工作台互斥。 */
+    const job = deferred<void>()
+    /** 当前标签临时失活后允许回到同一任务手动申请取消。 */
+    const { state, pushCurrent, fastForward, active, dispose } = setup()
+    pushCurrent.mockReturnValueOnce(job.promise)
+    await state.inspect(false, 'push')
+    await state.confirm()
+    state.review()
+    state.back()
+    await state.confirm()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    state.review()
+    /** 在写入完成前模拟连续确认、收起、回到本项目与双击取消。 */
+    const pending = state.confirm()
+    await state.confirm()
+    state.close()
+    expect(state.opened.value).toBe(true)
+    active.value = false
+    expect(state.opened.value).toBe(false)
+    expect(cancelGitPush).not.toHaveBeenCalled()
+    active.value = true
+    expect(state.opened.value).toBe(true)
+    /** 对本次写入生成的标识必须与发送给取消命令的标识完全一致。 */
+    const { operationId } = pushCurrent.mock.calls[0][0]
+    expect(operationId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i)
+    expect(pushCurrent).toHaveBeenCalledExactlyOnceWith({ expected: repo.writeToken, token: outgoing.token, operationId })
+    await Promise.all([state.cancelPush(), state.cancelPush()])
+    expect(cancelGitPush).toHaveBeenCalledExactlyOnceWith('甲', operationId)
+    expect(state.cancelling.value && state.applying.value).toBe(true)
+    await state.inspect(true)
+    await state.confirm()
+    expect(previewGitPush).toHaveBeenCalledOnce()
+    expect(pushCurrent).toHaveBeenCalledOnce()
+    job.refuse('推送已中断，远端可能已更新。请先核对。')
+    await pending
+    expect(state.problem.value).toBe('推送已中断，远端可能已更新。请先核对。')
+    expect(state.preview.value).toBeNull()
+    await state.inspect(true)
+    await state.confirm()
+    expect(pushCurrent).toHaveBeenCalledOnce()
+    state.review()
+    await state.confirm()
+    expect(pushCurrent.mock.calls[1][0].operationId).not.toBe(operationId)
+    expect(state.opened.value).toBe(false)
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('申请取消失败允许手动重发，切仓后的迟到回执和推送结果都不污染新预览', async () => {
+    /** 原项目的推送和最后一次取消回执独立挂起。 */
+    const task = deferred<void>()
+    /** 先失败两次，随后等待已经切仓后才返回的原生回执。 */
+    const receipt = deferred<boolean>()
+    /** 新项目可在其他工作树打开自己的预览。 */
+    const { state, pushCurrent, project, dispose } = setup()
+    pushCurrent.mockReturnValueOnce(task.promise)
+    vi.mocked(cancelGitPush).mockResolvedValueOnce(false).mockRejectedValueOnce('申请失败').mockReturnValueOnce(receipt.promise)
+    await state.inspect(false, 'push')
+    state.review()
+    /** 旧任务最终返回的拒绝信息由原项目工作台处理。 */
+    const pending = state.confirm()
+    await state.cancelPush()
+    expect(state.cancelProblem.value).toContain('稍后重试')
+    await state.cancelPush()
+    expect(state.cancelProblem.value).toContain('未能发送')
+    expect(state.applying.value).toBe(true)
+    /** 在旧请求返回前切换项目，防止它改写新请求的错误状态。 */
+    const cancelling = state.cancelPush()
+    project.value = { id: '乙', path: 'D:/乙' }
+    await state.inspect(false, 'push')
+    receipt.finish(false)
+    task.refuse('原项目推送失败')
+    await Promise.all([cancelling, pending])
+    expect(state.problem.value || state.cancelProblem.value).toBe('')
+    expect(state.canPush.value).toBe(true)
+    expect(pushCurrent).toHaveBeenCalledOnce()
+    expect(cancelGitPush).toHaveBeenCalledTimes(3)
+    dispose()
+  })
   it('打开只读，整批比较与合并父提交各自使用确定的端点，关闭清除选择', async () => {
     const { state, fastForward, dispose } = setup()
     await state.inspect()
