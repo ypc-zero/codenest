@@ -315,7 +315,10 @@ fn metadata(root: &Path, oid: &str, parent: Option<&str>) -> Result<CommitDetail
 /// 仅比较两个指定的树；根提交使用 Git 的 --root 语义，兼容 SHA-1 和 SHA-256 仓库。
 fn comparison(root: &Path, base: Option<&str>, target: &str, options: &[&str]) -> Command {
     let mut cmd = history_command(root);
-    cmd.args(["diff-tree", "-r", "--no-commit-id", "--root"])
+    // 即使指定两棵树，Git 默认仍会读取工作树或索引中的 .gitattributes。
+    // 将属性来源固定到已核对的目标，避免未提交的 diff 规则改变历史文件的文本或二进制判定。
+    cmd.env("GIT_ATTR_SOURCE", target)
+        .args(["diff-tree", "-r", "--no-commit-id", "--root"])
         .args(options);
     if let Some(base) = base {
         cmd.arg(base);
@@ -344,8 +347,8 @@ pub fn detail(project: &Path, oid: &str, parent: Option<&str>) -> Result<CommitD
     Ok(detail)
 }
 
-/// 列表只请求状态与路径。点击文件后再按需读取对象标识，不把整批文件的对象信息发送给前端。
-fn comparison_files(
+/// 列表只请求状态与路径。调用方须先核对提交或首次发布的空树版本，禁止直接传入外部指定的树。
+pub(super) fn comparison_files(
     root: &Path,
     base: Option<&str>,
     target: &str,
@@ -407,7 +410,7 @@ fn visit_changes(
 }
 
 /// 在启动 Git 前同时校验目标路径与可选的原路径，防止其中任一参数越出仓库范围。
-fn validate_paths(path: &str, original_path: Option<&str>) -> Result<(), String> {
+pub(super) fn validate_paths(path: &str, original_path: Option<&str>) -> Result<(), String> {
     validate_path(path)?;
     if let Some(original) = original_path {
         validate_path(original)?;
@@ -438,6 +441,7 @@ fn checked_patch(cmd: Command, status: char) -> Result<GitDiff, String> {
 /// 先核对内建命令清单，防止旧版 Git 将未知的 diff-pairs 解释为仓库别名或外部程序。
 fn pair_patch(
     root: &Path,
+    target: &str,
     header: &str,
     status: char,
     original: &str,
@@ -458,7 +462,9 @@ fn pair_patch(
     let (reader, mut writer) =
         std::io::pipe().map_err(|error| format!("无法创建文件比较管道：{error}"))?;
     let mut cmd = history_command(root);
-    cmd.args(["diff-pairs", "-z"])
+    // 单独读取重命名对象对时沿用清单查询的属性来源。
+    cmd.env("GIT_ATTR_SOURCE", target)
+        .args(["diff-pairs", "-z"])
         .args(PATCH_OPTIONS)
         .stdin(reader);
     // 路径较长时可能超过管道容量。并发写入，关闭写端后由 Git 生成补丁，不在仓库或磁盘写临时文件。
@@ -473,9 +479,9 @@ fn pair_patch(
     })
 }
 
-/// 逐提交和上游净差异共用单文件选择。即使是字面路径，Git 也会递归匹配另一棵树中的同名目录。
+/// 逐提交、普通比较和首次发布共用单文件选择。调用方须先校验路径和两个端点，空树只用于已核实的首次发布。
 /// 先核对全量清单中的路径组合，再按状态隔离增删，遇到可能夹带其他变化的重命名则只比较指定对象对。
-fn comparison_patch(
+pub(super) fn comparison_patch(
     root: &Path,
     base: Option<&str>,
     target: &str,
@@ -501,7 +507,7 @@ fn comparison_patch(
     )?;
     let (status, header) = selected.ok_or("所选文件与变更清单不符，请刷新后重试。")?;
     if let Some(original) = original_path.filter(|_| overlap) {
-        return pair_patch(root, &header, status, original, path);
+        return pair_patch(root, target, &header, status, original, path);
     }
     let mut options = PATCH_OPTIONS.to_vec();
     // 同名文件和目录互换时，子项的增删方向与所选文件相反。禁用局部重新配对后按清单状态筛选。
