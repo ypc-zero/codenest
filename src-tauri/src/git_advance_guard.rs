@@ -151,19 +151,27 @@ fn protect_path(root: &Path, path: &str, added: bool) -> Result<(), String> {
 }
 
 /// 核对将被改写或删除的已跟踪条目。状态清单可能漏掉设置了 assume-unchanged 或 skip-worktree
-/// 的本地修改，只有大写 H 表示未跳过检查的普通索引条目。其他路径上的标记不影响本次快进。
-fn protect_index(root: &Path, mut tracked: BTreeSet<&str>) -> Result<(), String> {
-    if tracked.is_empty() {
+/// 的本地修改。Windows 目标路径还可能与未出现在磁盘、也未进入状态清单的索引条目重名。
+fn protect_index(
+    root: &Path,
+    mut tracked: BTreeSet<&str>,
+    incoming: &[&str],
+    local: &BTreeMap<&str, char>,
+) -> Result<(), String> {
+    if tracked.is_empty() && incoming.is_empty() {
         return Ok(());
     }
     let mut cmd = git_command(root);
     cmd.args(["ls-files", "--cached", "-v", "-z", "--"]);
-    // 小批量只查询受影响的条目。路径很多时避免超过 Windows 命令行长度，改用一次有界索引查询。
-    if tracked.iter().map(|path| path.len() + 3).sum::<usize>() <= PATH_ARGUMENT_LIMIT {
+    // 需要检查目标路径时必须在完整索引中查找被隐藏的别名。其他情况尽量缩小范围，避免超出 Windows 命令行长度。
+    if incoming.is_empty()
+        && tracked.iter().map(|path| path.len() + 3).sum::<usize>() <= PATH_ARGUMENT_LIMIT
+    {
         cmd.args(&tracked);
     }
     let bytes = bounded(cmd, STATUS_LIMIT, "快进涉及的索引条目")?;
     let records = std::str::from_utf8(&bytes).map_err(|_| "快进索引路径编码无法识别。")?;
+    let mut targets = incoming.to_vec();
     for record in records.split_terminator('\0') {
         let (tag, path) = record.split_once(' ').ok_or("无法识别快进索引条目。")?;
         if tracked.remove(path) && tag != "H" {
@@ -171,11 +179,15 @@ fn protect_index(root: &Path, mut tracked: BTreeSet<&str>) -> Result<(), String>
                 "无法确认此文件的本地改动，请先检查索引冲突或跳过检查的标记：{path}"
             ));
         }
+        if !incoming.is_empty() && (tag != "H" || local.get(path) == Some(&'D')) {
+            // 同一索引路径即使同时被标记和删除也只收录一次，不影响其他没有交集的文件。
+            targets.push(path);
+        }
     }
     if let Some(path) = tracked.first() {
         return Err(format!("快进涉及的索引条目已变化，请刷新后重试：{path}"));
     }
-    Ok(())
+    protect_target_paths(targets)
 }
 
 /// 在预检和持锁执行前分别调用，调用方负责重新取得快照并验证上游、写入令牌与祖先关系。
@@ -245,7 +257,7 @@ pub(super) fn check_files(
     let paths = std::str::from_utf8(&bytes).map_err(|_| "快进改动路径编码无法识别。")?;
     let mut fields = paths.split_terminator('\0');
     let mut tracked = BTreeSet::new();
-    let mut targets = Vec::new();
+    let mut incoming = Vec::new();
     while let Some(status) = fields.next() {
         if !matches!(status, "A" | "M" | "D" | "T") {
             return Err("无法识别快进改动类型，请刷新后重试。".into());
@@ -260,25 +272,15 @@ pub(super) fn check_files(
             return Err(format!("快进会覆盖{kind}，请先处理此路径：{path}"));
         }
         protect_path(root, path, status == "A")?;
-        // 删除项只在原提交中存在。其余改动除核对磁盘外，还需检查它们在目标中能否同时存在。
+        // 删除项不会出现在目标树中。其余路径之间、与隐藏索引条目之间的名称冲突都要拒绝。
         if cfg!(windows) && status != "D" {
-            targets.push(path);
+            incoming.push(path);
         }
         if status != "A" {
             tracked.insert(path);
         }
     }
-    if !targets.is_empty() {
-        // 同路径的上游改动已在上面拒绝，剩余未暂存删除的路径仍在目标树中。磁盘查不到这些文件，
-        // 也不能让新增的大小写变体重建已删除文件，或把它们改成新文件的上级目录。
-        targets.extend(
-            local
-                .into_iter()
-                .filter_map(|(path, status)| (status == 'D').then_some(path)),
-        );
-        protect_target_paths(targets)?;
-    }
-    protect_index(root, tracked)?;
+    protect_index(root, tracked, &incoming, &local)?;
     protect_checkout(root, &snapshot.branch)?;
     super::advance_content::check(root, head, target)
 }

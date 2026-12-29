@@ -508,6 +508,33 @@ fn protects_locally_deleted_files_still_present_in_the_target_tree() {
     }
 }
 
+/// 已从磁盘移除的隐藏索引条目不会进入 Git 状态清单，但只要目标树仍保留它，就不能写入同名别名或子项。
+#[cfg(windows)]
+#[test]
+fn protects_hidden_index_paths_against_incoming_aliases() {
+    for (skip, existing, added) in [
+        ("--skip-worktree", "Assets/logo.svg", "assets/logo.svg"),
+        ("--assume-unchanged", "Foo", "foo/bar"),
+    ] {
+        let fixture = Fixture::with_target_paths(&[existing], &[added]);
+        let root = fixture.dir.path();
+        git(root, &["update-index", skip, "--", existing]);
+        fs::remove_file(root.join(existing)).unwrap();
+        assert!(repository(root).unwrap().changes.is_empty());
+        let reason = fixture.check(root).unwrap_err();
+        assert!(
+            reason.contains(existing) && reason.contains(added),
+            "{reason}"
+        );
+        assert!(!root.join(added).exists());
+    }
+    let unrelated = Fixture::with_target_paths(&["隐藏"], &["正常新增"]);
+    let root = unrelated.dir.path();
+    git(root, &["update-index", "--skip-worktree", "--", "隐藏"]);
+    fs::remove_file(root.join("隐藏")).unwrap();
+    unrelated.check(root).unwrap();
+}
+
 /// 保留完整的路径分量边界，文件名的共同前缀、同一目录下的不同文件都可以正常快进。
 #[cfg(windows)]
 #[test]
