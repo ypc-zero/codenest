@@ -1,7 +1,11 @@
 //! 使用真实的临时 Git 仓库验证上游查询。所有引用都在本地创建，不连接远端，不依赖用户身份。
 
 use super::{diff, files, page};
-use crate::git::{git_command, history::PAGE_LIMIT, PREVIEW_LIMIT};
+use crate::git::{
+    git_command,
+    history::{checked_patch, commit_diff, comparison, PAGE_LIMIT},
+    GitDiff, PATCH_OPTIONS, PREVIEW_LIMIT,
+};
 use std::{collections::BTreeSet, fs, path::Path};
 use tempfile::TempDir;
 
@@ -58,6 +62,27 @@ fn commit(root: &Path, subject: &str) -> String {
         ],
     );
     git(root, &["rev-parse", "HEAD"])
+}
+
+/// 对同一父子提交同时执行上游净差异和逐提交预览，让两个入口接受相同的文件边界断言。
+fn previews(
+    root: &Path,
+    base: &str,
+    target: &str,
+    path: &str,
+    original: Option<&str>,
+) -> [GitDiff; 2] {
+    [
+        diff(root, base, target, path, original).unwrap(),
+        commit_diff(root, target, Some(base), path, original).unwrap(),
+    ]
+}
+
+/// 只检查内建命令清单，不调用缺失的子命令，防止同名 Git 别名或外部程序干扰测试。
+fn supports_pairs(root: &Path) -> bool {
+    git(root, &["--list-cmds=builtins"])
+        .lines()
+        .any(|name| name == "diff-pairs")
 }
 
 /// 分叉后上游又合并一条支线。翻页之间移动两个分支并添加替换引用，原快照仍应完整且不重复。
@@ -281,7 +306,7 @@ fn only_full_existing_commit_ids_are_accepted() {
     assert_eq!(target.len(), 64);
     let result = page(root, &base, &target, 0, 1).unwrap();
     assert_eq!(result.commits[0].oid, target);
-    assert_eq!(result.commits[0].parents, [base.clone()]);
+    assert_eq!(result.commits[0].parents, std::slice::from_ref(&base));
     assert_eq!(files(root, &base, &target).unwrap()[0].path, "文件");
     assert!(diff(root, &base, &target, "文件", None)
         .unwrap()
@@ -322,12 +347,20 @@ fn file_replaced_by_directory_does_not_include_child_patches() {
     fs::remove_file(root.join(name)).unwrap();
     fs::create_dir(root.join(name)).unwrap();
     fs::write(root.join(name).join("子文件"), "其他文件内容\n").unwrap();
-    let target = commit(root, "替换为目录");
-    for (left, right, expected) in [(&base, &target, "-原文件"), (&target, &base, "+原文件")]
-    {
-        let patch = diff(root, left, right, name, None).unwrap();
-        assert!(patch.content.contains(expected));
-        assert!(!patch.content.contains("其他文件内容"), "{}", patch.content);
+    let directory = commit(root, "替换为目录");
+    git(root, &["rm", "-r", "--", name]);
+    fs::write(root.join(name), "原文件\n").unwrap();
+    let restored = commit(root, "恢复同名文件");
+    for (left, right, expected) in [
+        (&base, &directory, "-原文件"),
+        (&directory, &restored, "+原文件"),
+    ] {
+        for patch in previews(root, left, right, name, None) {
+            assert_eq!(patch.kind, "patch");
+            assert!(patch.content.contains(expected));
+            assert!(!patch.content.contains("其他文件内容"), "{}", patch.content);
+            assert_eq!(patch.content.matches("diff --git ").count(), 1);
+        }
     }
 }
 
@@ -347,26 +380,21 @@ fn rename_does_not_expand_into_another_renamed_directory() {
     fs::rename(&new, &old).unwrap();
     fs::rename(&temp, &new).unwrap();
     let target = commit(root, "交换文件和目录名称");
-    let patch = diff(root, &base, &target, "新名", Some("原名")).unwrap();
-    // 直接探测当前 Git 的能力，让旧版环境也能核对安全提示，支持深度限制时则必须交付完整补丁。
-    let supports_depth = git_command(root)
-        .args(["diff-tree", "--max-depth=0", &base, &target, "--"])
-        .output()
-        .unwrap()
-        .status
-        .success();
-    if !supports_depth {
-        assert_eq!(patch.kind, "notice");
-        assert!(patch.content.contains("Git 2.52"));
-        return;
+    let supported = supports_pairs(root);
+    for patch in previews(root, &base, &target, "新名", Some("原名")) {
+        if !supported {
+            assert_eq!(patch.kind, "notice");
+            assert!(patch.content.contains("diff-pairs"));
+            continue;
+        }
+        assert_eq!(patch.kind, "patch");
+        assert!(patch.content.contains("rename from 原名"));
+        assert!(patch.content.contains("rename to 新名"));
+        assert!(!patch.content.contains("子项"), "{}", patch.content);
     }
-    assert_eq!(patch.kind, "patch");
-    assert!(patch.content.contains("rename from 原名"));
-    assert!(patch.content.contains("rename to 新名"));
-    assert!(!patch.content.contains("子项"), "{}", patch.content);
 }
 
-/// 单个文件移进同名目录时，新旧路径虽然有包含关系，但无其他变更，不应要求新版 Git 的深度筛选。
+/// 单个文件移进同名目录时，只有一条变更。未安装 diff-pairs 的 Git 也能用字面路径单独预览。
 #[test]
 fn rename_into_its_own_directory_preserves_both_paths() {
     let repo = repository("sha1");
@@ -377,8 +405,156 @@ fn rename_into_its_own_directory_preserves_both_paths() {
     fs::create_dir(root.join("配置")).unwrap();
     fs::rename(root.join("暂存文件"), root.join("配置/默认")).unwrap();
     let target = commit(root, "移动配置文件");
-    let patch = diff(root, &base, &target, "配置/默认", Some("配置")).unwrap();
-    assert_eq!(patch.kind, "patch");
-    assert!(patch.content.contains("rename from 配置"));
-    assert!(patch.content.contains("rename to 配置/默认"));
+    for patch in previews(root, &base, &target, "配置/默认", Some("配置")) {
+        assert_eq!(patch.kind, "patch");
+        assert!(patch.content.contains("rename from 配置"));
+        assert!(patch.content.contains("rename to 配置/默认"));
+    }
+}
+
+/// X 移到 X/b 的同时新增 X/c，再反向移出并修改正文。目录深度筛选可能随参数顺序混入兄弟或丢失目标。
+#[test]
+fn overlapping_rename_selects_the_exact_pair_in_both_directions() {
+    let repo = repository("sha1");
+    let root = repo.path();
+    let original = "共同内容一\n共同内容二\n共同内容三\n";
+    fs::write(root.join("X"), original).unwrap();
+    let base = commit(root, "原始文件");
+    fs::rename(root.join("X"), root.join("中转")).unwrap();
+    fs::create_dir(root.join("X")).unwrap();
+    fs::rename(root.join("中转"), root.join("X/b")).unwrap();
+    fs::write(root.join("X/c"), "不应出现的兄弟文件\n").unwrap();
+    let inside = commit(root, "移入同名目录并新增兄弟文件");
+    git(root, &["rm", "-r", "--", "X"]);
+    fs::write(root.join("X"), format!("{original}新增正文\n")).unwrap();
+    let outside = commit(root, "移出目录并追加内容");
+    let supported = supports_pairs(root);
+    for (left, right, old, new) in [
+        (&base, &inside, "X", "X/b"),
+        (&inside, &outside, "X/b", "X"),
+    ] {
+        for patch in previews(root, left, right, new, Some(old)) {
+            if !supported {
+                assert_eq!(patch.kind, "notice");
+                assert!(patch.content.contains("diff-pairs"));
+                continue;
+            }
+            assert_eq!(patch.kind, "patch");
+            assert!(
+                patch.content.contains(&format!("rename from {old}\n")),
+                "{}",
+                patch.content
+            );
+            assert!(
+                patch.content.contains(&format!("rename to {new}\n")),
+                "{}",
+                patch.content
+            );
+            assert!(!patch.content.contains("X/c"));
+            assert!(!patch.content.contains("兄弟文件"));
+            assert_eq!(patch.content.matches("diff --git ").count(), 1);
+            if right == &outside {
+                assert!(patch.content.contains("+新增正文"));
+            }
+        }
+    }
+}
+
+/// 根提交以空树为基准，允许预览中文文件和二进制文件，拒绝传入目录、伪造的旧名及无关路径。
+#[test]
+fn root_and_default_parent_require_a_complete_file_match() {
+    let repo = repository("sha1");
+    let root = repo.path();
+    let selected = "目录/[甲].txt";
+    let other = "目录/甲.txt";
+    let binary = "目录/图片.bin";
+    fs::create_dir(root.join("目录")).unwrap();
+    fs::write(root.join(selected), "第一版\n").unwrap();
+    fs::write(root.join(other), "无关内容\n").unwrap();
+    fs::write(root.join(binary), [6, 0, 8]).unwrap();
+    let first = commit(root, "包含多项的根提交");
+    git(root, &["mv", selected, "改名.txt"]);
+    let second = commit(root, "保留目录并改名");
+    let nested = root.join("目录");
+    let initial = commit_diff(&nested, &first, None, selected, None).unwrap();
+    assert_eq!(initial.kind, "patch");
+    assert!(initial.content.contains("+第一版"));
+    assert!(!initial.content.contains("无关内容"));
+    assert_eq!(
+        commit_diff(root, &first, None, binary, None).unwrap().kind,
+        "binary"
+    );
+    assert!(commit_diff(root, &first, None, "目录", None).is_err());
+    assert!(commit_diff(root, &first, None, selected, Some(other)).is_err());
+    let rename = commit_diff(&nested, &second, None, "改名.txt", Some(selected)).unwrap();
+    assert!(rename.content.contains("rename from 目录/[甲].txt"));
+    for (path, old) in [
+        ("改名.txt", None),
+        ("改名.txt", Some(other)),
+        ("改名.txt", Some("../目录")),
+        (selected, None),
+        (other, None),
+        ("目录", None),
+    ] {
+        assert!(commit_diff(root, &second, Some(&first), path, old).is_err());
+        assert!(diff(root, &first, &second, path, old).is_err());
+    }
+}
+
+/// SHA-256 对象对保留完整标识。二进制文件改名并修改时，超大兄弟文件不能把预览误判为超限。
+#[test]
+fn overlapping_binary_rename_ignores_large_siblings_and_external_drivers() {
+    let repo = repository("sha256");
+    let root = repo.path();
+    let old = "图片 [1].bin";
+    let new = "图片 [1].bin/正文.bin";
+    let sibling = "图片 [1].bin/大文件.txt";
+    let mut data = vec![0_u8; 4096];
+    fs::write(root.join(old), &data).unwrap();
+    fs::write(root.join(".gitattributes"), "*.bin diff=custom\n").unwrap();
+    let base = commit(root, "二进制文件");
+    fs::remove_file(root.join(old)).unwrap();
+    fs::create_dir(root.join(old)).unwrap();
+    data.extend_from_slice(&[0, 1, 2, 3]);
+    fs::write(root.join(new), data).unwrap();
+    fs::write(root.join(sibling), vec![b'x'; PREVIEW_LIMIT + 1]).unwrap();
+    let target = commit(root, "二进制改名并新增大文件");
+    for key in [
+        "diff.external",
+        "diff.custom.command",
+        "diff.custom.textconv",
+    ] {
+        git(root, &["config", key, "codenest-missing-external-driver"]);
+    }
+    let supported = supports_pairs(root);
+    for patch in previews(root, &base, &target, new, Some(old)) {
+        if supported {
+            assert_eq!(patch.kind, "binary", "{}", patch.content);
+        } else {
+            assert_eq!(patch.kind, "notice");
+            assert!(patch.content.contains("diff-pairs"));
+        }
+    }
+    for patch in previews(root, &base, &target, sibling, None) {
+        assert_eq!(patch.kind, "large");
+    }
+}
+
+/// 直接用 Git 构造空输出、多文件输出和单侧输出，确认最后一道检查不会把它们交给用户作为重命名补丁。
+#[test]
+fn incomplete_or_ambiguous_patch_results_give_an_explicit_notice() {
+    let repo = repository("sha1");
+    let root = repo.path();
+    fs::create_dir(root.join("目录")).unwrap();
+    fs::write(root.join("目录/甲"), "文件甲\n").unwrap();
+    fs::write(root.join("目录/乙"), "文件乙\n").unwrap();
+    let target = commit(root, "根提交");
+    for (path, expected) in [("不存在", 'A'), ("目录", 'A'), ("目录/甲", 'R')] {
+        let mut cmd = comparison(root, None, &target, PATCH_OPTIONS);
+        cmd.arg(path);
+        let result = checked_patch(cmd, expected).unwrap();
+        assert_eq!(result.kind, "notice");
+        assert!(result.content.contains("未能单独生成完整补丁"));
+        assert!(!result.content.contains("文件乙"));
+    }
 }
