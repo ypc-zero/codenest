@@ -1,0 +1,147 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import { addGitRemote, addRemoteProblem, previewGitAddRemote, type AddRemotePreview, type AddRemoteRequest } from './gitAddRemote'
+
+/** 仅替换原生桥接，所有地址使用保留域名或虚构目录，不调用本机 Git 和真实仓库。 */
+vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
+
+/** 原始请求特意包含非默认端口和转义路径，用以核对传参没有经过 URL 重写。 */
+const request: AddRemoteRequest = {
+  expected: '工作树版本', remote: '备份_2.a-b', address: 'https://Git.example.invalid:8443/team/%E7%94%B2.git', token: '单次确认',
+}
+/** 模拟本机预检对外只披露协议和主机端口，获取规则必须逐字对应待添加名称。 */
+const checked: AddRemotePreview = {
+  root: 'D:/示例项目', remote: request.remote, endpoint: 'HTTPS · git.example.invalid:8443',
+  fetchSpec: '+refs/heads/*:refs/remotes/备份_2.a-b/*', token: request.token,
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  vi.mocked(isTauri).mockReturnValue(true)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.resetModules()
+})
+
+describe('添加远端的原生命令边界', () => {
+  it('预览和确认分别投影必要字段，不允许调用者改写项目、配置范围或追加联网操作', async () => {
+    /** 额外字段模拟未受类型约束的调用方，均不应出现在 IPC 载荷中。 */
+    const extra = { ...request, projectId: '乙', fetchSpec: '+refs/*:refs/*', push: true, upstream: 'main' }
+    vi.mocked(invoke).mockResolvedValueOnce({ ...checked, address: request.address }).mockResolvedValueOnce(null)
+    expect(await previewGitAddRemote('甲', extra)).toEqual(checked)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_add_remote_preview', {
+      projectId: '甲', expected: request.expected, remote: request.remote, address: request.address,
+    })
+    expect(await addGitRemote('甲', extra)).toBeNull()
+    expect(invoke).toHaveBeenCalledTimes(2)
+    expect(invoke).toHaveBeenLastCalledWith('git_add_remote', { projectId: '甲', ...request })
+  })
+
+  it.each([
+    ['http://example.invalid/repo', 'HTTP · example.invalid'],
+    ['ssh://git@[2001:db8::1]:2222/team/repo.git', 'SSH · [2001:db8::1]:2222'],
+    ['git@company_git:team/repo.git', 'SSH · company_git'],
+    ['git@internal.invalid:/srv/team.git', 'SSH · internal.invalid'],
+    ['D:\\离线 样例\\仓库.git', '文件仓库（路径已隐藏）'],
+    ['/tmp/隔离样例.git', '本机文件协议'],
+  ])('保留 %s 的原始拼写，只返回已脱敏的目标', async (address, endpoint) => {
+    vi.mocked(invoke).mockResolvedValueOnce({ ...checked, endpoint })
+    expect((await previewGitAddRemote('甲', { ...request, address })).endpoint).toBe(endpoint)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_add_remote_preview', {
+      projectId: '甲', remote: request.remote, expected: request.expected, address,
+    })
+  })
+
+  it('不接受空令牌、错误远端、非标准获取范围或夹带账号和路径的预览', async () => {
+    for (const change of [
+      { root: ' ' }, { remote: '其他' }, { token: ' ' }, { endpoint: request.address },
+      { endpoint: 'HTTPS · git.example.invalid:8443/team/private.git' }, { endpoint: 'HTTPS · user@git.example.invalid' },
+      { endpoint: 'HTTPS · other.invalid' }, { endpoint: 'SSH · git.example.invalid:8443' },
+      { fetchSpec: '+refs/heads/*:refs/remotes/其他/*' }, { fetchSpec: checked.fetchSpec + '\n+refs/*:refs/*' },
+    ]) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...checked, ...change })
+      await expect(previewGitAddRemote('甲', request)).rejects.toThrow('重新预览')
+    }
+    expect(vi.mocked(invoke).mock.calls.every(([command]) => command === 'git_add_remote_preview')).toBe(true)
+  })
+
+  it('缺失确认信息、凭据、查询参数、控制字符和不支持的协议都不能绕过界面直接交给桌面端', async () => {
+    for (const address of [
+      'https://user@example.invalid/a', 'http://user:pass@example.invalid/a', 'ssh://git:pass@example.invalid/a',
+      'ssh://@example.invalid/a', 'ssh://login@other@example.invalid/a', 'D:/隔离样例?token=sample',
+      'ssh://git%3Apass@example.invalid/a', 'ssh://ghp_sample@example.invalid/a', 'https://example.invalid/a?x=1',
+      'git@example.invalid:team/a#tag', 'https://example.invalid/a%3Fquery', 'git://example.invalid/a',
+      'https://example.invalid/a\n', ' https://example.invalid/a', 'https://example.invalid/\u202eabc',
+      'file:///D:/samples', 'D:相对目录', './folder', '\\\\server\\share', '//server/share', '',
+    ]) {
+      await expect(previewGitAddRemote('甲', { ...request, address })).rejects.toThrow()
+      await expect(addGitRemote('甲', { ...request, address })).rejects.toThrow()
+    }
+    for (const missing of [{ expected: '' }, { token: ' ' }, { remote: '' }, { remote: 'a/b' }]) {
+      await expect(addGitRemote('甲', { ...request, ...missing })).rejects.toThrow()
+    }
+    await expect(addGitRemote('', request)).rejects.toThrow()
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('工作台只能拿到安全提示，写入拒绝不透传原始诊断、不自动重试', async () => {
+    /** 桌面端可能同时返回警告、锁冲突和不可识别的异常，均不得泄露原始地址或令牌。 */
+    const diagnostic = request.address + ' ' + request.token
+    vi.mocked(invoke).mockResolvedValueOnce('已保存，请核对配置。').mockResolvedValueOnce(diagnostic)
+      .mockRejectedValueOnce('配置被占用 ' + diagnostic).mockRejectedValueOnce(new Error(diagnostic))
+    expect(await addGitRemote('甲', request)).toBe('已保存，请核对配置。')
+    expect(await addGitRemote('甲', request)).not.toMatch(/example|单次确认/)
+    await expect(addGitRemote('甲', request)).rejects.toThrow(/^配置正在被占用，请等待其他 Git 操作结束后重新检查。$/)
+    await expect(addGitRemote('甲', request)).rejects.toThrow(/^无法确认远端配置，请刷新「远端与上游」并核对仓库配置。$/)
+    expect(invoke).toHaveBeenCalledTimes(4)
+  })
+
+  it('预检和工作台重复归类后仍保留正确的操作建议，不把本机目录要求误判成远端重名', () => {
+    /** 输入使用原有 Git 命令的诊断措辞，每种情况都附带一段不得回显的虚构路径。 */
+    const cases = [
+      ['请选择已存在、可访问的本机仓库目录', '绝对目录'], ['名称对应的引用范围重叠', '跟踪引用'],
+      ['远端名称已被占用', '新名称'], ['远端名称无效', '符合规则'], ['配置锁冲突', '等待其他 Git 操作'],
+      ['工作树状态已变化', '重新预览'], ['配置只读', '读写权限'], ['地址包含凭据', '访问令牌'],
+      ['Git 地址被重写', '重写'], ['无法识别地址协议', '协议和主机'],
+    ]
+    for (const [reason, guidance] of cases) {
+      /** 异常先通过 IPC，再经工作台转为 Error 交给弹窗，不能在第二次匹配时改变类别。 */
+      const message = addRemoteProblem(reason + ' ' + request.address)
+      expect(message).toContain(guidance)
+      expect(message).not.toContain('example.invalid')
+      expect(addRemoteProblem(new Error(message))).toBe(message)
+    }
+  })
+})
+
+describe('普通浏览器与固定演示隔离', () => {
+  it('普通浏览器和误带演示参数的桌面窗口都不能执行原生预检或写入', async () => {
+    vi.mocked(isTauri).mockReturnValue(false)
+    await expect(previewGitAddRemote('甲', request)).rejects.toThrow('桌面')
+    await expect(addGitRemote('甲', request)).rejects.toThrow('桌面')
+    vi.mocked(isTauri).mockReturnValue(true)
+    vi.stubGlobal('window', { location: { search: '?previewGit=1&setup=empty' } })
+    await expect(previewGitAddRemote('甲', request)).rejects.toThrow('桌面')
+    await expect(addGitRemote('甲', request)).rejects.toThrow('桌面')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it.each(['noRemote', 'empty', 'detached', 'normal'])('开发演示 %s 仅返回固定样例，拒绝伪造的有效令牌', async setup => {
+    vi.mocked(isTauri).mockReturnValue(false)
+    vi.stubGlobal('window', { location: { search: '?previewGit=1&setup=' + setup + '&address=private' } })
+    vi.resetModules()
+    /** 重新加载模块以复现当前浏览器首次进入指定演示网址的行为。 */
+    const api = await import('./gitAddRemote')
+    /** 只有「无远端」这一固定场景可展示 origin，其余场景都有既有 origin。 */
+    const remote = setup === 'noRemote' ? 'origin' : 'mirror'
+    expect(await api.previewGitAddRemote('甲', request)).toEqual({
+      root: '演示工作树', remote, endpoint: 'HTTPS · git.example.com', fetchSpec: '+refs/heads/*:refs/remotes/' + remote + '/*', token: '',
+    })
+    await expect(api.addGitRemote('甲', request)).rejects.toThrow('桌面')
+    vi.mocked(isTauri).mockReturnValue(true)
+    await expect(api.addGitRemote('甲', request)).rejects.toThrow('桌面')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+})
