@@ -11,6 +11,9 @@ use std::{
     thread,
 };
 
+#[path = "git_history.rs"]
+pub mod history;
+
 /// 单次预览允许发送到桌面的最大字节数，超过后提示用户用编辑器查看。
 const PREVIEW_LIMIT: usize = 256 * 1024;
 /// 状态清单单独设置上限，正常的大仓库可返回数万个文件名。

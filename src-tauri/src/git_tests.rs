@@ -321,3 +321,201 @@ fn large_patch_and_pathspec_are_bounded() {
         "large"
     );
 }
+
+/// 从空仓库创建两条分支、合并、标签和仅远端可达的根提交，核对固定起点的分页、节点关系与各父补丁。
+#[test]
+fn history_pages_and_parent_diffs_use_fixed_objects() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let root = &fixture.0;
+    assert!(history::refs(root).unwrap().head.is_none());
+    assert!(history::page(root, &[], 0, 2).unwrap().commits.is_empty());
+    let base_file = "原始 [1].txt";
+    fs::write(root.join(base_file), "初始内容\n").unwrap();
+    fixture.git(&["add", "--", base_file]);
+    fixture.git(&["commit", "-m", "初始提交", "-m", "详细正文"]);
+    let base = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.git(&["switch", "-c", "feature"]);
+    fs::write(root.join("分支.txt"), "功能改动\n").unwrap();
+    fixture.git(&["add", "--", "分支.txt"]);
+    fixture.git(&["commit", "-m", "功能提交"]);
+    let feature = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.git(&["switch", "main"]);
+    fixture.git(&["mv", base_file, "新名 [1].txt"]);
+    fixture.git(&["commit", "-m", "主线改名"]);
+    let main = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.git(&["merge", "--no-ff", "-m", "双父合并", "feature"]);
+    let merge = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+    fixture.git(&["tag", "-a", "v1", "-m", "附注标签"]);
+    let remote = fixture
+        .git(&["commit-tree", "HEAD^{tree}", "-m", "远端独有"])
+        .trim()
+        .to_owned();
+    fixture.git(&["update-ref", "refs/remotes/origin/only", &remote]);
+    let refs = history::refs(root).unwrap();
+    assert_eq!(refs.head.as_deref(), Some(merge.as_str()));
+    assert!(refs
+        .refs
+        .iter()
+        .any(|item| item.kind == "tag" && item.label == "v1" && item.oid == merge));
+    assert!(refs.refs.iter().any(|item| item.kind == "remote"
+        && item.name == "refs/remotes/origin/only"
+        && item.oid == remote));
+    let tips = [merge.clone()];
+    let first = history::page(root, &tips, 0, 2).unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.commits[0].parents, [main.clone(), feature.clone()]);
+    assert_eq!(first.commits[0].subject, "双父合并");
+    assert_eq!(first.commits[0].author, "Git Test");
+    // 在两次分页之间移动真实分支，已有页面仍沿用原来的提交标识。
+    fixture.git(&["commit", "--allow-empty", "--allow-empty-message", "-m", ""]);
+    let new_tip = history::refs(root).unwrap().head.unwrap();
+    assert!(history::page(root, std::slice::from_ref(&new_tip), 0, 1)
+        .unwrap()
+        .commits[0]
+        .subject
+        .is_empty());
+    assert!(history::detail(root, &new_tip, None)
+        .unwrap()
+        .message
+        .is_empty());
+    let second = history::page(root, &tips, 2, 2).unwrap();
+    assert!(!second.has_more);
+    let rows = first
+        .commits
+        .iter()
+        .chain(&second.commits)
+        .map(|item| item.oid.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(rows.first(), Some(&merge));
+    assert_eq!(rows.last(), Some(&base));
+    assert_eq!(rows.iter().collect::<BTreeSet<_>>().len(), 4);
+    let all = history::page(
+        root,
+        &[remote.clone(), merge.clone(), feature.clone()],
+        0,
+        10,
+    )
+    .unwrap();
+    assert_eq!(all.commits.len(), 5);
+    assert!(all.commits.iter().any(|c| c.oid == remote));
+    assert_eq!(
+        history::page(root, &[feature.clone()], 0, 10)
+            .unwrap()
+            .commits
+            .len(),
+        2
+    );
+    let head_before = fixture.git(&["rev-parse", "HEAD"]);
+    let index_before = fs::read(root.join(".git/index")).unwrap();
+    let refs_before = fixture.git(&["show-ref"]);
+    let subdir = root.join("项目 子目录");
+    fs::create_dir(&subdir).unwrap();
+    let from_main = history::detail(&subdir, &merge, None).unwrap();
+    assert_eq!(from_main.parent.as_deref(), Some(main.as_str()));
+    assert_eq!(from_main.files.len(), 1);
+    assert_eq!(from_main.files[0].path, "分支.txt");
+    assert!(
+        history::commit_diff(&subdir, &merge, Some(&main), "分支.txt", None)
+            .unwrap()
+            .content
+            .contains("+功能改动")
+    );
+    let from_feature = history::detail(&subdir, &merge, Some(&feature)).unwrap();
+    assert_eq!(from_feature.files[0].status, 'R');
+    assert_eq!(
+        from_feature.files[0].original_path.as_deref(),
+        Some(base_file)
+    );
+    let renamed = history::commit_diff(
+        &subdir,
+        &merge,
+        Some(&feature),
+        "新名 [1].txt",
+        Some(base_file),
+    )
+    .unwrap();
+    assert!(renamed.content.contains("rename from"));
+    let initial = history::detail(root, &base, None).unwrap();
+    assert!(initial.parent.is_none());
+    assert_eq!(initial.message, "初始提交\n\n详细正文");
+    assert_eq!(initial.files[0].status, 'A');
+    assert!(history::commit_diff(root, &base, None, base_file, None)
+        .unwrap()
+        .content
+        .contains("+初始内容"));
+    assert!(history::commit_diff(root, &merge, Some(&base), "分支.txt", None).is_err());
+    assert!(history::commit_diff(root, &merge, Some(&main), "../其他项目", None).is_err());
+    assert!(history::detail(root, "HEAD", None).is_err());
+    assert!(history::page(root, &tips, 0, 0).is_err());
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head_before);
+    assert_eq!(fixture.git(&["show-ref"]), refs_before);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index_before);
+    fixture.git(&["switch", "--detach", &feature]);
+    assert_eq!(history::refs(root).unwrap().head, Some(feature));
+}
+
+/// 多个互不相连的分支经 stdin 传入，Windows 命令行长度不会限制“全部分支”的分页。
+#[test]
+fn many_history_tips_are_read_from_stdin() {
+    let fixture = Fixture::new();
+    fixture.init();
+    let mut import = git_command(&fixture.0);
+    import.args(["fast-import", "--quiet"]);
+    let mut stream = String::new();
+    for number in 0..80 {
+        // 让每个分支的根提交时间唯一，得到多个不同的对象标识。
+        let timestamp = 1700000000 + number;
+        stream.push_str(&format!("commit refs/heads/branch-{number}\ncommitter Sample <sample@example.invalid> {timestamp} +0000\ndata 4\nitem\n\n"));
+    }
+    run_with_input(&mut import, 4096, Some(stream.into_bytes()))
+        .unwrap()
+        .checked()
+        .unwrap();
+    let tips = history::refs(&fixture.0)
+        .unwrap()
+        .refs
+        .into_iter()
+        .map(|r| r.oid)
+        .collect::<Vec<_>>();
+    assert_eq!(tips.len(), 80);
+    let first = history::page(&fixture.0, &tips, 0, 50).unwrap();
+    let last = history::page(&fixture.0, &tips, 50, 50).unwrap();
+    assert!(first.has_more);
+    assert!(!last.has_more);
+    let unique = first
+        .commits
+        .iter()
+        .chain(&last.commits)
+        .map(|c| &c.oid)
+        .collect::<BTreeSet<_>>();
+    assert_eq!(unique.len(), 80);
+}
+
+/// 深度一的本地克隆不会把浅边界显示成整棵树的首次新增，且读取历史不触发补取父对象。
+#[test]
+fn shallow_boundary_is_not_reported_as_a_root_diff() {
+    let source = Fixture::new();
+    source.init();
+    fs::write(source.0.join("首个.txt"), "先前已存在").unwrap();
+    source.git(&["add", "--", "首个.txt"]);
+    source.git(&["commit", "-m", "真实根"]);
+    source.git(&["commit", "--allow-empty", "-m", "浅边界"]);
+    let scratch = Fixture::new();
+    let checkout = scratch.0.join("浅克隆");
+    let mut clone = git_command(&scratch.0);
+    clone
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .args(["clone", "--no-local", "--no-checkout", "--depth", "1", "--"])
+        .arg(&source.0)
+        .arg(&checkout);
+    run(clone, 4096).unwrap().checked().unwrap();
+    let subdir = checkout.join("项目目录");
+    fs::create_dir(&subdir).unwrap();
+    let oid = history::refs(&subdir).unwrap().head.unwrap();
+    let page = history::page(&subdir, std::slice::from_ref(&oid), 0, 10).unwrap();
+    assert_eq!(page.commits.len(), 1);
+    assert!(page.commits[0].parents.is_empty());
+    let error = history::detail(&subdir, &oid, None).unwrap_err();
+    assert!(error.contains("缺少比较所需的对象"), "{error}");
+}

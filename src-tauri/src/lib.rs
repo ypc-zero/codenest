@@ -149,6 +149,66 @@ async fn git_open_file(
     .map_err(|e| format!("打开 Git 文件失败：{e}"))?
 }
 
+/// 读取本地引用快照，不访问远端服务。
+#[tauri::command]
+async fn git_history_refs(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::history::HistoryRefs, String> {
+    run_project_git(&state, &project_id, |dir| git::history::refs(&dir)).await
+}
+
+/// 按快照中已选引用的固定提交标识分页，后续刷新不会改变先前页面的比较基准。
+#[tauri::command]
+async fn git_history_page(
+    state: State<'_, AppState>,
+    project_id: String,
+    tips: Vec<String>,
+    offset: u32,
+    limit: u32,
+) -> Result<git::history::HistoryPage, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::history::page(&dir, &tips, offset, limit)
+    })
+    .await
+}
+
+/// 从指定父提交或空树比较，返回所选提交的说明及变更清单。
+#[tauri::command]
+async fn git_commit_detail(
+    state: State<'_, AppState>,
+    project_id: String,
+    oid: String,
+    parent: Option<String>,
+) -> Result<git::history::CommitDetail, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::history::detail(&dir, &oid, parent.as_deref())
+    })
+    .await
+}
+
+/// 在后台读取单个历史文件的补丁，与当前工作目录中的文件内容无关。
+#[tauri::command]
+async fn git_commit_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    oid: String,
+    parent: Option<String>,
+    path: String,
+    original_path: Option<String>,
+) -> Result<git::GitDiff, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::history::commit_diff(
+            &dir,
+            &oid,
+            parent.as_deref(),
+            &path,
+            original_path.as_deref(),
+        )
+    })
+    .await
+}
+
 /// 编辑操作串行提交；扫描时禁止修改来源结构，避免来源规则中途变化。
 #[tauri::command]
 async fn apply_action(state: State<'_, AppState>, action: Action) -> Result<Snapshot, String> {
@@ -387,6 +447,10 @@ pub fn run() {
             git_repository,
             git_file_diff,
             git_open_file,
+            git_history_refs,
+            git_history_page,
+            git_commit_detail,
+            git_commit_diff,
             start_scan,
             cancel_scan,
             open_project,
