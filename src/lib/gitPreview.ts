@@ -8,6 +8,8 @@ import type { FetchPreview, GitTracking } from './gitRemote'
 
 /** 仅显式开发预览读取此参数，正式应用不会引入演示目录。 */
 const setup = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('setup') : null
+/** 发布演示保留多个候选，便于检查手选目标与获取目标互不影响。 */
+const publishSample = setup === 'publish' || setup === 'noUpstream'
 
 /** 同一路径跨层展示，供核对「部分暂存」与层级标签。 */
 export const repository: GitRepository = {
@@ -41,7 +43,7 @@ export function previewRepository(): GitRepository {
 export function previewTracking(): GitTracking {
   const { root, branch, headState } = previewRepository()
   const state = headState !== 'branch' ? headState : setup === 'gone' ? 'gone'
-    : setup === 'noRemote' || setup === 'noUpstream' ? 'none' : 'tracking'
+    : setup === 'noRemote' || publishSample ? 'none' : 'tracking'
   const tracked = state === 'tracking' || state === 'gone'
   return {
     root, branch, headState, state, remotes: setup === 'noRemote' ? [] : ['origin', 'backup'],
@@ -69,11 +71,18 @@ export function previewIdentity(): GitIdentity {
   }
 }
 
+/** 首次发布需要完整本地提交标识，其他演示沿用原有短标识以保持引用关系不变。 */
+const mergeOid = publishSample ? 'e897056124bac8d4cf3c043cbd91fc776fb4b87f' : 'e8970561'
+/** 主题调整提交同时也是合并节点的第二个父提交。 */
+const themeOid = publishSample ? 'a303ae4b9f9aaec3763e70dd76ec2b71ac75fe71' : 'a303ae4b'
+/** 首次发布的最后一条历史为根提交，在空树上添加样式文件。 */
+const rootOid = publishSample ? '8646e0ceaebc65e5d8313b8fa9f5c8594ca79c93' : '8646e0ce'
+
 /** 合并节点可切换父提交，并展示各自不同的补丁。 */
 export const commits: HistoryCommit[] = [
-  { oid: 'e8970561', parents: ['8646e0ce', 'a303ae4b'], subject: '合并布局调整', author: '林知', date: '2026-12-28T14:40:00+08:00' },
-  { oid: 'a303ae4b', parents: ['8646e0ce'], subject: '调整文件列表密度', author: '秦言', date: '2026-12-28T11:21:00+08:00' },
-  { oid: '8646e0ce', parents: [], subject: '初始化主题变量', author: '林知', date: '2026-12-27T10:00:00+08:00' },
+  { oid: mergeOid, parents: [rootOid, themeOid], subject: '合并布局调整', author: '林知', date: '2026-12-28T14:40:00+08:00' },
+  { oid: themeOid, parents: [rootOid], subject: '调整文件列表密度', author: '秦言', date: '2026-12-28T11:21:00+08:00' },
+  { oid: rootOid, parents: [], subject: '初始化主题变量', author: '林知', date: '2026-12-27T10:00:00+08:00' },
 ]
 
 /** 上游示例与本地历史分开保存，避免浏览历史时把上游独有提交展示在当前分支。 */
@@ -115,8 +124,31 @@ export function previewPush(): PushPreview {
   }
 }
 
-/** 按比较版本选择同一方向的分页、文件和补丁。推送复用本地历史中的合并节点与两个父提交。 */
+/** 只读发布演示。拟设上游仅反映本轮选择，不假定远端分支存在与否，也不产生写入令牌。 */
+export function previewPublish(remote: string): PushPreview {
+  /** 只从本机演示的无上游分支和远端名单构造快照。 */
+  const { root, branch, state, remotes } = previewTracking()
+  if (state !== 'none' || !remotes.includes(remote)) throw new Error('当前分支或发布远端不可用。')
+  return {
+    root, branch, remote, upstream: remote + '/' + branch, destination: 'refs/heads/' + branch,
+    endpoint: previewFetch(remote).endpoint, ahead: commits.length, behind: 0, token: null,
+    comparison: {
+      initial: true, head: '0'.repeat(40), base: '4b825dc642cb6eb9a060e54bf8d69288fbee4904',
+      target: mergeOid, version: 'preview-publish-' + remote,
+    },
+    blockedReason: '浏览器演示只读，不会连接远端。',
+  }
+}
+
+/** 按比较版本选择同一方向的分页、文件和补丁。首次发布包含根提交，文件来自已提交的最终树。 */
 export function previewChanges(comparison: IncomingComparison) {
+  if (comparison.initial && publishSample) {
+    return {
+      /** 从合并节点到根提交的全部历史。 */ commits,
+      /** 空树到本地 HEAD 的样式文件，未跟踪的说明文件不在其中。 */ files: [{ ...incomingFiles[0], status: 'A' }],
+      /** 使用完整文件的新增补丁，避免把本地改动层混入发布预览。 */ diff: () => addedTheme(40),
+    }
+  }
   /** 没有独有提交的方向既不列出其他历史，也不把对方的文件列为删除。 */
   const { ahead, behind } = previewTracking()
   if (comparison.version === 'preview-push') {
@@ -127,6 +159,18 @@ export function previewChanges(comparison: IncomingComparison) {
     }
   }
   return { commits: behind ? incomingCommits : [], files: behind ? incomingFiles : [], diff: incomingDiff }
+}
+
+/** 模拟从空树添加样式文件的完整补丁，根提交与最终版本包含不同的行高。 */
+function addedTheme(height: number): GitDiff {
+  return { kind: 'patch', content: '@@ -0,0 +1,3 @@\n+:root {\n+  --row-height: ' + height + 'px;\n+}\n' }
+}
+
+/** 逐次提交与整批发布保持一致。根节点为 48，主题调整为 31，两个父提交比较到的最终行高都是 40。 */
+export function committedTheme(oid: string, parent: string | null): GitDiff {
+  if (!parent) return addedTheme(48)
+  if (!publishSample) return patch(parent === themeOid)
+  return themeChange(parent === themeOid ? 31 : 48, oid === themeOid ? 31 : 40)
 }
 
 /** 对照所选路径显示匹配的只读补丁，不调用桌面服务。 */
@@ -146,6 +190,10 @@ export const refs: HistoryRefs = {
 
 /** 文件差异包含两套独立的内容，用于验证选中层和父提交变更。 */
 export function patch(second: boolean) {
-  const [before, after] = second ? [40, 31] : [48, 40]
+  return second ? themeChange(40, 31) : themeChange(48, 40)
+}
+
+/** 由同一样式表的两个版本构造演示补丁，提供给改动、历史与发布预览共用。 */
+function themeChange(before: number, after: number) {
   return { kind: 'patch' as const, content: `@@ -6,3 +6,3 @@\n :root {\n-  --row-height: ${before}px;\n+  --row-height: ${after}px;\n }\n` }
 }

@@ -54,6 +54,8 @@ export function useGitRemote(ctx: RemoteContext) {
   const opened = ref(false)
   /** 待获取的远端，不随用户切换远端而改变当前分支的实际上游。 */
   const selected = ref('')
+  /** 多远端时只有用户操作「发布至」才能赋值。获取预检和默认获取目标均不能代选。 */
+  const chosenPublishRemote = ref('')
   /** 最后一次用户可见的预览和发起时的工作树版本。 */
   const preview = ref<(FetchPreview & { expected: string }) | null>(null)
   /** 正在核对目标，禁止在旧预览上执行确认。 */
@@ -73,11 +75,31 @@ export function useGitRemote(ctx: RemoteContext) {
   })
   /** 已处理的本地查询，避免仅暂存文件时反复计算提交图。 */
   let readKey: string | null = null
+  /** 重新预览发布时等待本轮跟踪读回，避免抢在新状态到达前复用旧的无上游结论。 */
+  let trackingRead: Promise<void> | undefined
   /** 每次状态读取、预检分别递增，以处理关闭、切换、迟到的异步结果。 */
   let readSequence = 0
   let checkSequence = 0
   /** 获取进行时允许取消和最小化，不能改变本轮目标。 */
   const fetching = computed(() => !!operation.value)
+  /** 只有当前工作树已检出的普通分支确实无上游时才可发布；点号表示本地，不能作为发布目标。 */
+  const publishRemotes = computed(() => {
+    /** 重新核对工作树身份，以免状态切换期间短暂露出旧分支的发布入口。 */
+    const repo = ctx.repository.value
+    /** 仅使用已完成的本机跟踪查询，缺失上游引用和未设置上游是不同状态。 */
+    const item = tracking.value
+    if (loading.value || error.value || readKey !== statusKey.value || repo?.headState !== 'branch'
+      || item?.headState !== 'branch' || item.state !== 'none' || item.upstream
+      || item.root !== repo.root || item.branch !== repo.branch) return []
+    return item.remotes.filter(name => name.trim() && name !== '.')
+  })
+  /** 唯一的可选远端自动选中；多远端时每次打开都从空选项开始。 */
+  const publishRemote = computed(() => {
+    /** 按当前候选名单复核之前的手选值，不能使用已移除的远端。 */
+    const names = publishRemotes.value
+    if (names.length === 1) return names[0]
+    return names.includes(chosenPublishRemote.value) ? chosenPublishRemote.value : ''
+  })
   /** 顶栏的短提示与读屏说明共享真实的跟踪状态。 */
   const summary = computed(() => tracking.value ? trackingSummary(tracking.value) : error.value || '正在读取本地引用…')
   const label = computed(() => {
@@ -110,9 +132,16 @@ export function useGitRemote(ctx: RemoteContext) {
   /** 面板关闭不终止已明确发出的获取，用户可从同一顶栏再次打开并取消。 */
   function close() {
     opened.value = false
+    chosenPublishRemote.value = ''
     if (fetching.value) return
     invalidatePreview()
     problem.value = selected.value = ''
+  }
+
+  /** 发布选择只接受面板列出的远端名，切换选项不发起任何预检或联网命令。 */
+  function choosePublish(remote: string) {
+    if (!opened.value || !ctx.active() || ctx.updating.value || fetching.value) return
+    chosenPublishRemote.value = publishRemotes.value.includes(remote) ? remote : ''
   }
 
   /** 只读取本机配置。每次改变目标都必须撤销前一个预览并重新核对。 */
@@ -140,13 +169,24 @@ export function useGitRemote(ctx: RemoteContext) {
     }
   }
 
+  /** 记录本轮查询，首次发布重新预览可复用它，不额外发起一次跟踪读取。 */
+  function read() {
+    trackingRead = readTracking()
+  }
+
+  /** 等待工作台刷新已经触发的跟踪查询。此处不能自行获取远端或自动选择发布目标。 */
+  async function waitForTracking() {
+    await trackingRead
+  }
+
   /** 查询当前上游。重新打开时只刷新本地视图，任何回调都不触发实际联网。 */
-  async function read() {
+  async function readTracking() {
     const repo = ctx.repository.value
     const key = statusKey.value
     if (!repo || !key || !ctx.active() || ctx.updating.value || fetching.value) return
     const request = ++readSequence
     invalidatePreview()
+    chosenPublishRemote.value = ''
     loading.value = true
     error.value = ''
     readKey = key
@@ -238,6 +278,7 @@ export function useGitRemote(ctx: RemoteContext) {
     cancelling.value = false
     ++readSequence
     readKey = null
+    trackingRead = undefined
     tracking.value = null
     loading.value = false
     error.value = ''
@@ -274,6 +315,7 @@ export function useGitRemote(ctx: RemoteContext) {
       && preview.value?.expected !== repo.writeToken) void choose(selected.value)
   }, { immediate: true })
 
-  return { opened, tracking, selected, preview, checking, loading, error, problem, summary, label,
+  return { opened, tracking, selected, publishRemotes, publishRemote, choosePublish, waitForTracking,
+    preview, checking, loading, error, problem, summary, label,
     fetching, cancelling, canConfirm, open, close, retry, choose, confirm, cancel, reset }
 }

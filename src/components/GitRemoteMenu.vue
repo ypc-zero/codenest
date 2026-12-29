@@ -17,10 +17,11 @@ const emit = defineEmits<{
   /** 仓库检出信息已过期，需要连同工作树一起刷新。 */ refresh: []
   /** 打开上游独有提交的本机比较。 */ advance: []
   /** 打开本地独有提交的比较，不携带面板中所选的获取目标。 */ push: []
+  /** 打开首次发布预览，传递唯一候选或用户明确选择的发布远端。 */ publish: [remote: string]
 }>()
 const {
   opened, tracking, selected, preview, checking, loading, error, problem, summary, label, fetching,
-  cancelling, canConfirm, open, close, retry, choose, confirm, cancel,
+  cancelling, canConfirm, open, close, retry, choose, confirm, cancel, publishRemotes, publishRemote, choosePublish,
 } = props.state
 /** 每次打开把焦点放在关闭按钮，连续按回车不会启动获取。 */
 const dismiss = ref<HTMLButtonElement>()
@@ -62,17 +63,21 @@ function refresh() {
   emit('refresh')
 }
 
-/** 本地分支也可作为上游，但它没有可推送的远端。无上游时沿用原有的获取操作。 */
+/** 本地分支也可作为上游，但它没有可推送的远端。首次发布另行核对无上游状态。 */
 const hasRemoteUpstream = computed(() => !!tracking.value?.upstream && !!tracking.value.upstreamRemote
   && tracking.value.upstreamRemote !== '.')
 
-/** 关闭获取面板后在同一工作台打开离线比较。仅传递方向，避免把获取的选择用于推送。 */
-function compare(direction: 'advance' | 'push') {
-  if (!props.active || props.busy || fetching.value || loading.value || tracking.value?.state !== 'tracking') return
+/** 关闭获取面板后在同一工作台打开离线比较。只有首次发布传递独立选择的远端。 */
+function compare(direction: 'advance' | 'push' | 'publish') {
+  if (!opened.value || !props.active || props.busy || fetching.value || loading.value) return
+  /** 收起时会清空手选项，须先固定本次请求的发布目标。 */
+  const remote = publishRemote.value
+  if (direction === 'publish' ? !remote : tracking.value?.state !== 'tracking') return
   if (direction === 'push' && !hasRemoteUpstream.value) return
   openingComparison = true
   close()
-  if (direction === 'push') emit('push')
+  if (direction === 'publish') emit('publish', remote)
+  else if (direction === 'push') emit('push')
   else emit('advance')
 }
 </script>
@@ -121,6 +126,19 @@ function compare(direction: 'advance' | 'push') {
                   <Upload class="ic ic-xs" />预览推送
                 </button>
               </div>
+              <div v-else-if="publishRemotes.length" class="publish-target">
+                <label>
+                  <span>发布至</span>
+                  <select class="f-select mono" aria-label="选择发布远端" :value="publishRemote"
+                    :disabled="busy || loading || fetching" @change="choosePublish(($event.target as HTMLSelectElement).value)">
+                    <option v-if="!publishRemote" value="" disabled>请选择远端</option>
+                    <option v-for="name in publishRemotes" :key="name" :value="name">{{ name }}</option>
+                  </select>
+                </label>
+                <button class="btn xs compare-publish" type="button" :disabled="busy || loading || fetching || !publishRemote"
+                  @click="compare('publish')"><Upload class="ic ic-xs" />预览发布</button>
+              </div>
+              <p v-if="publishRemotes.length" class="quiet">仅新建同名分支，预览不会连接远端。</p>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>在终端中添加远端后，可在这里重新读取。</p>
@@ -181,6 +199,7 @@ function compare(direction: 'advance' | 'push') {
 .remote-status, .remote-target, .remote-message { display: grid; gap: 6px; padding: 10px 11px; border-top: 1px solid var(--line); }
 .remote-message { justify-items: start; }
 .compare-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.publish-target { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 7px; }
 .remote-panel p, .remote-panel dl, .remote-panel dd { margin: 0; }
 .remote-panel dl, .remote-panel label { display: grid; grid-template-columns: 48px minmax(0, 1fr); gap: 4px 7px; }
 .remote-panel label { align-items: center; }
