@@ -9,6 +9,7 @@ import { projectName } from '@/lib/projects'
 import { storageKey } from '@/lib/storage'
 import { copyPath, defaultTool, launch, launching, notify, repairProject } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
+import GitConflictPreview from './GitConflictPreview.vue'
 import GitHistory from './GitHistory.vue'
 import GitInitialize from './GitInitialize.vue'
 import GitIdentityDialog from './GitIdentityDialog.vue'
@@ -36,7 +37,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
   return tool ? [tool] : []
 }))
 const {
-  repository, directory, repositoryError, repositoryLoading, diff, diffError, diffLoading, selected,
+  repository, directory, repositoryError, repositoryLoading, diff, conflict, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
   addRemote, switchBranch, select, toggleStaged, commit, dispose,
@@ -123,8 +124,15 @@ watch(historyRevision, () => {
   if (!historyDirty) void historyView.value?.synchronize()
 })
 
-/** 名称直接说明比较两端，避免将两层同路径改动当成重复文件。 */
-const layers: Record<GitLayer, string> = { staged: '已暂存', unstaged: '未暂存', untracked: '未跟踪' }
+/** 未解决是列表分组，保留原始 GitChange 的 unstaged 层供刷新时匹配。 */
+type FileGroup = 'conflicts' | GitLayer
+/** 先列未解决路径，其余按原有的比较层展示。 */
+const layers: Record<FileGroup, string> = {
+  /** 只用于冲突检查，不提供暂存操作。 */ conflicts: '未解决',
+  /** 索引相对 HEAD 的改动。 */ staged: '已暂存',
+  /** 工作区相对索引的普通改动。 */ unstaged: '未暂存',
+  /** 尚未纳入版本管理的文件。 */ untracked: '未跟踪',
+}
 /** Git porcelain 单字符状态对照。 */
 const statuses: Record<string, string> = {
   M: '修改', A: '新增', D: '删除', R: '重命名', C: '复制', T: '类型变更', U: '冲突', '?': '未跟踪',
@@ -133,22 +141,81 @@ const statuses: Record<string, string> = {
 const fileState = computed(() => {
   const change = selected.value
   if (!change) return ''
+  if (change.status === 'U') return layers.conflicts
   const layer = layers[change.layer]
   const status = statuses[change.status] || change.status
   return layer === status ? layer : `${layer} · ${status}`
 })
 /** 每组独立限量加载；选中或切换差异不再重新分组。 */
 const batchSize = 100
-const limits = ref<Record<GitLayer, number>>({ staged: batchSize, unstaged: batchSize, untracked: batchSize })
-const groups = computed(() => (Object.keys(layers) as GitLayer[]).map(layer => ({
-  layer, title: layers[layer], changes: repository.value?.changes.filter(change => change.layer === layer) ?? [],
-})))
+/** 切仓时分别重置各组的展开进度，同仓库刷新保留已展开的批次。 */
+function initialLimits(): Record<FileGroup, number> {
+  return { conflicts: batchSize, staged: batchSize, unstaged: batchSize, untracked: batchSize }
+}
+/** 只增加被点击分组的展示上限。 */
+const limits = ref(initialLimits())
+/** 每个未解决路径只进第一组，普通文件可同时保留已暂存和未暂存两条记录。 */
+const groups = computed(() => {
+  /** 按组收集原记录，保证选中态和暂存操作仍引用仓库快照里的对象。 */
+  const files: Record<FileGroup, GitChange[]> = { conflicts: [], staged: [], unstaged: [], untracked: [] }
+  /** 未解决组按路径计数。即使一条冲突被重复报告，也只保留第一个按钮。 */
+  const unresolved = new Set<string>()
+  for (const change of repository.value?.changes ?? []) {
+    if (change.status !== 'U') files[change.layer].push(change)
+    else if (!unresolved.has(change.path)) {
+      unresolved.add(change.path)
+      files.conflicts.push(change)
+    }
+  }
+  return (Object.keys(layers) as FileGroup[]).map(layer => ({ layer, title: layers[layer], changes: files[layer] }))
+})
+/** 与仓库标签一致，按路径计数，避免部分暂存文件在改动总数中重复。 */
+const changedPaths = computed(() => repository.value && new Set(repository.value.changes.map(change => change.path)).size)
 /** 同一文件位于暂存区与工作区时，暂存将覆盖原暂存版本，需显式标识。 */
 const partial = computed(() => {
   const changes = repository.value?.changes ?? []
   const staged = new Set(changes.filter(c => c.layer === 'staged').map(c => c.path))
-  return new Set(changes.filter(c => c.layer === 'unstaged' && staged.has(c.path)).map(c => c.path))
+  return new Set(changes.filter(c => c.layer === 'unstaged' && c.status !== 'U' && staged.has(c.path)).map(c => c.path))
 })
+
+/** 限定焦点查询在当前标签内，避免同名文件把焦点带到其他仓库。 */
+const fileSplit = ref<HTMLElement | null>(null)
+
+/** 键盘展开长列表后，焦点移动到本批的第一项，避免末批按钮移除后回到页面开头。 */
+async function showMore(event: MouseEvent, layer: FileGroup) {
+  /** 只在触发按钮所在分组内定位，原有条目数量就是新一批的起始下标。 */
+  const group = (event.currentTarget as HTMLButtonElement).parentElement
+  /** 记录展开前的上限，其他分组的展开进度保持不变。 */
+  const offset = limits.value[layer]
+  limits.value[layer] += batchSize
+  if (event.detail !== 0) return
+  await nextTick()
+  group?.querySelectorAll<HTMLButtonElement>('.g-file-btn')[offset]?.focus()
+}
+
+/** 按回车或空格检查冲突时直达版本按钮，等待期间已移开焦点或切仓就不抢回焦点。 */
+async function inspectFile(event: MouseEvent, change: GitChange) {
+  /** 保存触发元素，异步返回时事件的 currentTarget 已失效。 */
+  const trigger = event.currentTarget
+  await select(change)
+  if (event.detail !== 0 || change.status !== 'U') return
+  await nextTick()
+  if (!props.active || currentView.value !== 'changes' || selected.value !== change || document.activeElement !== trigger) return
+  fileSplit.value?.querySelector<HTMLButtonElement>('.git-diff-col [aria-pressed="true"], .git-diff-col [role="alert"] button')?.focus()
+}
+
+/** 从冲突预览按 Esc 回到对应文件，继续用键盘检查后续路径。 */
+function focusConflictFile() {
+  if (selected.value?.status === 'U') fileSplit.value?.querySelector<HTMLButtonElement>('.g-file-btn[aria-pressed="true"]')?.focus()
+}
+
+/** 先把焦点交还文件列表，再通过已有同步队列获取新版本，避免重试时长列表被卸载并滚回顶部。 */
+function retryConflict() {
+  if (!props.active || updating.value || selected.value?.status !== 'U') return
+  focusConflictFile()
+  void synchronize()
+}
+
 /** 首行 50 字是写作提示，不强制截断说明。 */
 const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).length)
 const commitHint = computed(() => conflicted.value ? '请先处理仓库中的冲突。'
@@ -238,7 +305,7 @@ watch([() => props.project.id, () => props.project.path], () => {
   currentView.value = 'changes'
   historyVisited.value = false
   historyDirty = false
-  limits.value = { staged: batchSize, unstaged: batchSize, untracked: batchSize }
+  limits.value = initialLimits()
   void open(props.project.id, props.project.path)
 }, { immediate: true })
 // 从外部编辑器或终端返回时，只有前台标签执行同步。无需常驻轮询或扫描其他项目。
@@ -276,7 +343,7 @@ onUnmounted(() => {
         </button>
         <div v-if="!directory" class="seg" role="group" aria-label="Git 视图">
           <button type="button" :class="{ active: currentView === 'changes' }" :aria-pressed="currentView === 'changes'" @click="currentView = 'changes'">
-            改动 {{ repository?.changes.length ?? '' }}
+            改动 {{ changedPaths ?? '' }}
           </button>
           <button type="button" :class="{ active: currentView === 'history' }" :aria-pressed="currentView === 'history'" @click="showHistory">历史</button>
         </div>
@@ -330,26 +397,26 @@ onUnmounted(() => {
       <div v-else-if="repository && !repository.changes.length" class="empty-state" role="status">
         <CheckCircle2 class="ic" /><h3>工作区干净</h3><p>当前没有暂存或未暂存改动。</p>
       </div>
-      <div v-else-if="repository" class="git-split" :style="{ '--git-left': splitWidth + 'px' }">
+      <div v-else-if="repository" ref="fileSplit" class="git-split" :style="{ '--git-left': splitWidth + 'px' }">
         <section class="git-files" aria-label="改动文件">
           <div class="git-files-scroll">
             <template v-for="group in groups" :key="group.layer">
-              <section v-if="group.changes.length" :aria-label="group.title">
+              <section v-if="group.changes.length" :aria-label="group.title" :class="{ unresolved: group.layer === 'conflicts' }">
                 <h3 class="layer-hd">{{ group.title }}<span class="tab-num">{{ group.changes.length }}</span></h3>
                 <div v-for="change in group.changes.slice(0, limits[group.layer])" :key="change.path" class="g-file"
                   :class="{ active: selected === change }" @contextmenu.prevent="showMenu($event, change)">
                   <button type="button" class="g-file-btn" :aria-pressed="selected === change"
-                    :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="select(change)">
+                    :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="inspectFile($event, change)">
                     <span :class="['st-chip', change.status === '?' ? 'Q' : change.status]" :aria-label="statuses[change.status] || change.status">{{ change.status }}</span>
                     <span class="g-file-name">{{ change.path }}</span>
                     <span v-if="partial.has(change.path)" class="partial-chip" title="该文件另有一层改动，暂存将使用完整的工作区版本">部分</span>
                   </button>
-                  <button type="button" class="stage-btn" :disabled="writeDisabled || change.status === 'U'"
+                  <button v-if="change.status !== 'U'" type="button" class="stage-btn" :disabled="writeDisabled"
                     :aria-label="(change.layer === 'staged' ? '取消暂存 ' : '暂存 ') + change.path"
                     @click="toggleStaged(change)">{{ change.layer === 'staged' ? '取消' : '暂存' }}</button>
                 </div>
                 <button v-if="group.changes.length > limits[group.layer]" type="button" class="btn xs ghost"
-                  @click="limits[group.layer] += batchSize">再显示 {{ Math.min(batchSize, group.changes.length - limits[group.layer]) }} 个文件</button>
+                  @click="showMore($event, group.layer)">再显示 {{ Math.min(batchSize, group.changes.length - limits[group.layer]) }} 个文件</button>
               </section>
             </template>
           </div>
@@ -359,22 +426,25 @@ onUnmounted(() => {
           @pointerdown.prevent="startResize" @pointermove="resize" @lostpointercapture="dragging = false"
           @dblclick="preferredWidth = 272" @keydown.left.prevent="preferredWidth = Math.max(190, splitWidth - 12)"
           @keydown.right.prevent="preferredWidth = Math.min(480, splitWidth + 12)" />
-        <section class="git-diff-col" aria-label="文件差异">
+        <section class="git-diff-col" aria-label="文件差异" @keydown.esc="focusConflictFile">
           <div v-if="!selected" class="empty-state">
-            <FileText class="ic" /><p>选择一个改动文件，查看具体内容。</p>
+            <FileText class="ic" /><p>{{ conflicted ? '选择未解决的文件，查看工作区差异与冲突各阶段。' : '选择一个改动文件，查看具体内容。' }}</p>
           </div>
           <template v-else>
-            <header class="diff-hd">
-              <span class="mono" :title="selected.path">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
+            <header class="diff-hd" :class="{ unresolved: selected.status === 'U' }">
+              <span :key="selected.path" class="mono" :title="selected.path" :tabindex="selected.status === 'U' ? 0 : undefined">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
               <span v-if="partial.has(selected.path)" class="tag warn">部分暂存</span>
-              <span class="tag">{{ fileState }}</span>
-              <button type="button" class="btn xs" :disabled="writeDisabled || selected.status === 'U'"
+              <span class="tag" :class="{ warn: selected.status === 'U' }">{{ fileState }}</span>
+              <button v-if="selected.status !== 'U'" type="button" class="btn xs" :disabled="writeDisabled"
                 @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
             </header>
-            <div v-if="diffLoading" class="empty-state" role="status">正在读取文件…</div>
+            <div v-if="diffLoading" class="empty-state" role="status">{{ selected.status === 'U' ? '正在读取冲突详情…' : '正在读取文件…' }}</div>
             <div v-else-if="diffError" class="empty-state" role="alert">
-              <p>{{ diffError }}</p><button class="btn xs" type="button" @click="select(selected)">重新读取</button>
+              <p>{{ diffError }}</p>
+              <button v-if="selected.status === 'U'" class="btn xs" type="button" :disabled="updating" @click="retryConflict">刷新并重试</button>
+              <button v-else class="btn xs" type="button" @click="select(selected)">重新读取</button>
             </div>
+            <GitConflictPreview v-else-if="conflict" :key="conflict.path" :detail="conflict" />
             <GitDiffPreview v-else-if="diff" :diff="diff" />
           </template>
         </section>
@@ -401,7 +471,7 @@ onUnmounted(() => {
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"
           aria-label="改动文件操作" @focusout="!menu?.contains($event.relatedTarget as Node | null) && dismiss()">
-          <button type="button" class="ctx-item" :disabled="writeDisabled || context.change.status === 'U'" @click="fileAction('stage')">
+          <button v-if="context.change.status !== 'U'" type="button" class="ctx-item" :disabled="writeDisabled" @click="fileAction('stage')">
             <span class="ctx-l"><GitBranch class="ic ic-xs" />{{ context.change.layer === 'staged' ? '取消暂存' : '暂存此文件' }}</span>
           </button>
           <button type="button" class="ctx-item" :disabled="previewGit || context.change.status === 'D'" @click="fileAction('open')">
@@ -427,11 +497,14 @@ onUnmounted(() => {
 .split-handle { touch-action: none; }
 .split-handle:focus-visible { outline: 1px solid var(--focus); }
 .git-files-scroll h3 { margin: 0; }
+.unresolved .layer-hd { color: var(--danger-ink); }
+.unresolved .tab-num { padding: 0 4px; border-radius: var(--r-chip); background: var(--danger-bg); color: inherit; }
 .g-file-btn { height: 100%; }
 .st-chip { font-family: "Cascadia Code", Consolas, monospace; background: var(--soft); }
 .st-chip.U { background: var(--danger-bg); color: var(--danger-ink); }
 .stage-btn { flex-shrink: 0; }
 .diff-hd .mono { min-width: 0; flex: 1; font-size: 11.6px; }
+.diff-hd.unresolved .mono { max-height: 3.2em; line-height: 1.5; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
 .write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .write-result[role='alert'] { color: var(--danger-ink); background: var(--danger-bg); }

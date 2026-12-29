@@ -1,5 +1,8 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
-import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
+import {
+  commitGitStaged, loadGitConflictDetail, loadGitDiff, loadGitRepository, setGitStaged,
+  type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
+} from '@/lib/git'
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
@@ -66,6 +69,8 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   const directory = ref<GitDirectory | null>(null)
   const selected = ref<GitChange | null>(null)
   const diff = ref<GitDiff | null>(null)
+  /** 所有阶段随一次查询返回，只在当前选择有效时保留，不与普通文件补丁共用内容。 */
+  const conflict = shallowRef<GitConflictDetail | null>(null)
   /** 状态与差异分别保留加载和失败状态，读取文件失败时仍可选择其他文件。 */
   const repositoryLoading = ref(false)
   const repositoryError = ref('')
@@ -90,14 +95,20 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     },
   })
 
+  /** 普通差异和冲突详情共用请求编号。等待读回时可保留列表选择，但不保留旧内容或错误。 */
+  function resetPreview(loading = false) {
+    diff.value = null
+    conflict.value = null
+    diffLoading.value = loading
+    diffError.value = ''
+    return ++diffRequest
+  }
+
   /** 撤下已失效的仓库和补丁，避免读取失败后还能对着旧状态操作。 */
   function clearRepository() {
-    ++diffRequest
+    resetPreview()
     repository.value = null
     selected.value = null
-    diff.value = null
-    diffLoading.value = false
-    diffError.value = ''
   }
 
   /** 窗口焦点、标签激活与写入完成可能连续到达。串行核对最新状态，避免同时启动多批 Git 子进程。 */
@@ -113,8 +124,12 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 后台核对时保留输入焦点和列表，只有实际执行文件操作才允许跟随改动层。 */
   async function readRepository(previous: GitChange | null, followPath: boolean, background: boolean) {
     const request = ++repositoryRequest
+    /** 手动刷新同一项目时，子目录可能已在外部成为独立仓库。 */
+    const previousRoot = repository.value?.root
     let refreshHistory = background
     if (!background) clearRepository()
+    // 在外部解决冲突后，工作区内容可能已变，即使状态令牌相同也不能保留旧阶段或接受在途结果。
+    else if (selected.value?.status === 'U' || diffLoading.value) resetPreview(true)
     repositoryError.value = ''
     repositoryLoading.value = true
     try {
@@ -170,10 +185,12 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       if (selection) {
         const current = result.changes.find(item => item.path === selection.path && item.layer === selection.layer)
           ?? (followPath ? result.changes.find(item => item.path === selection.path) : undefined)
+        // 同一路径已恢复为普通修改时收起冲突详情，避免对已解决路径自动请求另一种补丁。
+        if (selection.status === 'U' && (current?.status !== 'U' || result.root !== previousRoot)) return
         if (current && cachedPatch && current.originalPath === selection.originalPath && current.status === selection.status) {
           selected.value = current
           diff.value = cachedPatch
-        } else if (current) void select(current)
+        } else if (current) void readPreview(current)
       }
     } catch (error) {
       if (request === repositoryRequest) {
@@ -215,6 +232,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 标签在总览和其他项目背后保持挂载，恢复可见后再支付查询成本。 */
   const stopVisibility = isVisible && watch(isVisible, visible => {
     if (visible) void synchronize()
+    else if (selected.value?.status === 'U') resetPreview()
   })
   /** 切到同树子项目时可能正好等候提交钩子。写入结束后通知前台，隐藏标签留待激活。 */
   const stopUpdates = isVisible && watch(finishedWrite, event => {
@@ -422,20 +440,54 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     await write('commit', () => commitGitStaged(id, repo.writeToken, text, identityExpected), '已创建本地提交。')
   }
 
-  /** 读取所选层的文件。先同步选中态，让快速切换文件时立即得到反馈。 */
+  /** 等待后台仓库读回时仅记录最后一次点选，由队列末次结果重新匹配路径和层。 */
   async function select(change: GitChange) {
+    if (!repository.value?.changes.includes(change)) return
+    // 已选中的冲突已有完整详情或正在请求，再次按回车只需回到版本切换器。
+    if (change.status === 'U' && (diffLoading.value || conflict.value)
+      && selected.value?.status === 'U' && selected.value.path === change.path) return
+    if (repositoryLoading.value) {
+      selected.value = change
+      resetPreview(true)
+      return
+    }
+    return readPreview(change)
+  }
+
+  /** 一次选择只发一种请求。冲突的组合差异已随详情返回，切换阶段不再发起查询。 */
+  async function readPreview(change: GitChange) {
+    /** 固定查询时的仓库实例，切仓后即使路径和令牌相同也不得接收结果。 */
     const repo = repository.value
     if (!repo) return
-    const request = ++diffRequest
     selected.value = change
-    diff.value = null
-    diffError.value = ''
-    diffLoading.value = true
+    if (change.status === 'U' && isVisible && !isVisible()) {
+      resetPreview()
+      return
+    }
+    /** 令牌属于列表快照，结果到达时同时复核版本和选择序号。 */
+    const expected = repo.writeToken
+    /** 切换文件或刷新都会推进序号，旧查询不能清除新查询的加载状态。 */
+    const request = resetPreview(true)
+    /** 结果和错误必须符合相同的交付条件。 */
+    const current = () => request === diffRequest && repository.value === repo && repo.writeToken === expected
     try {
-      const result = await loadGitDiff(projectId, change, change.layer === 'staged' ? repo.writeToken : null)
-      if (request === diffRequest) diff.value = result
+      if (change.status === 'U') {
+        /** 只接受所选路径的详情，不按数组位置猜测已缺失的阶段。 */
+        const detail = await loadGitConflictDetail(projectId, change.path, expected)
+        if (!current()) return
+        if (detail.path !== change.path) throw new Error('冲突文件已变化，请刷新改动列表。')
+        conflict.value = detail
+      } else {
+        /** 普通文件仍沿用原来的比较层和暂存版本校验。 */
+        const result = await loadGitDiff(projectId, change, change.layer === 'staged' ? expected : null)
+        if (current()) diff.value = result
+      }
     } catch (error) {
-      if (request === diffRequest) diffError.value = String(error)
+      if (current()) {
+        /** 桌面通常直接拒绝为中文字符串，浏览器演示或校验失败时则取异常的可读文案。 */
+        const reason = error instanceof Error ? error.message : String(error)
+        diffError.value = reason || '读取文件失败，请刷新后重试。'
+      }
     } finally {
       if (request === diffRequest) diffLoading.value = false
     }
@@ -447,11 +499,11 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     stopUpdates?.()
     ++contextVersion
     ++repositoryRequest
-    ++diffRequest
+    resetPreview()
   }
 
   return {
-    repository, directory, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
+    repository, directory, repositoryLoading, repositoryError, selected, diff, conflict, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
     addRemote, switchBranch, select, toggleStaged, commit, dispose,
