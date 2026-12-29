@@ -7,6 +7,14 @@ src-tauri/gen/
 *.local
 *.log
 
+# 编辑器工作区、操作系统缩略图、增量编译和覆盖率报告。
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.tsbuildinfo
+coverage/
+
 # 发布目录和本地分析结果仅供本机使用。程序及校验清单随 GitHub Releases 发布。
 /output/
 /.archify/
