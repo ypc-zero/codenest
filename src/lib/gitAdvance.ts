@@ -5,7 +5,7 @@ import type { HistoryFile, HistoryPage } from './gitHistory'
 /** 同一次预览的固定比较范围。分页、文件清单和补丁都使用这份原生快照。 */
 export interface IncomingComparison {
   /** 比较时排除的历史。首次发布没有排除项，原生端以全零标识占位，不能显示为上游提交。 */ head: string
-  /** 本次查询的唯一提交起点。快进取上游提交，推送取本地 HEAD。 */ target: string
+  /** 本次分页的唯一提交起点。查看上游独有时取上游，查看本地独有时取本地 HEAD。 */ target: string
   /** 文件比较起点。首次发布使用空树，分叉时为唯一共同祖先，不能确定则为空。 */ base: string | null
   /** 仅首次发布为 true，普通推送和快进允许省略或返回 false。 */ initial?: boolean
   /** 与项目、工作树和比较端点绑定的只读版本。 */ version: string
@@ -19,6 +19,7 @@ export interface AdvancePreview {
   /** 本地独有提交数量。首次发布为本地分支全部可达提交数，不能据此推断传输量。 */ ahead: number
   /** 上游独有提交数量。 */ behind: number
   /** 固定的比较端点和只读版本。 */ comparison: IncomingComparison
+  /** 仅分叉时提供另一侧。由原生端交换同一对端点并单独签发只读版本，不能作为写入令牌。 */ reverse?: IncomingComparison | null
   /** 当前操作受阻的原因，仍可使用只读比较版本查看变化。 */ blockedReason: string | null
   /** 仅当前方向可写时由原生端提供，不能跨方向使用。 */ token: string | null
 }

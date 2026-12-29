@@ -43,9 +43,10 @@ const tooltip = computed(() => {
   if (fetching.value) return '正在从 ' + selected.value + ' 获取，点击查看或取消'
   return ['远端与上游', tracking.value?.upstream, summary.value, '根据本地记录'].filter(Boolean).join(' · ')
 })
+/** 双方都有独有提交时，任一可用预览入口都能切换浏览侧，纯本地上游也适用。 */
+const diverged = computed(() => !!(tracking.value?.ahead && tracking.value.behind))
 /** 不可比较时显示明确信息，分叉或本地跟踪目标缺失时提醒用户。 */
-const attention = computed(() => !!error.value || tracking.value?.state === 'gone'
-  || !!(tracking.value?.ahead && tracking.value.behind))
+const attention = computed(() => !!error.value || tracking.value?.state === 'gone' || diverged.value)
 
 /** 打开面板不会自动联网，关闭后仍允许从原项目返回执行中的任务。 */
 function toggle(value: boolean) {
@@ -163,6 +164,7 @@ function compare(direction: 'advance' | 'push' | 'publish' | 'link') {
                   <span class="quiet">{{ canLink || busy ? '从本机跟踪分支中选择' : '当前分支或环境不支持关联' }}</span>
                 </div>
               </template>
+              <p v-if="diverged" class="quiet">预览中可切换查看本地独有和上游独有的提交。</p>
             </div>
             <div v-if="!tracking.remotes.length" class="remote-message">
               <p>添加远端只保存本机配置，获取和发布需单独确认。</p>

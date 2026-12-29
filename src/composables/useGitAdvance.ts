@@ -35,8 +35,11 @@ const emptyTrees = new Set([
   '6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321',
 ])
 
-/** 快进展示上游独有提交，普通推送展示本地独有提交，首次发布展示本地全部可达历史。 */
+/** 打开弹窗的入口决定预检和确认命令。分叉中切换浏览侧不会改变入口。 */
 type PreviewDirection = 'advance' | 'push' | 'publish'
+
+/** 只读比较当前展示的独有历史。本地和上游分别对应预览中的领先数和落后数。 */
+type ComparisonSide = 'local' | 'upstream'
 
 /** 单独保存进入发布预览时的选择。状态刷新不能把旧选择转交给其他工作树或分支。 */
 interface PublishChoice {
@@ -63,9 +66,26 @@ function messageOf(error: unknown) {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** 两侧必须来自同一次分叉预览。只接受完整、互换的端点和相同的基点，不在页面拼装反向查询。 */
+function matchesReverse(view: AdvancePreview) {
+  /** 旧版原生端和单向预览均可能没有反向范围，仍可阅读默认的一侧。 */
+  const { comparison, reverse, ahead, behind } = view
+  if (reverse == null) return true
+  /** 无唯一基点时两边都必须是 null，不能退回任一端点做整树比较。 */
+  const { head, target, base, version } = comparison
+  /** 两端和可用基点必须是同一种对象格式的不同提交，全零占位只用于首次发布。 */
+  const commits = base === null ? [head, target] : [head, target, base]
+  return Number.isSafeInteger(ahead) && ahead > 0 && Number.isSafeInteger(behind) && behind > 0
+    && commits.every(oid => fullOid.test(oid) && oid.length === head.length && !/^0+$/.test(oid))
+    && new Set(commits).size === commits.length
+    && (reverse.initial === undefined || reverse.initial === false)
+    && reverse.head === target && reverse.target === head && reverse.base === base
+    && !!version?.trim() && !!reverse.version?.trim() && reverse.version !== version
+}
+
 /** 预览与确认是两个独立步骤。提交列表和最终文件清单并行查询，选文件才取补丁。 */
 export function useGitAdvance(ctx: AdvanceContext) {
-  /** 面板关闭、切仓或明确重读时，未完成的所有旧请求同时过期。 */
+  /** 面板关闭、切仓、重新预览或切换独有历史时递增，来回切换到同一端点也不会复用旧请求。 */
   let sequence = 0
   /** 主动重新预览先等工作台完成读回。此后预检尚未返回时，也需要拦截其他来源的刷新。 */
   let readingSnapshot = false
@@ -98,15 +118,24 @@ export function useGitAdvance(ctx: AdvanceContext) {
     const view = preview.value
     return outgoing.value && view && 'remote' in view ? view : null
   })
-  /** 分页与标题共用当前方向的历史总数。首次发布的 ahead 不能作为实际上传数。 */
-  const total = computed(() => (outgoing.value ? preview.value?.ahead : preview.value?.behind) ?? 0)
+  /** 双方各有独有提交就必须只读，即使异常响应中出现了写入令牌。 */
+  const diverged = computed(() => !!(preview.value?.ahead && preview.value.behind))
+  /** 原生端的主比较始终匹配入口，只有浏览另一侧才使用反向范围。 */
+  const defaultSide = computed<ComparisonSide>(() => outgoing.value ? 'local' : 'upstream')
+  /** 只影响读取，绝不更改原预检方向、推送目标或写入令牌。 */
+  const side = ref<ComparisonSide>('upstream')
+  /** 翻页、净变化和整批补丁共享原生端签发的同一方向；反向缺失时不能回退到另一侧。 */
+  const comparison = computed(() => side.value === defaultSide.value
+    ? preview.value?.comparison : preview.value?.reverse)
+  /** 分页与标题共用正在浏览的一侧的历史总数。首次发布的 ahead 不能作为实际上传数。 */
+  const total = computed(() => (side.value === 'local' ? preview.value?.ahead : preview.value?.behind) ?? 0)
   /** 独立说明两侧提交的关系。桌面端若额外限制推送，弹窗会同时保留原始原因。 */
   const pushSummary = computed(() => {
     /** 分支关系只取当前预览，避免使用先前跟踪查询中的旧计数。 */
     const view = pushPreview.value
     if (!view) return ''
     if (publishing.value) return '包含本分支可达的全部历史和最终文件，实际传输会复用已有对象。未提交的改动不会发布。'
-    if (view.ahead && view.behind) return '双方已分叉，请先整合上游提交。这里仅展示本地独有的历史。'
+    if (diverged.value) return '双方已分叉，仅可查看本机记录的提交和文件变化。'
     if (view.behind) return '本地落后，没有可推送的提交。可在「预览上游」中查看差异。'
     if (!view.ahead) return '与本机记录的上游已同步，无需推送。'
     return '本地领先 ' + view.ahead + ' 个提交。推送仅包含提交历史，不包含未提交的改动。'
@@ -129,7 +158,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
   const files = computed(() => commit.selected.value ? commit.detail.value?.files ?? [] : net.value ?? [])
   // 等视图完成本次更新。查看过全部变化后，仍可直接从同一快照的任一提交或补丁进入确认。
   watch([net, commit.selected], ([changes, selected]) => {
-    if (outgoing.value && changes && !selected) netShown.value = true
+    if (outgoing.value && !diverged.value && changes && !selected) netShown.value = true
   }, { flush: 'post' })
 
   /** 首次发布只能复用同一分支、同一组有效候选中的选择，不能在目标消失时自动改投其他远端。 */
@@ -161,7 +190,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
     /** 须与确认时工作台的实时状态相符。 */
     const repo = ctx.repository.value
     return opened.value && ctx.active() && !ctx.updating.value && !checking.value && !applying.value
-      && !previewGit && !problem.value && !view?.blockedReason && !!view?.token?.trim() && !!view.expected
+      && !previewGit && !diverged.value && !view?.reverse && side.value === defaultSide.value
+      && !problem.value && !view?.blockedReason && !!view?.token?.trim() && !!view.expected
       && repo?.headState === 'branch' && repo.root === view.root && repo.branch === view.branch
       && repo.writeToken === view.expected && ctx.revision.value === view.revision
       && matchesDirection(view) && (publishing.value || view.comparison.base === view.comparison.head)
@@ -203,19 +233,27 @@ export function useGitAdvance(ctx: AdvanceContext) {
   /** 两个确认按钮和最终写入口都使用同一套实时校验结果。 */
   const canConfirm = computed(() => canAdvance.value || canPush.value || canPublish.value)
 
-  /** 清空整批数据和单提交选择，保留外层开关，允许错误页原地重读。 */
-  function clear() {
+  /** 同步作废分页、文件及其错误，再由详情控制器作废单提交和补丁，防止同路径或同版本的迟到结果串侧。 */
+  function clearRange() {
     ++sequence
-    readingSnapshot = false
     netShown.value = false
+    paging.value = listing.value = hasMore.value = false
+    net.value = null
+    pageError.value = listError.value = ''
+    commits.value = []
+    commit.clearCommit()
+  }
+
+  /** 清空预检和确认状态，保留外层开关，允许错误页原地重读。 */
+  function clear() {
+    clearRange()
+    readingSnapshot = false
     operation.value = null
     cancelling.value = false
     cancelProblem.value = ''
-    checking.value = confirming.value = paging.value = listing.value = hasMore.value = false
-    preview.value = net.value = null
-    problem.value = pageError.value = listError.value = ''
-    commits.value = []
-    commit.clearCommit()
+    checking.value = confirming.value = false
+    preview.value = null
+    problem.value = ''
   }
 
   /** 弹窗消失不能撤销已交给原生端的命令，后续结果由原工作台负责显示。 */
@@ -232,19 +270,20 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   /** 分页失败只重试当前页，保持已选提交、父提交和文件不变。 */
   async function more() {
-    const view = preview.value
-    if (!view || paging.value || !hasMore.value || confirming.value || applying.value) return
+    /** 固定发起时的方向，即使用户切回同一侧也要核对请求序号。 */
+    const range = comparison.value
+    if (!range || paging.value || !hasMore.value || confirming.value || applying.value) return
     const request = sequence
     paging.value = true
     pageError.value = ''
     try {
-      const page = await loadIncomingPage(ctx.project().id, view.comparison, commits.value.length, pageSize)
+      const page = await loadIncomingPage(ctx.project().id, range, commits.value.length, pageSize)
       if (request !== sequence) return
       /** 页数和继续标记均须匹配原预览，避免把另一方向的结果拼接进来。 */
       const loaded = commits.value.length + page.commits.length
       if (!page.commits.length || loaded > total.value || page.hasMore !== (loaded < total.value)
-        || (!commits.value.length && page.commits[0].oid !== view.comparison.target)) {
-        throw new Error((outgoing.value ? '本地' : '上游') + '提交清单与预览不符，请重新预览。')
+        || (!commits.value.length && page.commits[0].oid !== range.target)) {
+        throw new Error((side.value === 'local' ? '本地' : '上游') + '提交清单与预览不符，请重新预览。')
       }
       commits.value = commits.value.concat(page.commits)
       hasMore.value = page.hasMore
@@ -257,13 +296,14 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   /** 分叉且无唯一共同祖先时只查看逐次提交，避免把另一侧独有文件列为待删除。 */
   async function listFiles() {
-    const view = preview.value
-    if (!view?.comparison.base || !total.value || listing.value || confirming.value || applying.value) return
+    /** 文件清单只允许从这一侧的确定基点读取。 */
+    const range = comparison.value
+    if (!range?.base || !total.value || listing.value || confirming.value || applying.value) return
     const request = sequence
     listing.value = true
     listError.value = ''
     try {
-      const result = await loadIncomingFiles(ctx.project().id, view.comparison)
+      const result = await loadIncomingFiles(ctx.project().id, range)
       if (request === sequence) net.value = result
     } catch (error) {
       if (request === sequence) listError.value = messageOf(error)
@@ -274,15 +314,34 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   /** 仅允许选择当前比较清单中的文件，重命名路径由该清单提供。 */
   async function showFile(file: HistoryFile) {
-    const view = preview.value
-    if (!view || !files.value.includes(file) || confirming.value || applying.value) return
+    /** 整批补丁跟随浏览侧，单次提交只按其父提交比较。 */
+    const range = comparison.value
+    if (!range || !files.value.includes(file) || confirming.value || applying.value) return
     if (commit.selected.value) return commit.selectFile(file)
-    await commit.readPatch(file, () => loadIncomingDiff(ctx.project().id, view.comparison, file))
+    if (range.base) await commit.readPatch(file, () => loadIncomingDiff(ctx.project().id, range, file))
+  }
+
+  /** 每次进入一侧都从第一页开始，不沿用上一侧的偏移量、文件选择或报错。 */
+  async function loadRange() {
+    hasMore.value = total.value > 0
+    if (!hasMore.value) net.value = []
+    else await Promise.all([more(), listFiles()])
+  }
+
+  /** 在同一次预检内切换独有历史。允许首批查询尚未结束时切换，避免慢请求锁住另一侧。 */
+  async function switchSide(next: ComparisonSide) {
+    if (!opened.value || !ctx.active() || ctx.updating.value || confirming.value || applying.value
+      || !diverged.value || !preview.value?.reverse || next === side.value) return
+    clearRange()
+    side.value = next
+    await loadRange()
   }
 
   /** 只读本机。首次打开指定方向，重新预览保留方向并先让工作台读回当前状态。 */
   async function inspect(refresh = false, mode: PreviewDirection = 'advance', remote = '') {
     if (!ctx.active() || ctx.updating.value || applying.value || checking.value) return
+    /** 主动重读后仍分叉时保留已选的一侧，重新开窗则按入口选择默认侧。 */
+    const previousSide = refresh && diverged.value ? side.value : null
     clear()
     if (!refresh) {
       direction.value = mode
@@ -312,7 +371,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
       readingSnapshot = true
       /** 只从当前标签取得项目标识，普通推送与快进从不传入手选的远端。 */
       const projectId = ctx.project().id
-      /** 预览、只读分页和最终确认使用同一方向，禁止在某一预检失败后自动换用其他命令。 */
+      /** 预检和最终确认使用同一入口，禁止因切换浏览侧或预检失败自动换用其他命令。 */
       const view = publishing.value ? await previewGitPublish(projectId, repo.writeToken, selected)
         : outgoing.value ? await previewGitPush(projectId, repo.writeToken) : await previewGitAdvance(projectId, repo.writeToken)
       if (request !== sequence) return
@@ -323,10 +382,12 @@ export function useGitAdvance(ctx: AdvanceContext) {
         throw new Error('当前分支已变化，请重新预览。')
       }
       if (!matchesDirection(view)) throw new Error(view.blockedReason || action.value + '预览与所选目标不符，请重新预览。')
+      if (!matchesReverse(view)) throw new Error('分叉比较的端点或共同祖先不一致，请重新预览。')
+      side.value = view.reverse && previousSide ? previousSide : defaultSide.value
       preview.value = { ...view, expected: repo.writeToken, revision }
-      hasMore.value = total.value > 0
-      if (!hasMore.value) net.value = []
-      else await Promise.all([more(), listFiles()])
+      // 分叉已确定只读，后续查询由各自的加载状态管理，切换后旧请求不再负责解除预检状态。
+      if (diverged.value) readingSnapshot = checking.value = false
+      await loadRange()
     } catch (error) {
       if (request === sequence) problem.value = messageOf(error)
     } finally {
@@ -418,6 +479,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   return {
     opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem,
+    diverged, side, comparison, switchSide,
     commits, hasMore, paging, pageError, net, files, listing, listError, commit, canAdvance, canPush, canPublish, canConfirm, inspect, more, listFiles, showFile,
     pushBlock, cancelling, cancelProblem, cancelPush, review, back, confirm, close, reset,
   }

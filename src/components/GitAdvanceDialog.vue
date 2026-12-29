@@ -12,20 +12,25 @@ const props = defineProps<{ state: ReturnType<typeof useGitAdvance>; busy: boole
 const emit = defineEmits<{ restoreFocus: [] }>()
 const {
   opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
+  diverged, side: selectedSide, comparison, switchSide,
   net, files, listing, listError, commit, canConfirm, inspect, more, listFiles, showFile, review, back, confirm, close,
   pushBlock, cancelling, cancelProblem, cancelPush,
 } = props.state
 const { selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
   clearCommit, clearFile, selectCommit } = commit
 
-/** 三种预览沿用同一比较视图。标题和读屏提示精确说明正在查看哪一侧的历史。 */
+/** 标题保留打开时的入口名称，分叉的浏览侧由独立的选择器说明。 */
 const title = computed(() => outgoing.value ? action.value + '预览' : '上游预览')
 /** 二次确认直接命名即将执行的操作，便于键盘和读屏用户辨认。 */
 const confirmTitle = computed(() => '确认' + action.value)
 /** 预览和确认都明确说明联网后的限制，不能依据本地记录断言远端不存在该分支。 */
 const publishPolicy = '只新建同名分支，远端若已存在将拒绝，成功后设置上游。'
-/** 本地领先与上游领先使用不同的列表标签，实际比较范围始终取原生端的 base 与 target。 */
-const side = computed(() => outgoing.value ? '本地' : '上游')
+/** 标题、文件和补丁一起跟随浏览侧，写入方向只看原始预检。 */
+const side = computed(() => selectedSide.value === 'local' ? '本地' : '上游')
+/** 方向键切到左侧时聚焦本地按钮，原生按钮同时保留 Tab、空格和回车操作。 */
+const localSide = ref<HTMLButtonElement>()
+/** 右侧按钮与上游历史对应，切换后仍可继续使用方向键。 */
+const upstreamSide = ref<HTMLButtonElement>()
 /** 推送时准备交付的本地 HEAD 是比较终点，不能显示成本机记录的上游提交。 */
 const localOid = computed(() => outgoing.value ? preview.value?.comparison.target : preview.value?.comparison.head)
 /** 预览只反映最近一次获取后的本机记录，不向用户暗示已联网核对。 */
@@ -38,10 +43,11 @@ const limit = ref(batch)
 const fileProblem = computed(() => selected.value ? detailError.value : listError.value)
 const readingFiles = computed(() => selected.value ? detailLoading.value : listing.value)
 /** 首次发布以空树比较最终文件，单次提交继续显示实际所选父提交。 */
-const base = computed(() => selected.value ? parent.value : publishing.value ? null : preview.value?.comparison.base)
-const target = computed(() => selected.value?.oid ?? preview.value?.comparison.target)
+const base = computed(() => selected.value ? parent.value : publishing.value ? null : comparison.value?.base)
+/** 选中单次提交只改变文件区的比较终点，顶栏始终展示预检时的完整端点。 */
+const target = computed(() => selected.value?.oid ?? comparison.value?.target)
 /** 默认展示全量比较。无法唯一确定共同祖先时只能按提交阅读。 */
-const unavailable = computed(() => !selected.value && !preview.value?.comparison.base)
+const unavailable = computed(() => !selected.value && !comparison.value?.base)
 /** 预览先聚焦关闭按钮，避免打开面板时连续回车触发操作。 */
 const dismiss = ref<HTMLButtonElement>()
 /** 进入确认时先聚焦安全的返回操作。 */
@@ -63,6 +69,15 @@ const names: Record<string, string> = { A: '新增', M: '修改', D: '删除', R
 /** 重命名原路径和目标路径一起展示，长名称可悬停查看。 */
 function pathLabel(change: HistoryFile) {
   return change.originalPath ? change.originalPath + ' → ' + change.path : change.path
+}
+
+/** 方向键移动焦点并直接切换，切换时只读固定快照，不重新获取或预检。 */
+function focusSide(next: 'local' | 'upstream') {
+  /** 按钮会在工作树刷新或弹窗关闭时卸载，旧事件不得再触发查询。 */
+  const button = next === 'local' ? localSide.value : upstreamSide.value
+  if (!button || button.disabled) return
+  button.focus()
+  void switchSide(next)
 }
 
 /** 按原比较方式重试清单，不改动实际分支，也不自动进入确认。 */
@@ -92,16 +107,17 @@ watch([confirming, applying, cancelling, problem], focusPanel)
 
 <template>
   <Dialog :open="opened" @update:open="!$event && close()">
-    <DialogContent class="advance-dialog" :class="{ compact: confirming || !total, 'push-dialog': outgoing, 'publish-dialog': publishing }"
+    <DialogContent class="advance-dialog"
+      :class="{ compact: confirming || !total, 'push-dialog': outgoing, 'publish-dialog': publishing, 'fork-dialog': diverged }"
       :show-close-button="false" @escape-key-down="escape"
       @open-auto-focus.prevent="applying ? focusPanel() : nextTick(() => dismiss?.focus())"
       @close-auto-focus.prevent="emit('restoreFocus')"
       @interact-outside="(applying || confirming) && $event.preventDefault()">
       <header class="advance-header">
-        <Upload v-if="outgoing" class="ic" />
+        <Upload v-if="outgoing && !diverged" class="ic" />
         <GitCompare v-else class="ic" />
         <DialogTitle class="title">{{ confirming ? confirmTitle : title }}</DialogTitle>
-        <span class="tag outline">本地记录</span>
+        <span class="tag outline">{{ diverged ? '分叉 · 只读' : '本地记录' }}</span>
         <button v-if="!confirming" type="button" class="btn ghost xs refresh" :disabled="checking || busy" @click="inspect(true)">
           <RefreshCw class="ic ic-xs" :class="{ 'animate-spin': checking }" />重新预览
         </button>
@@ -110,7 +126,8 @@ watch([confirming, applying, cancelling, problem], focusPanel)
         </button>
       </header>
       <DialogDescription class="sr-only">
-        {{ publishing ? '核对本分支的可达历史和最终文件。确认发布后才会连接远端。'
+        {{ diverged ? '分支已分叉。可分别查看本地和上游的独有提交，仅使用本机记录。'
+          : publishing ? '核对本分支的可达历史和最终文件。确认发布后才会连接远端。'
           : outgoing ? '核对本地独有的提交和文件变化。确认推送后才会连接远端。' : '查看本地已有的上游提交和文件变化。只有再次确认才会更新分支和工作树。' }}
       </DialogDescription>
 
@@ -157,7 +174,33 @@ watch([confirming, applying, cancelling, problem], focusPanel)
         </footer>
       </template>
       <template v-else>
-        <div class="ends">
+        <template v-if="diverged">
+          <dl class="ends fork-ends" aria-label="分叉比较端点">
+            <dt>本地 HEAD</dt>
+            <dd><code dir="ltr">{{ localOid }}</code><bdi class="mono" :title="preview.branch">{{ preview.branch }}</bdi></dd>
+            <dt>上游</dt>
+            <dd><code dir="ltr">{{ upstreamOid }}</code><bdi class="mono" :title="preview.upstream">{{ preview.upstream }}</bdi></dd>
+            <dt>共同祖先</dt>
+            <dd><code v-if="preview.comparison.base" dir="ltr">{{ preview.comparison.base }}</code>
+              <span v-else>无法确定唯一的共同祖先，两侧仅可按提交查看。</span></dd>
+          </dl>
+          <div class="fork-controls">
+            <div v-if="preview.reverse" class="seg comparison-sides" role="group" aria-label="选择独有历史"
+              @keydown.left.prevent="focusSide('local')" @keydown.right.prevent="focusSide('upstream')">
+              <button ref="localSide" class="side-local" type="button" :class="{ active: selectedSide === 'local' }"
+                :aria-pressed="selectedSide === 'local'" :disabled="busy" @click="switchSide('local')">
+                本地独有 <span class="tab-num">{{ preview.ahead }}</span>
+              </button>
+              <button ref="upstreamSide" class="side-upstream" type="button" :class="{ active: selectedSide === 'upstream' }"
+                :aria-pressed="selectedSide === 'upstream'" :disabled="busy" @click="switchSide('upstream')">
+                上游独有 <span class="tab-num">{{ preview.behind }}</span>
+              </button>
+            </div>
+            <span v-else>当前仅可查看{{ side }}独有的历史。</span>
+            <span>只读本机记录，不预测冲突，也不会修改分支。</span>
+          </div>
+        </template>
+        <div v-else class="ends">
           <span>当前</span>
           <bdi class="mono" :title="preview.branch">{{ preview.branch }}</bdi>
           <code v-if="!publishing" :title="localOid">{{ localOid?.slice(0, 8) }}</code>
@@ -168,7 +211,7 @@ watch([confirming, applying, cancelling, problem], focusPanel)
           <span v-if="publishing" class="counts tab-num">可达 {{ total }} 个提交</span>
           <span v-else class="counts tab-num">领先 {{ preview.ahead }} · 落后 {{ preview.behind }}</span>
         </div>
-        <section v-if="pushPreview" class="push-target" :aria-label="action + '目标'">
+        <section v-if="pushPreview && !diverged" class="push-target" :aria-label="action + '目标'">
           <p>{{ action }}至 <bdi class="mono">{{ pushPreview.remote }}</bdi> · <bdi>{{ pushPreview.endpoint }}</bdi> ·
             <bdi class="mono">{{ pushPreview.destination }}</bdi></p>
           <p v-if="publishing" class="local-target">
@@ -178,9 +221,9 @@ watch([confirming, applying, cancelling, problem], focusPanel)
           <p v-if="publishing">{{ publishPolicy }}</p>
           <p role="status">{{ pushSummary }}</p>
         </section>
-        <div v-if="total" class="comparison">
+        <div v-if="total" :key="selectedSide" class="comparison">
           <section class="commits" :aria-label="publishing ? '本地可达提交' : side + '独有提交'">
-            <button class="summary" :aria-pressed="!selected" type="button" @click="clearCommit">
+            <button v-if="comparison?.base" class="summary" :aria-pressed="!selected" type="button" @click="clearCommit">
               <GitCompare class="ic ic-sm" />{{ publishing ? '最终文件' : '全部变化' }}
               <span v-if="net" class="tab-num">{{ net.length }} 个文件</span>
             </button>
@@ -201,7 +244,7 @@ watch([confirming, applying, cancelling, problem], focusPanel)
           </section>
           <section class="changes" :aria-label="side + '文件变化'">
             <div class="range">
-              <strong>{{ selected ? '本次提交' : publishing ? '最终文件' : preview.ahead && preview.behind ? '从共同祖先比较' : '全部文件变化' }}</strong>
+              <strong>{{ selected ? '本次提交' : unavailable ? '按提交查看' : publishing ? '最终文件' : diverged ? '从共同祖先比较' : '全部文件变化' }}</strong>
               <code v-if="!unavailable" :title="(base || '空树') + ' → ' + target">
                 {{ base?.slice(0, 8) || '空树' }} → {{ target?.slice(0, 8) }}
               </code>
@@ -216,7 +259,8 @@ watch([confirming, applying, cancelling, problem], focusPanel)
             <div v-else-if="fileProblem" class="notice error" role="alert">
               {{ fileProblem }} <button class="btn xs" type="button" @click="retryFiles">重新读取</button>
             </div>
-            <p v-else-if="!files.length" class="notice" role="status">{{ publishing && !selected ? '本地 HEAD 的文件树为空。' : '两端文件内容一致。' }}</p>
+            <p v-else-if="!files.length" class="notice" role="status">{{ publishing && !selected ? '本地 HEAD 的文件树为空。'
+              : diverged && !selected ? side + '与共同祖先之间没有文件净变化。' : '两端文件内容一致。' }}</p>
             <template v-else>
               <div class="file-list" :class="{ reduced: !!file }" :key="(base ?? '') + target">
                 <button v-for="change in files.slice(0, limit)" :key="change.path" type="button" class="g-file g-file-btn"
@@ -246,12 +290,13 @@ watch([confirming, applying, cancelling, problem], focusPanel)
         </div>
         <footer>
           <span v-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
+          <span v-else-if="diverged" class="warning" role="status">双方已分叉，只能查看历史和文件变化。</span>
           <span v-else-if="listError || pageError || (outgoing && (detailError || diffError))" class="warning">请先重新读取完整的{{ title }}。</span>
           <span v-else-if="publishing">仅查看本机记录，确认发布后才会连接远端。</span>
           <span v-else-if="outgoing">仅比较本机记录，远端可能已有新提交。</span>
           <span v-else>仅比较本机记录。确认后将快进整个分支。</span>
           <button class="btn" type="button" @click="close">关闭</button>
-          <button v-if="outgoing || preview.token" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
+          <button v-if="!diverged && (outgoing || preview.token)" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
             <Upload v-if="outgoing" class="ic ic-sm" />
             <FastForward v-else class="ic ic-sm" />{{ action }}当前分支…
           </button>
@@ -279,6 +324,16 @@ watch([confirming, applying, cancelling, problem], focusPanel)
 .ends bdi { color: var(--ink); font-weight: 600; max-width: 26%; }
 .ends code, .range code { font-size: 11.6px; color: var(--ink-2); }
 .counts { margin-left: auto; white-space: nowrap; }
+/* 三个完整标识始终可选中复制，切到单次提交或改选父提交也不会替换这里的端点。 */
+.fork-ends { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 14px; margin: 0; padding-block: 8px 5px; }
+.fork-ends dd { display: grid; grid-template-columns: minmax(0, max-content) minmax(78px, 1fr); align-items: baseline; gap: 12px; min-width: 0; margin: 0; }
+.fork-ends code { overflow-wrap: anywhere; color: var(--ink); user-select: all; }
+.fork-ends bdi { min-width: 0; max-width: none; color: var(--ink-2); }
+.fork-controls { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 5px 12px; padding: 3px 14px 8px; color: var(--ink-2); }
+.comparison-sides button { height: 25px; padding-inline: 10px; gap: 6px; font-size: 12px; }
+.comparison-sides button.active { box-shadow: inset 0 -2px var(--accent), var(--shadow-xs); }
+.comparison-sides button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.comparison-sides .tab-num { font-size: 11px; }
 .push-target { flex: none; max-height: 6lh; overflow: auto; padding: 0 15px 9px; user-select: text; overflow-wrap: anywhere; }
 .push-target p { margin: 0; }
 .push-target p + p { color: var(--ink-2); margin-top: 2px; }
@@ -333,6 +388,14 @@ footer button { flex: none; }
   .comparison { min-height: 270px; }
 }
 @media (max-width: 640px) {
+  /* 小窗双栏改为上下排列后，优先用剩余高度保留可见的补丁与关闭入口。 */
+  :global(.advance-dialog.fork-dialog[data-slot="dialog-content"]) { height: min(804px, calc(100vh - 32px)); }
+  .fork-ends { gap: 4px 8px; align-items: start; padding-inline: 12px; }
+  .fork-ends dd { display: flex; flex-direction: column-reverse; gap: 0; }
+  .fork-ends bdi { max-width: 100%; }
+  .fork-controls { padding-inline: 12px; }
+  .comparison-sides { width: 100%; }
+  .comparison-sides button { flex: 1; justify-content: center; height: 28px; }
   .comparison { grid-template-columns: minmax(0, 1fr); grid-template-rows: 36% minmax(0, 1fr); min-height: 400px; }
   .commits { border: 0; border-bottom: 1px solid var(--line); }
   .commits h3 { margin-top: 4px; }
@@ -343,6 +406,7 @@ footer button { flex: none; }
 @media (max-width: 420px) {
   .advance-header .tag, .kind { display: none; }
   .advance-header .title { margin-right: auto; }
+  .fork-ends code { font-size: 11px; }
   .confirm-scope { padding: 12px; gap: 10px; }
   .confirm-scope dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
   .confirm-scope dt:not(:first-child) { margin-top: 5px; }

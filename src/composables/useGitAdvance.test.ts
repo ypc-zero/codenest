@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
 import { isTauri } from '@tauri-apps/api/core'
 import type { GitRepository } from '@/lib/git'
-import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile } from '@/lib/gitHistory'
+import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile, type HistoryPage } from '@/lib/gitHistory'
 import {
   previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
 } from '@/lib/gitAdvance'
@@ -79,6 +79,28 @@ function deferred<T>() {
   /** 交给被测控制器等待的同一轮请求。 */
   const promise = new Promise<T>((resolve, reject) => { finish = resolve; refuse = reject })
   return { promise, finish, refuse }
+}
+
+/** 预检仅发一次，两个入口返回同一对镜像范围。刻意保留异常写入令牌，检验分叉本身能否阻止写入。 */
+function mockDivergence(base: string | null = '3'.repeat(40)) {
+  /** 本地独有两条提交，第一页是一个可切换父节点的合并。 */
+  const local = { ...outgoing.comparison, base }
+  /** 上游仅有一条提交，排除项与本地端点正好相反。 */
+  const upstream = { head: local.target, target: local.head, base, version: '上游只读范围' }
+  /** 与本地使用同一文件名，测试不得按路径复用另一侧的差异。 */
+  const upstreamTip = { ...tip, oid: upstreamOid, subject: '上游单次变更' }
+  /** 快进入口只返回上游关系，不必知道远端地址或推送配置。 */
+  const advance = { ...preview, ahead: 2, behind: 1, comparison: upstream, reverse: local }
+  /** 同一张提交图从推送入口打开时默认本地，仍然不允许确认。 */
+  const push = { ...outgoing, ahead: 2, behind: 1, comparison: local, reverse: upstream }
+  vi.mocked(previewGitAdvance).mockResolvedValue(advance)
+  vi.mocked(previewGitPush).mockResolvedValue(push)
+  vi.mocked(loadIncomingPage).mockImplementation(async (_, comparison, offset) => {
+    if (comparison === upstream) return { commits: [upstreamTip], hasMore: false }
+    if (comparison !== local) throw new Error('使用了未签发的比较范围')
+    return { commits: [offset ? older : localTip], hasMore: !offset }
+  })
+  return { local, upstream, upstreamTip, advance, push }
 }
 
 describe('上游与推送预览和确认', () => {
@@ -269,6 +291,202 @@ describe('上游与推送预览和确认', () => {
     expect(state.pushPreview.value).toBeNull()
     expect(state.canAdvance.value).toBe(true)
     expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each(['advance', 'push'] as const)('分叉从 %s 打开后原地换侧，锁定两份只读范围和各自的分页总数', async mode => {
+    /** 保留所有写入的调用记录，验证交替浏览不能进入原预检的确认流程。 */
+    const { state, fastForward, pushCurrent, publishBranch, dispose } = setup()
+    /** 直接核对对象身份，避免在前端翻转对象后误用原方向的版本。 */
+    const { local, upstream, upstreamTip } = mockDivergence()
+    await state.inspect(false, mode)
+    expect(state.side.value).toBe(mode === 'advance' ? 'upstream' : 'local')
+    expect(state.comparison.value).toBe(mode === 'advance' ? upstream : local)
+    expect(state.total.value).toBe(mode === 'advance' ? 1 : 2)
+    await state.switchSide('local')
+    expect(state.comparison.value).toBe(local)
+    expect(state.commits.value).toEqual([localTip])
+    expect(state.total.value).toBe(2)
+    await state.more()
+    expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', local, 1, 60)
+    expect(state.commits.value).toEqual([localTip, older])
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenLastCalledWith('甲', local, file)
+    await state.commit.selectCommit(localTip, '二')
+    await state.showFile(file)
+    expect(loadCommitDiff).toHaveBeenLastCalledWith('甲', localTip.oid, '二', file)
+    await state.switchSide('local')
+    expect(state.commit.parent.value).toBe('二')
+    await state.switchSide('upstream')
+    expect(state.commit.selected.value).toBeNull()
+    expect(state.commit.diff.value).toBeNull()
+    expect(state.comparison.value).toBe(upstream)
+    expect(state.commits.value).toEqual([upstreamTip])
+    expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', upstream, 0, 60)
+    expect(loadIncomingFiles).toHaveBeenLastCalledWith('甲', upstream)
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenLastCalledWith('甲', upstream, file)
+    expect(previewGitPush).toHaveBeenCalledTimes(mode === 'push' ? 1 : 0)
+    expect(previewGitAdvance).toHaveBeenCalledTimes(mode === 'advance' ? 1 : 0)
+    expect(state.outgoing.value).toBe(mode === 'push')
+    state.review()
+    expect(state.confirming.value).toBe(false)
+    await state.confirm()
+    expect(fastForward).not.toHaveBeenCalled()
+    expect(pushCurrent).not.toHaveBeenCalled()
+    expect(publishBranch).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('首次分页仍在等待时切到本地再切回，旧清单、翻页失败和提交详情均不能解除新一轮加载', async () => {
+    /** 两次上游查询使用相同版本，必须靠每次换侧的序号识别迟到结果。 */
+    const { state, dispose } = setup()
+    /** 返回同一个预览对象，模拟两侧各自的原生分页请求。 */
+    const { upstreamTip } = mockDivergence()
+    /** 初次上游页与文件清单同时挂起，第二次上游读取也分别挂起。 */
+    const oldPage = deferred<HistoryPage>()
+    /** 上游第一次进入时发出的净变化查询。 */
+    const oldFiles = deferred<HistoryFile[]>()
+    /** 中途切入本地后发出的下一页。 */
+    const more = deferred<HistoryPage>()
+    /** 合并提交第二个父节点的详情。 */
+    const detail = deferred<Awaited<ReturnType<typeof loadCommitDetail>>>()
+    /** 回到上游时新发出的首页。 */
+    const freshPage = deferred<HistoryPage>()
+    /** 回到上游时新发出的文件清单。 */
+    const freshFiles = deferred<HistoryFile[]>()
+    vi.mocked(loadIncomingPage).mockReturnValueOnce(oldPage.promise)
+    vi.mocked(loadIncomingFiles).mockReturnValueOnce(oldFiles.promise)
+    /** 弹窗拿到端点后立即可切换，无需等待上游的第一次查询。 */
+    const first = state.inspect()
+    await nextTick()
+    expect(state.paging.value && state.listing.value).toBe(true)
+    await state.switchSide('local')
+    vi.mocked(loadIncomingPage).mockReturnValueOnce(more.promise).mockReturnValueOnce(freshPage.promise)
+    vi.mocked(loadIncomingFiles).mockReturnValueOnce(freshFiles.promise)
+    vi.mocked(loadCommitDetail).mockReturnValueOnce(detail.promise)
+    /** 正在追加本地第二页和查看详情时，再切回上游。 */
+    const pendingPage = state.more()
+    /** 在途提交详情与分页完成顺序相互独立。 */
+    const pendingDetail = state.commit.selectCommit(localTip, '二')
+    /** 最新的一轮必须独自持有加载状态。 */
+    const latest = state.switchSide('upstream')
+    oldPage.finish({ commits: [{ ...upstreamTip, subject: '过期的第一页' }], hasMore: false })
+    oldFiles.refuse('上次文件查询失败')
+    more.refuse('本地翻页失败')
+    detail.finish({ oid: localTip.oid, parent: '二', parents: localTip.parents, message: '迟到详情', files: [file] })
+    await Promise.all([first, pendingPage, pendingDetail])
+    expect(state.paging.value && state.listing.value).toBe(true)
+    expect(state.pageError.value || state.listError.value || state.problem.value).toBe('')
+    expect(state.net.value).toBeNull()
+    expect(state.commits.value).toEqual([])
+    expect(state.commit.detail.value).toBeNull()
+    freshPage.finish({ commits: [upstreamTip], hasMore: false })
+    freshFiles.finish([file])
+    await latest
+    expect(state.commits.value).toEqual([upstreamTip])
+    expect(state.files.value).toEqual([file])
+    expect(state.paging.value || state.listing.value || state.checking.value).toBe(false)
+    dispose()
+  })
+
+  it('同路径的整批和单次补丁交错返回，切回上游后不复用文件内容或错误', async () => {
+    /** 同一对象也要重新查询，不能靠文件引用或路径判断补丁是否可复用。 */
+    const { state, dispose } = setup()
+    /** 两次整批查询使用的原生上游快照相同。 */
+    const { upstream } = mockDivergence()
+    /** 第一轮上游整批补丁晚于最新的上游补丁返回。 */
+    const old = deferred<Awaited<ReturnType<typeof loadIncomingDiff>>>()
+    /** 本地合并提交的补丁在切回上游后才报错。 */
+    const single = deferred<Awaited<ReturnType<typeof loadCommitDiff>>>()
+    vi.mocked(loadIncomingDiff).mockReturnValueOnce(old.promise)
+    vi.mocked(loadCommitDiff).mockReturnValueOnce(single.promise)
+    await state.inspect()
+    /** 首次整批请求发出后立即换侧。 */
+    const oldPatch = state.showFile(file)
+    await state.switchSide('local')
+    await state.commit.selectCommit(localTip, '二')
+    /** 与上游文件同名的单次提交补丁。 */
+    const singlePatch = state.showFile(file)
+    await state.switchSide('upstream')
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenCalledTimes(2)
+    expect(loadIncomingDiff).toHaveBeenLastCalledWith('甲', upstream, file)
+    single.refuse('过期补丁错误')
+    old.finish({ kind: 'patch', content: '过期上游补丁' })
+    await Promise.all([oldPatch, singlePatch])
+    expect(state.commit.diffError.value).toBe('')
+    expect(state.commit.diff.value?.content).toBe('整批变化')
+    expect(state.commit.parent.value).toBeNull()
+    dispose()
+  })
+
+  it('无唯一基点的两侧都只查询单次提交，刷新失效后不能再切换旧快照', async () => {
+    /** 模拟窗口重新激活，仓库与索引标识均未改变。 */
+    const { state, revision, dispose } = setup()
+    mockDivergence(null)
+    await state.inspect(false, 'push')
+    for (const side of ['local', 'upstream'] as const) {
+      await state.switchSide(side)
+      await state.listFiles()
+      await state.showFile(file)
+      expect(state.net.value).toBeNull()
+      await state.commit.selectCommit(state.commits.value[0])
+      await state.showFile(file)
+      expect(state.commit.diff.value?.content).toBe('逐次变化')
+    }
+    expect(loadIncomingFiles).not.toHaveBeenCalled()
+    expect(loadIncomingDiff).not.toHaveBeenCalled()
+    expect(loadCommitDiff).toHaveBeenCalledTimes(2)
+    revision.value++
+    await state.switchSide('local')
+    expect(state.preview.value).toBeNull()
+    expect(state.problem.value).toContain('重新预览')
+    expect(loadIncomingPage).toHaveBeenCalledTimes(2)
+    dispose()
+  })
+
+  it('推送入口重读分叉保留上游侧，恢复单向领先后只按新快照展示和确认本地历史', async () => {
+    /** 重新预览由工作台同步后再触发，不能在切换浏览侧时自动调用另一个预检。 */
+    const { state, pushCurrent, fastForward, dispose } = setup()
+    /** 两侧端点和版本由同一个原生响应提供。 */
+    const { upstream } = mockDivergence()
+    await state.inspect(false, 'push')
+    await state.switchSide('upstream')
+    await state.inspect(true)
+    expect(state.comparison.value).toBe(upstream)
+    expect(state.canConfirm.value).toBe(false)
+    vi.mocked(previewGitPush).mockResolvedValueOnce({ ...outgoing, token: '新的单向令牌' })
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [localTip, older], hasMore: false })
+    await state.inspect(true)
+    await state.switchSide('upstream')
+    expect(state.side.value).toBe('local')
+    expect(state.comparison.value).toBe(outgoing.comparison)
+    expect(state.confirming.value).toBe(false)
+    expect(previewGitAdvance).not.toHaveBeenCalled()
+    expect(previewGitPush).toHaveBeenCalledTimes(3)
+    expect(pushCurrent).not.toHaveBeenCalled()
+    state.review()
+    await state.confirm()
+    expect(pushCurrent).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ token: '新的单向令牌' }))
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each(['相同版本', '端点错误', '基点不同', '混入首次发布'] as const)('分叉反向范围出现%s时拒绝混用快照', async reason => {
+    /** 不向任一方向发送拼装或跨预览的范围。 */
+    const { state, dispose } = setup()
+    /** 替换反向数据，预检时应当阻止不一致的端点进入弹窗。 */
+    const { advance, local, upstream } = mockDivergence()
+    /** 其余字段保留原值，每个用例只改变一个属性。 */
+    const invalid = reason === '相同版本' ? { version: upstream.version } : reason === '端点错误' ? { head: local.target }
+      : reason === '基点不同' ? { base: null } : { initial: true }
+    vi.mocked(previewGitAdvance).mockResolvedValueOnce({ ...advance, reverse: { ...local, ...invalid } })
+    await state.inspect()
+    expect(state.problem.value).toContain('分叉比较')
+    expect(state.canConfirm.value).toBe(false)
+    expect(loadIncomingPage).not.toHaveBeenCalled()
+    expect(loadIncomingFiles).not.toHaveBeenCalled()
     dispose()
   })
 

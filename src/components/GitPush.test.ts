@@ -7,6 +7,7 @@ import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import type { GitRepository } from '@/lib/git'
+import type { IncomingComparison } from '@/lib/gitAdvance'
 import type { PushPreview } from '@/lib/gitPush'
 import type { GitTracking } from '@/lib/gitRemote'
 import GitAdvanceDialog from './GitAdvanceDialog.vue'
@@ -526,6 +527,114 @@ describe('工作台推送、首次发布与跟踪读回', () => {
     menu.tracking.value = { ...tracking, upstream: '本地上游', upstreamRemote: '.' }
     expect(await panel()).toContain('没有可推送的远端目标')
     expect(await panel()).not.toContain('预览推送')
+  })
+
+  it.each([
+    ['advance', '远端上游'], ['push', '远端上游'], ['advance', '本地上游'],
+  ] as const)('分叉从 %s 预览进入，%s 的两侧共用可核对的完整端点且不出现写入口', async (mode, source) => {
+    /** 无远端的本地跟踪分支只开放上游预览，仍然能够查看本地独有提交。 */
+    const localOnly = source === '本地上游'
+    /** 两侧与基点均为完整 SHA-256，第二个父节点与三者都不同。 */
+    const local = { ...preview.comparison, base: 'c'.repeat(64) }
+    /** 原生预检交换端点并单独签发上游范围，切换时不触发另一个预检。 */
+    const upstream = { head: local.target, target: local.head, base: local.base, version: '上游范围' }
+    /** 单次提交的比较基准不能替换弹窗上方的分叉基点。 */
+    const second = 'd'.repeat(64)
+    /** 按侧返回不同的文件和提交标题，错误复用同一路径时也会被调用参数断言捕获。 */
+    const nameOf = (range: IncomingComparison) => range.target === local.target ? '本地' : '上游'
+    /** 入口与浏览方向相互独立，模拟进入预览前的本机跟踪关系。 */
+    const relation = { ...tracking, behind: 1, ...(localOnly ? { upstream: 'integration', upstreamRemote: '.', remotes: [] } : {}) }
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_tracking') return relation
+      if (name === 'git_advance_preview' || name === 'git_push_preview') {
+        /** 故意携带令牌，界面仍应从分叉计数得出只读结论。 */
+        const fromPush = name === 'git_push_preview'
+        return { ...(fromPush ? preview : {}), ...relation, token: '无效令牌', blockedReason: null,
+          comparison: fromPush ? local : upstream, reverse: fromPush ? upstream : local }
+      }
+      /** 仅整批查询携带比较范围。 */
+      const range = fields.comparison as IncomingComparison
+      if (name === 'git_incoming_page') return { hasMore: false, commits: [
+        { oid: range.target, author: '甲', subject: nameOf(range) + '独有改动', parents: [local.base, second], date: '' },
+      ] }
+      if (name === 'git_incoming_files') return [{ path: nameOf(range) + '文件.txt', originalPath: '旧名.txt', status: 'R' }]
+      if (name === 'git_commit_detail') return { ...fields, message: '选中第二个父提交', parents: [local.base, second], files: [] }
+      return respond(name, fields)
+    })
+    /** 菜单与弹窗共用真实工作台控制器，只有 IPC 被替换。 */
+    const { menu, dialog } = await mount('分叉')
+    menu.open()
+    await settle()
+    /** 没有远端时也应有可点击的上游入口，推送仍由真正的远端映射决定。 */
+    const panel = await renderToString(h(GitRemoteMenu, { state: menu, repository: repo, active: true, busy: false, canLink: false }))
+    expect(panel).toContain('预览上游')
+    expect(panel).not.toMatch(/compare-upstream"[^>]*disabled/)
+    expect(panel.includes('预览推送')).toBe(!localOnly)
+    expect(panel.includes('确认获取')).toBe(!localOnly)
+    menu.close()
+    ipc.mockClear()
+    await dialog.inspect(false, mode)
+    /** 每次重新渲染真实模板，核对所选方向、完整端点和禁写状态。 */
+    const render = () => renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+    expect(await render()).toContain(mode === 'push' ? '本地独有改动' : '上游独有改动')
+    for (const side of ['local', 'upstream'] as const) {
+      await dialog.switchSide(side)
+      /** 对照后端预检给出的真实方向，不能沿用另一个入口的数据。 */
+      const range = side === 'local' ? local : upstream
+      /** 选中侧与文件列表必须同步，未选方向的提交不可混入。 */
+      const summary = await render()
+      expect(summary).toContain('选择独有历史')
+      expect(summary).toMatch(new RegExp('side-' + side + '[^>]*aria-pressed="true"'))
+      expect(summary).toContain(nameOf(range) + '独有提交')
+      expect(summary).toContain('旧名.txt → ' + nameOf(range) + '文件.txt')
+      expect(summary).not.toContain(side === 'local' ? '上游独有改动' : '本地独有改动')
+      await dialog.commit.selectCommit(dialog.commits.value[0], second)
+      /** 第二个父节点只影响文件区，分叉的三个完整标识仍须在页面正文中可见。 */
+      const detail = await render()
+      for (const oid of [local.head, local.target, local.base]) expect(detail).toContain('>' + oid + '</code>')
+      expect(detail).toContain('选中第二个父提交')
+      expect(detail).toContain(second + ' → ' + range.target)
+      expect(detail).toContain('不预测冲突')
+      expect(detail).not.toMatch(/快进当前分支|推送当前分支|确认推送|确认快进|确认后将|请先整合|无效令牌/)
+      dialog.review()
+      await dialog.confirm()
+    }
+    expect(ipc.mock.calls.filter(([name]) => name.endsWith('_preview'))).toHaveLength(1)
+    expect(ipc.mock.calls.every(([name]) => ['git_' + mode + '_preview', 'git_incoming_page', 'git_incoming_files', 'git_commit_detail'].includes(name))).toBe(true)
+  })
+
+  it('分叉没有唯一共同祖先时两侧都不展示整批比较，读单次提交时仍能看到两个端点', async () => {
+    /** 上游与本地范围共享无法确定的基点，独有历史分别只有一条。 */
+    const local = { ...preview.comparison, base: null }
+    /** 只换端点与只读版本，不能自行选择某个父节点充当共同祖先。 */
+    const upstream = { head: local.target, target: local.head, base: null, version: '另一侧' }
+    /** 两侧沿用同一个只读预检，不能另外发起整树查询。 */
+    const { dialog } = await mount('无唯一基点')
+    ipc.mockClear()
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_push_preview') return { ...preview, behind: 1, comparison: local, reverse: upstream, token: null }
+      if (name === 'git_incoming_page') return { commits: [
+        { oid: (fields.comparison as IncomingComparison).target, subject: '独有根提交', parents: [], date: '', author: '甲' },
+      ], hasMore: false }
+      if (name === 'git_commit_detail') return { ...fields, message: '根提交说明', parents: [],
+        files: [{ path: '首次新增.txt', originalPath: null, status: 'A' }] }
+      throw new Error('不应调用 ' + name)
+    })
+    await dialog.inspect(false, 'push')
+    for (const side of ['local', 'upstream'] as const) {
+      await dialog.switchSide(side)
+      /** 未选提交时仅显示逐条浏览指引，不暗示整批文件为零。 */
+      const summary = await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+      expect(summary).toContain('没有唯一的共同祖先')
+      expect(summary).not.toMatch(/全部变化|从共同祖先比较|两端文件内容一致|推送当前分支/)
+      await dialog.commit.selectCommit(dialog.commits.value[0])
+      /** 无父提交的根节点可对空树比较，分叉本身仍没有唯一基点。 */
+      const detail = await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+      for (const text of ['无法确定唯一的共同祖先', local.head, local.target, '空树 →', '首次新增.txt']) expect(detail).toContain(text)
+    }
+    expect(ipc.mock.calls.map(([name]) => name)).toEqual([
+      'git_push_preview', 'git_incoming_page', 'git_commit_detail', 'git_incoming_page', 'git_commit_detail',
+    ])
   })
 
   it('从推送切回上游时恢复原来的提交标签、文件区和快进确认入口', async () => {

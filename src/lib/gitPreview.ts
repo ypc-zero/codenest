@@ -10,6 +10,13 @@ import type { FetchPreview, GitTracking } from './gitRemote'
 const setup = typeof window !== 'undefined' ? new URLSearchParams(window.location.search).get('setup') : null
 /** 发布演示保留多个候选，便于检查手选目标与获取目标互不影响。 */
 const publishSample = setup === 'publish' || setup === 'noUpstream'
+/** 默认分叉演示的本地独有提交数，单向落后和同步时为零。 */
+const localCount = setup === 'advance' || setup === 'sync' ? 0 : 2
+/** 默认分叉演示的上游独有提交数，单向领先和同步时为零。 */
+const upstreamCount = setup === 'push' || setup === 'sync' ? 0 : 3
+/** 有效跟踪且双方各有独有提交时，为比较窗口提供同一张提交图上的完整端点。 */
+const divergedSample = !!(localCount && upstreamCount) && !publishSample
+  && !['unborn', 'empty', 'detached', 'gone', 'noRemote'].includes(setup ?? '')
 
 /** 同一路径跨层展示，供核对「部分暂存」与层级标签。 */
 export const repository: GitRepository = {
@@ -42,14 +49,16 @@ export function previewRepository(): GitRepository {
 /** 仅模拟已经保存在本机的跟踪引用。分叉与缺失引用使用不同的演示状态。 */
 export function previewTracking(): GitTracking {
   const { root, branch, headState } = previewRepository()
+  /** 纯本地上游没有获取或推送目标，仍可从上游预览查看两侧。 */
+  const local = setup === 'localUpstream'
   const state = headState !== 'branch' ? headState : setup === 'gone' ? 'gone'
     : setup === 'noRemote' || publishSample ? 'none' : 'tracking'
   const tracked = state === 'tracking' || state === 'gone'
   return {
-    root, branch, headState, state, remotes: setup === 'noRemote' ? [] : ['origin', 'backup'],
-    upstream: tracked ? 'origin/main' : null, upstreamRemote: tracked ? 'origin' : null,
-    ahead: state === 'tracking' ? (setup === 'advance' || setup === 'sync' ? 0 : 2) : null,
-    behind: state === 'tracking' ? (setup === 'push' || setup === 'sync' ? 0 : 3) : null,
+    root, branch, headState, state, remotes: setup === 'noRemote' || local ? [] : ['origin', 'backup'],
+    upstream: local ? 'integration' : tracked ? 'origin/main' : null, upstreamRemote: local ? '.' : tracked ? 'origin' : null,
+    ahead: state === 'tracking' ? localCount : null,
+    behind: state === 'tracking' ? upstreamCount : null,
   }
 }
 
@@ -71,12 +80,23 @@ export function previewIdentity(): GitIdentity {
   }
 }
 
-/** 首次发布需要完整本地提交标识，其他演示沿用原有短标识以保持引用关系不变。 */
-const mergeOid = publishSample ? 'e897056124bac8d4cf3c043cbd91fc776fb4b87f' : 'e8970561'
+/** 分叉和首次发布展示完整标识，其他已有演示沿用原有短标识。 */
+function sampleOid(oid: string) {
+  return publishSample || divergedSample ? oid : oid.slice(0, 8)
+}
+
+/** 本地的合并提交，也是分叉预览的本地端点。 */
+const mergeOid = sampleOid('e897056124bac8d4cf3c043cbd91fc776fb4b87f')
 /** 主题调整提交同时也是合并节点的第二个父提交。 */
-const themeOid = publishSample ? 'a303ae4b9f9aaec3763e70dd76ec2b71ac75fe71' : 'a303ae4b'
-/** 首次发布的最后一条历史为根提交，在空树上添加样式文件。 */
-const rootOid = publishSample ? '8646e0ceaebc65e5d8313b8fa9f5c8594ca79c93' : '8646e0ce'
+const themeOid = sampleOid('a303ae4b9f9aaec3763e70dd76ec2b71ac75fe71')
+/** 分叉的唯一共同祖先，也是首次发布时的根提交。 */
+const rootOid = sampleOid('8646e0ceaebc65e5d8313b8fa9f5c8594ca79c93')
+/** 上游调整行高后的固定端点。 */
+const upstreamOid = sampleOid('de1d335b0133d6a912c77ec16051a888a932bf60')
+/** 上游改名提交，保留中文原路径和目标路径。 */
+const guideOid = sampleOid('8697f832ab5c39a39ca333686384e7df2a6336df')
+/** 上游最早的独有提交，分叉时父提交恰为共同祖先。 */
+const shortcutOid = sampleOid('5cc7f5914991475d85caf6543ad3b07eb98a375e')
 
 /** 合并节点可切换父提交，并展示各自不同的补丁。 */
 export const commits: HistoryCommit[] = [
@@ -87,9 +107,9 @@ export const commits: HistoryCommit[] = [
 
 /** 上游示例与本地历史分开保存，避免浏览历史时把上游独有提交展示在当前分支。 */
 export const incomingCommits: HistoryCommit[] = [
-  { oid: 'de1d335b', parents: ['8697f832'], subject: '调整文件行高', author: '林知', date: '2026-12-29T11:24:00+08:00' },
-  { oid: '8697f832', parents: ['5cc7f591'], subject: '整理工作台使用指南', author: '秦言', date: '2026-12-29T10:45:00+08:00' },
-  { oid: '5cc7f591', parents: [setup === 'advance' ? commits[0].oid : commits[2].oid], subject: '补充快捷键说明', author: '秦言', date: '2026-12-29T09:10:00+08:00' },
+  { oid: upstreamOid, parents: [guideOid], subject: '调整文件行高', author: '林知', date: '2026-12-29T11:24:00+08:00' },
+  { oid: guideOid, parents: [shortcutOid], subject: '整理工作台使用指南', author: '秦言', date: '2026-12-29T10:45:00+08:00' },
+  { oid: shortcutOid, parents: [setup === 'advance' ? mergeOid : rootOid], subject: '补充快捷键说明', author: '秦言', date: '2026-12-29T09:10:00+08:00' },
 ]
 
 /** 演示中的两棵树包含修改、中文重命名与新增三种净变化。 */
@@ -99,15 +119,22 @@ export const incomingFiles: HistoryFile[] = [
   { path: 'docs/快捷键.md', originalPath: null, status: 'A' },
 ]
 
+/** 仅演示数据模拟原生端签发的本地比较，两种预览入口共享相同的版本和基点。 */
+function localComparison(range: IncomingComparison): IncomingComparison {
+  return { head: range.target, target: range.head, base: range.base, version: 'preview-push' }
+}
+
 /** 显式演示场景可切换分叉、单向领先、单向落后和同步，但浏览器永远拿不到写入版本。 */
 export function previewAdvance(): AdvancePreview {
   const { root, branch, upstream, ahead, behind } = previewTracking()
   if (!upstream || ahead === null || behind === null) throw new Error('当前分支没有可比较的上游。')
   /** 仅领先时，上游停在合并前的共同祖先。同步时两端都指向当前提交。 */
-  const base = commits[ahead ? 2 : 0].oid
+  const base = ahead ? rootOid : mergeOid
+  /** 两个方向都取这对完整端点，分叉时支持无需重新预检的原地切换。 */
+  const comparison = { head: mergeOid, target: behind ? upstreamOid : base, base, version: 'preview' }
   return {
     root, branch, upstream, ahead, behind, token: null,
-    comparison: { head: commits[0].oid, target: behind ? incomingCommits[0].oid : base, base, version: 'preview' },
+    comparison, reverse: ahead && behind ? localComparison(comparison) : undefined,
     blockedReason: !behind ? '没有待引入的上游提交。'
       : ahead ? '分支已分叉，无法快进。请在终端核对两侧提交后处理。' : '浏览器演示只读，请在桌面应用中快进。',
   }
@@ -116,10 +143,11 @@ export function previewAdvance(): AdvancePreview {
 /** 使用相同的提交图反向比较。推送始终跟踪 origin，改选 backup 仅影响获取预检。 */
 export function previewPush(): PushPreview {
   /** 沿用上游预览的两个固定端点和共同祖先，演示中也不会重新解析分支名。 */
-  const { comparison, ...view } = previewAdvance()
+  const { comparison, reverse, ...view } = previewAdvance()
+  if (setup === 'localUpstream') throw new Error('上游是本地分支，没有可推送的远端目标。')
   return {
     ...view, remote: 'origin', destination: 'refs/heads/main', endpoint: previewFetch('origin').endpoint,
-    comparison: { head: comparison.target, target: comparison.head, base: comparison.base, version: 'preview-push' },
+    comparison: reverse ?? localComparison(comparison), reverse: reverse ? comparison : undefined,
     blockedReason: '浏览器演示只读，不会连接远端。',
   }
 }
@@ -169,7 +197,7 @@ function addedTheme(height: number): GitDiff {
 /** 逐次提交与整批发布保持一致。根节点为 48，主题调整为 31，两个父提交比较到的最终行高都是 40。 */
 export function committedTheme(oid: string, parent: string | null): GitDiff {
   if (!parent) return addedTheme(48)
-  if (!publishSample) return patch(parent === themeOid)
+  if (!publishSample && !divergedSample) return patch(parent === themeOid)
   return themeChange(parent === themeOid ? 31 : 48, oid === themeOid ? 31 : 40)
 }
 
@@ -177,7 +205,8 @@ export function committedTheme(oid: string, parent: string | null): GitDiff {
 export function incomingDiff(file: HistoryFile): GitDiff {
   if (file.originalPath) return { kind: 'patch', content: 'similarity index 100%\nrename from ' + file.originalPath + '\nrename to ' + file.path }
   if (file.status === 'A') return { kind: 'patch', content: '@@ -0,0 +1,2 @@\n+# 快捷键\n+按 Ctrl + Enter 提交暂存区。\n' }
-  return patch(true)
+  // 分叉的两侧从相同的 48px 开始，分别变为本地的 40px 和上游的 36px。
+  return divergedSample ? themeChange(48, 36) : patch(true)
 }
 /** 模拟主分支与一个远端跟踪分支。 */
 export const refs: HistoryRefs = {
