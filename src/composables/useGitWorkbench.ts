@@ -1,0 +1,189 @@
+import { computed, reactive, ref } from 'vue'
+import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
+
+/** 应用会话内按项目及其当前路径保存提交草稿，避免切换仓库或修正路径后串用说明。 */
+const drafts = reactive(new Map<string, string>())
+/** 离开工作台不会取消已提交的原生写入；重新进入同一项目时等待它结束后再读状态。 */
+const pendingWrites = new Map<string, Promise<void | string | null>>()
+/** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
+const unreadWriteErrors = new Map<string, string>()
+
+/** 区分影响暂存区与产生提交的操作，用于反馈和历史刷新。 */
+type WriteKind = 'stage' | 'unstage' | 'commit'
+
+/** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
+export function useGitWorkbench() {
+  /** 当前项目标识仅用于调用桌面查询；路径交由后端从项目记录解析。 */
+  let projectId = ''
+  /** 仅切换项目、修正路径或离开视图会使当前写入的界面归属失效。 */
+  let contextVersion = 0
+  const contextKey = ref('')
+  /** 每次刷新或离开仓库时使之前的状态请求失效。 */
+  let repositoryRequest = 0
+  /** 选择其他文件、刷新或切仓时使之前的文件查询失效。 */
+  let diffRequest = 0
+  /** 仓库状态和当前改动。只有用户点选条目后才请求该文件的差异。 */
+  const repository = ref<GitRepository | null>(null)
+  const selected = ref<GitChange | null>(null)
+  const diff = ref<GitDiff | null>(null)
+  /** 状态与差异分别保留加载和失败状态，读取文件失败时仍可选择其他文件。 */
+  const repositoryLoading = ref(false)
+  const repositoryError = ref('')
+  const diffLoading = ref(false)
+  const diffError = ref('')
+  /** 写入与读回期间禁用重复提交；失败提示与读回状态分别显示。 */
+  const writing = ref<WriteKind | null>(null)
+  const feedback = ref<{ text: string; error: boolean } | null>(null)
+  /** 提交后或写入被拒后，已访问的历史页应丢弃旧引用快照。 */
+  const historyRevision = ref(0)
+  /** 一个文件同时存在两层改动时，只统计确实展示在已暂存分组里的那一项。 */
+  const stagedCount = computed(() => repository.value?.changes.filter(change => change.layer === 'staged').length ?? 0)
+  const conflicted = computed(() => repository.value?.changes.some(change => change.status === 'U') ?? false)
+  /** 输入只更新当前项目的草稿，本地提交成功后才删除所提交的那份文本。 */
+  const message = computed({
+    get: () => drafts.get(contextKey.value) ?? '',
+    set: (value: string) => {
+      if (value) drafts.set(contextKey.value, value)
+      else drafts.delete(contextKey.value)
+    },
+  })
+
+  /** 重读工作树；文件移层后仅在实际执行了文件操作时跟随同路径的新位置。 */
+  async function reload(previous: GitChange | null, followPath = false) {
+    const request = ++repositoryRequest
+    ++diffRequest
+    repository.value = null
+    repositoryError.value = ''
+    repositoryLoading.value = true
+    selected.value = null
+    diff.value = null
+    diffLoading.value = false
+    diffError.value = ''
+    try {
+      const key = contextKey.value
+      const pending = pendingWrites.get(key)
+      if (pending) {
+        try { await pending } catch { /* 已执行的写入可能失败，仍需读取磁盘现状。 */ }
+        if (request !== repositoryRequest) return
+        historyRevision.value++
+      }
+      const unread = unreadWriteErrors.get(key)
+      if (unread !== undefined) {
+        feedback.value = { text: unread, error: true }
+        unreadWriteErrors.delete(key)
+      }
+      const result = await loadGitRepository(projectId)
+      if (request !== repositoryRequest) return
+      repository.value = result
+      if (previous) {
+        const current = result.changes.find(item => item.path === previous.path && item.layer === previous.layer)
+          ?? (followPath ? result.changes.find(item => item.path === previous.path) : undefined)
+        if (current) void select(current)
+      }
+    } catch (error) {
+      if (request === repositoryRequest) repositoryError.value = String(error)
+    } finally {
+      if (request === repositoryRequest) repositoryLoading.value = false
+    }
+  }
+
+  /** 打开或刷新仓库。切换上下文后，旧项目的异步结果、错误和提交说明不会覆盖新项目。 */
+  async function open(id: string, path = '') {
+    const key = JSON.stringify([id, path])
+    const same = key === contextKey.value
+    if (!same) {
+      contextVersion++
+      projectId = id
+      contextKey.value = key
+      writing.value = null
+    }
+    feedback.value = null
+    await reload(same ? selected.value : null)
+  }
+
+  /** 在当前状态生成的版本上执行一次写入，随后重读磁盘。失败时同样刷新，便于核对外部变化再重试。 */
+  async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: string, change?: GitChange) {
+    const key = contextKey.value
+    if (!repository.value || repositoryLoading.value || writing.value || pendingWrites.has(key)) return
+    const version = contextVersion
+    const submitted = message.value
+    writing.value = kind
+    feedback.value = null
+    const pending = Promise.resolve().then(run)
+    pendingWrites.set(key, pending)
+    let attention = false
+    let result = success
+    try {
+      const warning = await pending
+      // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
+      if (warning) {
+        attention = true
+        result = warning
+      }
+      if (kind === 'commit' && drafts.get(key) === submitted) drafts.delete(key)
+    } catch (error) {
+      attention = true
+      result = String(error)
+    } finally {
+      pendingWrites.delete(key)
+    }
+    if (version !== contextVersion) {
+      if (attention) unreadWriteErrors.set(key, result)
+      return
+    }
+    feedback.value = { text: result, error: attention }
+    if (kind === 'commit' || attention) historyRevision.value++
+    await reload(selected.value, !attention && !!change && selected.value?.path === change.path)
+    if (version === contextVersion) writing.value = null
+  }
+
+  /** 使用界面中的原始层和旧路径处理一个文件，包括暂存的重命名。 */
+  async function toggleStaged(change: GitChange) {
+    const repo = repository.value
+    if (!repo || change.status === 'U' || !repo.changes.includes(change)) return
+    const id = projectId
+    const removing = change.layer === 'staged'
+    await write(removing ? 'unstage' : 'stage', () => setGitStaged(id, change, repo.writeToken),
+      removing ? `已取消暂存：${change.path}` : `已暂存：${change.path}`, change)
+  }
+
+  /** 提交当前整个暂存区。空说明、未解决冲突或没有已暂存改动时不发送桌面命令。 */
+  async function commit() {
+    const repo = repository.value
+    const text = message.value
+    if (!repo || !text.trim() || !stagedCount.value || conflicted.value) return
+    const id = projectId
+    await write('commit', () => commitGitStaged(id, repo.writeToken, text), '已创建本地提交。')
+  }
+
+  /** 读取所选层的文件。先同步选中态，让快速切换文件时立即得到反馈。 */
+  async function select(change: GitChange) {
+    const repo = repository.value
+    if (!repo) return
+    const request = ++diffRequest
+    selected.value = change
+    diff.value = null
+    diffError.value = ''
+    diffLoading.value = true
+    try {
+      const result = await loadGitDiff(projectId, change, change.layer === 'staged' ? repo.writeToken : null)
+      if (request === diffRequest) diff.value = result
+    } catch (error) {
+      if (request === diffRequest) diffError.value = String(error)
+    } finally {
+      if (request === diffRequest) diffLoading.value = false
+    }
+  }
+
+  /** 离开视图时使在途查询失效，避免销毁后触发刷新选中文件的后续查询。 */
+  function dispose() {
+    ++contextVersion
+    ++repositoryRequest
+    ++diffRequest
+  }
+
+  return {
+    repository, repositoryLoading, repositoryError, selected, diff, diffLoading, diffError,
+    writing, feedback, message, stagedCount, conflicted, historyRevision, open, select, toggleStaged, commit, dispose,
+  }
+}

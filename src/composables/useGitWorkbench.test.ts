@@ -1,0 +1,316 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { commitGitStaged, loadGitDiff, loadGitRepository, setGitStaged, type GitChange, type GitDiff, type GitRepository } from '@/lib/git'
+import { useGitWorkbench } from './useGitWorkbench'
+
+// 这里控制桌面命令完成的顺序，复现切仓及连续选择文件时无法靠计时稳定复现的竞态。
+vi.mock('@/lib/git', () => ({ loadGitRepository: vi.fn(), loadGitDiff: vi.fn(), setGitStaged: vi.fn(), commitGitStaged: vi.fn() }))
+
+/** 一份文件同时有暂存和未暂存改动，二者必须通过层和路径一起区分。 */
+const staged: GitChange = { path: 'src/入口.ts', originalPath: null, layer: 'staged', status: 'M' }
+const unstaged: GitChange = { ...staged, layer: 'unstaged' }
+
+/** 构造两个可区分的仓库快照。 */
+function repository(name: string, changes: GitChange[] = [staged, unstaged]): GitRepository {
+  return { root: name, branch: name, headState: 'branch', writeToken: 'snapshot-' + name, changes }
+}
+
+/** 将可控的完成或失败回调暴露给测试，替代不确定的定时等待。 */
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: Error) => void
+  const promise = new Promise<T>((accept, fail) => { resolve = accept; reject = fail })
+  return { promise, resolve, reject }
+}
+
+describe('Git 工作台的异步选择', () => {
+  beforeEach(() => { vi.resetAllMocks() })
+
+  it.each(['成功', '失败'])('快速切仓时忽略旧仓库迟到的%s结果', async outcome => {
+    const slow = deferred<GitRepository>()
+    vi.mocked(loadGitRepository).mockReturnValueOnce(slow.promise).mockResolvedValueOnce(repository('B'))
+    const view = useGitWorkbench()
+    const first = view.open('A')
+    await view.open('B')
+    if (outcome === '成功') slow.resolve(repository('A'))
+    else slow.reject(new Error('A 读取失败'))
+    await first
+
+    expect(view.repository.value?.branch).toBe('B')
+    expect(view.repositoryError.value).toBe('')
+    expect(view.repositoryLoading.value).toBe(false)
+    expect(loadGitDiff).not.toHaveBeenCalled()
+  })
+
+  it('选同一文件的不同改动层时，迟到的暂存区差异不能覆盖工作区', async () => {
+    const slow = deferred<GitDiff>()
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('A'))
+    vi.mocked(loadGitDiff).mockReturnValueOnce(slow.promise).mockResolvedValueOnce({ kind: 'patch', content: '+工作区' })
+    const view = useGitWorkbench()
+    await view.open('A')
+    const first = view.select(staged)
+    await view.select(unstaged)
+    slow.resolve({ kind: 'patch', content: '+暂存区' })
+    await first
+
+    expect(vi.mocked(loadGitDiff).mock.calls).toEqual([['A', staged, 'snapshot-A'], ['A', unstaged, null]])
+    expect(view.selected.value?.layer).toBe('unstaged')
+    expect(view.diff.value?.content).toBe('+工作区')
+  })
+
+  it('切换仓库后同名文件不会恢复旧选择，原文件的迟到错误不会弹到新仓库', async () => {
+    const slow = deferred<GitDiff>()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('A')).mockResolvedValueOnce(repository('B'))
+    vi.mocked(loadGitDiff).mockReturnValueOnce(slow.promise)
+    const view = useGitWorkbench()
+    await view.open('A')
+    const first = view.select(staged)
+    await view.open('B')
+    slow.reject(new Error('旧文件已删除'))
+    await first
+
+    expect(view.selected.value).toBeNull()
+    expect(view.diff.value).toBeNull()
+    expect(view.diffError.value).toBe('')
+    expect(view.diffLoading.value).toBe(false)
+    expect(loadGitDiff).toHaveBeenCalledTimes(1)
+  })
+
+  it('外部改动使暂存预览失效时清空旧补丁，刷新后使用最新令牌重读', async () => {
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('old')).mockResolvedValueOnce(repository('new'))
+    vi.mocked(loadGitDiff)
+      .mockResolvedValueOnce({ kind: 'patch', content: '+旧' })
+      .mockRejectedValueOnce('暂存内容已变化，请刷新改动列表')
+      .mockResolvedValueOnce({ kind: 'patch', content: '+新' })
+    await view.open('A')
+    await view.select(staged)
+    await view.select(staged)
+    expect(view.diff.value).toBeNull()
+    expect(view.diffError.value).toContain('请刷新')
+    await view.open('A')
+    expect(loadGitDiff).toHaveBeenLastCalledWith('A', staged, 'snapshot-new')
+    expect(view.diff.value?.content).toBe('+新')
+    expect(view.diffError.value).toBe('')
+  })
+
+  it('手动刷新只恢复仍然存在的同层文件，状态一致但内容变化时重新加载差异', async () => {
+    vi.mocked(loadGitRepository)
+      .mockResolvedValueOnce(repository('A')).mockResolvedValueOnce(repository('A'))
+      .mockResolvedValueOnce(repository('A', [unstaged]))
+    vi.mocked(loadGitDiff)
+      .mockResolvedValueOnce({ kind: 'patch', content: '+旧' })
+      .mockResolvedValueOnce({ kind: 'patch', content: '+新' })
+    const view = useGitWorkbench()
+    await view.open('A')
+    await view.select(staged)
+    await view.open('A')
+    expect(view.diff.value?.content).toBe('+新')
+    await view.open('A')
+    expect(view.selected.value).toBeNull()
+    expect(view.diff.value).toBeNull()
+    expect(loadGitDiff).toHaveBeenCalledTimes(2)
+  })
+
+  it('刷新尚未返回时离开页面，不继续加载此前选中的文件', async () => {
+    const slow = deferred<GitRepository>()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('A')).mockReturnValueOnce(slow.promise)
+    vi.mocked(loadGitDiff).mockResolvedValueOnce({ kind: 'patch', content: '+旧' })
+    const view = useGitWorkbench()
+    await view.open('A')
+    await view.select(staged)
+    const refresh = view.open('A')
+    view.dispose()
+    slow.resolve(repository('A'))
+    await refresh
+    expect(loadGitDiff).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('按文件暂存与本地提交', () => {
+  beforeEach(() => { vi.resetAllMocks() })
+
+  it('同一文件的两层独立，连续暂存只发一次，读回后继续查看移动到暂存区的文件', async () => {
+    const job = deferred<void>()
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('two-layers'))
+      .mockResolvedValueOnce(repository('two-layers-new', [staged]))
+    vi.mocked(loadGitDiff).mockResolvedValue({ kind: 'patch', content: '内容' })
+    vi.mocked(setGitStaged).mockReturnValue(job.promise)
+    await view.open('two-layers')
+    await view.select(unstaged)
+    const first = view.toggleStaged(unstaged)
+    await view.toggleStaged(unstaged)
+    expect(setGitStaged).toHaveBeenCalledTimes(1)
+    expect(setGitStaged).toHaveBeenCalledWith('two-layers', unstaged, 'snapshot-two-layers')
+    expect(view.writing.value).toBe('stage')
+    job.resolve()
+    await first
+    expect(view.selected.value).toEqual(staged)
+    expect(view.repository.value?.writeToken).toBe('snapshot-two-layers-new')
+    expect(view.historyRevision.value).toBe(0)
+    expect(view.writing.value).toBeNull()
+  })
+
+  it('将已暂存重命名的旧路径与新路径一起发送，并保留提交草稿', async () => {
+    const renamed: GitChange = { path: '新文件', originalPath: '旧文件', status: 'R', layer: 'staged' }
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('rename', [renamed])).mockResolvedValueOnce(repository('rename', []))
+    await view.open('rename')
+    view.message.value = '重命名说明'
+    await view.toggleStaged(renamed)
+    expect(setGitStaged).toHaveBeenCalledWith('rename', renamed, 'snapshot-rename')
+    expect(view.feedback.value).toEqual({ text: '已取消暂存：新文件', error: false })
+    expect(view.message.value).toBe('重命名说明')
+  })
+
+  it('仅提交已展示的快照和说明，不隐式暂存另一层；提交成功后清空草稿并使历史失效', async () => {
+    const job = deferred<string | null>()
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('commit')).mockResolvedValueOnce(repository('commit-new', [unstaged]))
+    vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
+    await view.open('commit')
+    view.message.value = '更新功能\n\n补充说明'
+    const first = view.commit()
+    await view.commit()
+    expect(commitGitStaged).toHaveBeenCalledTimes(1)
+    expect(commitGitStaged).toHaveBeenCalledWith('commit', 'snapshot-commit', '更新功能\n\n补充说明')
+    expect(setGitStaged).not.toHaveBeenCalled()
+    job.resolve(null)
+    await first
+    expect(view.repository.value?.changes).toEqual([unstaged])
+    expect(view.message.value).toBe('')
+    expect(view.historyRevision.value).toBe(1)
+  })
+
+  it('提交被拒后读回外部变化并保留说明，新的点击才使用新的快照', async () => {
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('stale')).mockResolvedValueOnce(repository('changed'))
+      .mockResolvedValueOnce(repository('committed', []))
+    vi.mocked(commitGitStaged).mockRejectedValueOnce('暂存区已变化').mockResolvedValueOnce(null)
+    await view.open('stale')
+    view.message.value = '保留这份说明'
+    await view.commit()
+    expect(view.feedback.value).toEqual({ text: '暂存区已变化', error: true })
+    expect(view.message.value).toBe('保留这份说明')
+    expect(commitGitStaged).toHaveBeenCalledTimes(1)
+    await view.commit()
+    expect(commitGitStaged).toHaveBeenLastCalledWith('stale', 'snapshot-changed', '保留这份说明')
+  })
+
+  it('离开写入中的仓库后，旧结果不会清除另一仓的说明，重返同一仓时等候已发出的操作', async () => {
+    const job = deferred<string | null>()
+    const first = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id))
+    vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
+    await first.open('old', 'D:/old')
+    first.message.value = '旧仓提交'
+    const pending = first.commit()
+    first.dispose()
+    const second = useGitWorkbench()
+    const waiting = second.open('old', 'D:/old')
+    expect(loadGitRepository).toHaveBeenCalledTimes(1)
+    await second.open('new', 'D:/new')
+    second.message.value = '新仓草稿'
+    job.resolve(null)
+    await Promise.all([waiting, pending])
+    expect(second.repository.value?.branch).toBe('new')
+    expect(second.message.value).toBe('新仓草稿')
+    expect(second.feedback.value).toBeNull()
+    await second.open('old', 'D:/old')
+    expect(second.message.value).toBe('')
+    await second.open('new', 'D:/new')
+    expect(second.message.value).toBe('新仓草稿')
+    await second.open('new', 'D:/另一个目录')
+    expect(second.message.value).toBe('')
+  })
+
+  it('提交完成但读回失败时，保留成功反馈、清空草稿且不能基于旧快照再次写入', async () => {
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('refresh-failed')).mockRejectedValueOnce('目录已移动')
+    vi.mocked(commitGitStaged).mockResolvedValueOnce(null)
+    await view.open('refresh-failed')
+    view.message.value = '已落盘'
+    await view.commit()
+    expect(view.feedback.value).toEqual({ text: '已创建本地提交。', error: false })
+    expect(view.repositoryError.value).toBe('目录已移动')
+    expect(view.repository.value).toBeNull()
+    expect(view.message.value).toBe('')
+    await view.commit()
+    expect(commitGitStaged).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { timing: '重返前', warning: false },
+    { timing: '重返前', warning: true },
+    { timing: '重返后', warning: false },
+    { timing: '重返后', warning: true },
+  ])('离开项目后只向原目录显示一次写入结果（$timing、恢复提示 $warning）', async ({ timing, warning }) => {
+    const job = deferred<string | null>()
+    const original = useGitWorkbench()
+    const draft = '等待钩子执行'
+    const repoId = 'detached-feedback'
+    const originalPath = 'D:/原始仓库'
+    const text = warning ? '提交已生成。恢复索引位于 index.recovery。' : '钩子拒绝提交'
+    vi.mocked(loadGitRepository).mockImplementation(async id => repository(id))
+    vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
+    await original.open(repoId, originalPath)
+    original.message.value = draft
+    const pending = original.commit()
+    original.dispose()
+
+    const next = useGitWorkbench()
+    await next.open(repoId, 'D:/其他目录')
+    const reopening = timing === '重返后' ? next.open(repoId, originalPath) : null
+    if (warning) job.resolve(text)
+    else job.reject(new Error(text))
+    await pending
+    if (reopening) await reopening
+    else {
+      expect(next.feedback.value).toBeNull()
+      await next.open(repoId, originalPath)
+    }
+    expect(next.feedback.value).toEqual({ text: warning ? text : 'Error: ' + text, error: true })
+    expect(next.message.value).toBe(warning ? '' : draft)
+    await next.open('another-project', originalPath)
+    expect(next.feedback.value).toBeNull()
+    await next.open(repoId, originalPath)
+    expect(next.feedback.value).toBeNull()
+  })
+
+  it('提交已创建但索引需恢复时提示恢复信息，即使读回仍有暂存文件也不沿用原说明', async () => {
+    const view = useGitWorkbench()
+    const warning = '提交已创建，但暂存区安装失败。已保留恢复索引。'
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('recover-index', [staged]))
+    vi.mocked(commitGitStaged).mockResolvedValueOnce(warning)
+    await view.open('recover-index')
+    view.message.value = '已提交的说明'
+    await view.commit()
+    expect(view.feedback.value).toEqual({ text: warning, error: true })
+    expect(view.message.value).toBe('')
+    expect(view.stagedCount.value).toBe(1)
+    expect(view.historyRevision.value).toBe(1)
+    await view.commit()
+    expect(commitGitStaged).toHaveBeenCalledTimes(1)
+  })
+
+  it('无暂存文件、空说明或有冲突时不发起普通提交；有冲突时仍能暂存其他文件', async () => {
+    const conflict: GitChange = { ...unstaged, status: 'U', path: '冲突文件' }
+    const view = useGitWorkbench()
+    vi.mocked(loadGitRepository).mockResolvedValueOnce(repository('guards', [unstaged]))
+      .mockResolvedValueOnce(repository('guards')).mockResolvedValue(repository('guards', [conflict, unstaged, staged]))
+    await view.open('guards')
+    view.message.value = '草稿'
+    await view.commit()
+    await view.open('guards')
+    view.message.value = '  \n '
+    await view.commit()
+    await view.open('guards')
+    view.message.value = '草稿'
+    await view.commit()
+    await view.toggleStaged(conflict)
+    expect(commitGitStaged).not.toHaveBeenCalled()
+    expect(setGitStaged).not.toHaveBeenCalled()
+    await view.toggleStaged(unstaged)
+    expect(setGitStaged).toHaveBeenCalledTimes(1)
+  })
+})
