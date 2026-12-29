@@ -37,14 +37,16 @@ function readable(diff: GitDiff) {
     && !diff.content.includes('\0') && !(diff.kind === 'patch' && /^\* Unmerged path [^\n]+\n?$/.test(diff.content))
 }
 
-/** 优先看工作区差异，否则先看两侧，再看基底。空文本是存在的文件，优先于笼统的无差异提示。 */
+/** 优先看工作区差异。两侧只剩空文件或受限内容时也保留该侧提示，不能让旧基底看起来像现有内容。 */
 function initialSource(detail: GitConflictDetail): Source {
   if (readable(detail.working)) return 'working'
-  /** 接口按阶段升序返回，读取时将共同基底排在两侧之后。 */
-  const versions = [...detail.stages.filter(item => item.stage !== 1), ...detail.stages.filter(item => item.stage === 1)]
+  /** DD 只有基底，其他状态始终从实际存在的两个操作侧中选取。 */
+  const sides = detail.stages.filter(item => item.stage !== 1)
+  /** 同一优先级内保留接口给出的阶段顺序。 */
+  const versions = sides.length ? sides : detail.stages
   return versions.find(item => readable(item.preview))?.stage
     ?? versions.find(item => item.preview.kind === 'text' && !item.preview.content.includes('\0'))?.stage
-    ?? (detail.working.kind === 'notice' ? versions.find(item => item.preview.kind === 'binary' || item.preview.kind === 'large')?.stage : null)
+    ?? (detail.working.kind === 'notice' ? versions[0]?.stage : null)
     ?? 'working'
 }
 
@@ -58,7 +60,7 @@ const preview = computed<GitDiff>(() => {
   /** 工作区和阶段使用同一份只读预览协议。 */
   const diff = stage.value?.preview ?? props.detail.working
   if (diff.kind === 'binary' || diff.content.includes('\0')) {
-    return { kind: 'binary', content: '二进制文件，无法显示文本内容。' }
+    return { kind: 'binary', content: '二进制文件或非 UTF-8 文本，请在对应工具中查看。' }
   }
   return diff
 })
@@ -126,6 +128,9 @@ function navigate(event: KeyboardEvent) {
 .conflict-note { color: var(--warn-ink); white-space: pre-wrap; }
 .conflict-toolbar { display: flex; align-items: center; flex-wrap: wrap; flex: none; gap: 4px 8px; padding: 7px 11px; border-bottom: 1px solid var(--line); }
 .conflict-toolbar .seg { flex-wrap: wrap; min-width: 0; }
+/* 与分叉两端的切换器保持一致，深色下也能区分选中版本和当前键盘焦点。 */
+.conflict-toolbar .seg button.active { box-shadow: inset 0 -2px var(--accent), var(--shadow-xs); }
+.conflict-toolbar .seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .conflict-object { color: var(--ink-2); font-size: 11px; user-select: text; }
 .conflict-preview :deep(.diff-view) { min-height: min(126px, 60%); }
 .conflict-preview :deep(.diff-notice) { min-height: min-content; }

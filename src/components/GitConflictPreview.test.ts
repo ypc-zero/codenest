@@ -93,12 +93,29 @@ describe('冲突预览版本与说明', () => {
     expect(empty).not.toContain('data-source="3"')
   })
 
+  it('修改删除时先展示保留下来的空文件或受限版本，不能用旧基底填充', async () => {
+    /** 第 3 阶段已删除，当前侧将内容清空；基底仍保留旧正文。 */
+    const empty = await render({ code: 'UD', stages: [stage(1, '之前的内容'), stage(2, '')] })
+    expect(empty).toContain('aria-pressed="true" data-source="2"')
+    expect(empty).toContain('这是一个空文件。')
+    expect(empty).not.toContain('之前的内容')
+    /** 反向场景保留的是超限文件，仍能切回基底，但不默认预览基底。 */
+    const large = await render({ code: 'DU', stages: [
+      stage(1, '之前的内容'), stage(3, { kind: 'large', content: '超过预览上限' }),
+    ] })
+    expect(large).toContain('aria-pressed="true" data-source="3"')
+    expect(large).toContain('超过预览上限')
+    expect(large).toContain('共同基底')
+    expect(large).not.toContain('之前的内容')
+  })
+
   it.each(['binary', 'text', 'patch'] as const)('二进制或含空字节的 %s 只渲染提示', async kind => {
     /** 即使错误地带回字节，也不能把它放入代码块或提示中。 */
     const binary: GitDiff = { kind, content: kind === 'binary' ? '不应显示的字节' : '不应显示的字节\0内容' }
     /** 工作区及索引都没有可读的文本。 */
     const html = await render({ working: binary, stages: [stage(2, binary), stage(3, binary)] })
     expect(html).toContain('二进制文件')
+    expect(html).toContain('非 UTF-8 文本')
     expect(html).not.toContain('不应显示的字节')
     expect(html).not.toContain('<pre')
   })
