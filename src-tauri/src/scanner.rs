@@ -164,7 +164,8 @@ pub(crate) fn walk_source(
             }
             paths.push(path);
             // 排除或隐藏项可能跨过进度边界，因此还需单独限制缓冲区容量。
-            if progress.processed % SCAN_BATCH_SIZE == 0 || paths.len() == SCAN_BATCH_SIZE {
+            if progress.processed.is_multiple_of(SCAN_BATCH_SIZE) || paths.len() == SCAN_BATCH_SIZE
+            {
                 flush_entries(&mut paths, progress, &mut found)?;
                 report(progress);
             }

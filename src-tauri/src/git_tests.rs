@@ -418,7 +418,7 @@ fn history_pages_and_parent_diffs_use_fixed_objects() {
     assert_eq!(all.commits.len(), 5);
     assert!(all.commits.iter().any(|c| c.oid == remote));
     assert_eq!(
-        history::page(root, &[feature.clone()], 0, 10)
+        history::page(root, std::slice::from_ref(&feature), 0, 10)
             .unwrap()
             .commits
             .len(),

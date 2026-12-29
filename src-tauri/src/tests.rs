@@ -172,8 +172,10 @@ fn shared_sources_and_manual_records_survive_removal() {
     let first = source(fixture.directory("first"));
     let mut second = source(fixture.directory("second"));
     second.id = "second".into();
-    let mut data = Snapshot::default();
-    data.sources = vec![first.clone(), second.clone()];
+    let mut data = Snapshot {
+        sources: vec![first.clone(), second.clone()],
+        ..Snapshot::default()
+    };
     store::merge_project(&mut data, path.clone(), Some(&first));
     store::merge_project(&mut data, path.clone(), Some(&second));
     store::apply(

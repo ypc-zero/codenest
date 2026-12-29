@@ -71,8 +71,11 @@ impl Store {
                 serde_json::from_str(json).map_err(|e| format!("数据库中的配置无法读取：{e}"))?
             }
             None => {
-                let mut data = Snapshot::default();
-                data.tools = crate::launcher::defaults();
+                // 只有无存档的新工作区才探测工具，切勿在载入用户配置时覆盖原工具清单。
+                let mut data = Snapshot {
+                    tools: crate::launcher::defaults(),
+                    ..Snapshot::default()
+                };
                 data.settings.editor_id = data
                     .tools
                     .iter()

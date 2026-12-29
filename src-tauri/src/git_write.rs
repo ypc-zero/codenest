@@ -366,10 +366,10 @@ fn check_add_path(edit: &IndexEdit, root: &Path, path: &str) -> Result<(), Strin
             cmd.arg(path);
             let output = run(cmd, STATUS_LIMIT)?.checked()?;
             if !output.starts_with(b"160000 ")
-                || !output
+                || output
                     .split(|b| *b == b'\t')
                     .nth(1)
-                    .is_some_and(|p| p.strip_suffix(&[0]) == Some(path.as_bytes()))
+                    .is_none_or(|p| p.strip_suffix(&[0]) != Some(path.as_bytes()))
             {
                 return Err("所选路径是目录，请刷新后逐个选择其中的文件。".into());
             }
