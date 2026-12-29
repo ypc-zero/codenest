@@ -19,6 +19,8 @@ pub mod history;
 pub mod identity;
 #[path = "git_ignore.rs"]
 pub mod ignore;
+#[path = "git_init.rs"]
+pub mod init;
 #[path = "git_write.rs"]
 pub mod write;
 

@@ -159,7 +159,7 @@ pub fn list(project: &Path, expected: &str) -> Result<LocalBranches, String> {
 
 /// 分支只接收字面短名。Git 会主动展开 @{-1}，因此校验时要求返回值与输入逐字一致。
 /// 排除 HEAD 别名、状态占位符、完整引用和对象标识，防止被解释成另一种切换意图。
-fn validate_name(root: &Path, name: &str) -> Result<(), String> {
+pub(super) fn validate_name(root: &Path, name: &str) -> Result<(), String> {
     if name.is_empty()
         || name.trim() != name
         || name.contains('\0')
