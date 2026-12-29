@@ -19,6 +19,8 @@ mod advance_content;
 mod advance_guard;
 #[path = "git_branches.rs"]
 pub mod branches;
+#[path = "git_config.rs"]
+mod config;
 #[path = "git_fetch.rs"]
 pub mod fetch;
 #[path = "git_fetch_process.rs"]
@@ -43,6 +45,8 @@ pub mod tracking;
 mod transfer;
 #[path = "git_transport.rs"]
 mod transport;
+#[path = "git_upstream_setup.rs"]
+mod upstream_setup;
 #[path = "git_write.rs"]
 pub mod write;
 

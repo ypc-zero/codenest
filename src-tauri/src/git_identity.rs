@@ -1,18 +1,21 @@
 //! 按 Git 的配置优先级读取提交身份。仅替换公共配置文件，包含文件和工作树专属配置只读。
 
 use super::{
-    bounded, git_command, is_link, run, write::WriteGuard, ERROR_LIMIT, METADATA_LIMIT,
+    bounded,
+    config::{quote, ConfigFile, ConfigLock, Location},
+    git_command, run,
+    write::WriteGuard,
     PREVIEW_LIMIT,
 };
 use serde::Serialize;
 use std::{
     collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet},
-    fs,
     hash::{Hash, Hasher},
-    io::{self, Read, Seek, SeekFrom, Write},
-    path::{Path, PathBuf},
+    path::Path,
     process::Command,
 };
+#[cfg(test)]
+use std::{fs, path::PathBuf};
 
 /// 只向 Git 索取与提交身份有关的配置，不把凭据、远端地址等无关字段传到界面。
 const IDENTITY_KEYS: &str = r"^(user|author|committer)\.(name|email)$";
@@ -148,47 +151,7 @@ impl Identity {
     }
 }
 
-/// 同一仓库可以有多个工作树。令牌区分各自的管理目录，落盘则始终使用公共目录。
-#[derive(Hash, PartialEq, Eq)]
-struct Location {
-    /// Git 从项目目录向上找到的工作树根。
-    root: PathBuf,
-    /// 当前工作树自己的 Git 管理目录。
-    git_dir: PathBuf,
-    /// 存放仓库级 config 的公共目录，可能与当前工作树的管理目录不同。
-    common: PathBuf,
-}
-
 impl Location {
-    /// 让 Git 识别子目录、关联工作树和分离的管理目录，不依赖已有提交或暂存区。
-    fn discover(project: &Path) -> Result<Self, String> {
-        // 一次 rev-parse 即可得到三条绝对路径，避免为每次身份读取额外启动两个进程。
-        let mut locate = git_command(project);
-        locate.args([
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--absolute-git-dir",
-            "--git-common-dir",
-        ]);
-        let bytes = bounded(locate, 3 * ERROR_LIMIT, "仓库位置")?;
-        let paths = std::str::from_utf8(&bytes).map_err(|_| "无法识别仓库路径编码。")?;
-        let mut lines = paths.lines().map(PathBuf::from);
-        let (Some(root), Some(git_dir), Some(common), None) =
-            (lines.next(), lines.next(), lines.next(), lines.next())
-        else {
-            return Err("无法唯一确定 Git 工作树和管理目录。".into());
-        };
-        if !root.is_absolute() || !git_dir.is_absolute() || !common.is_absolute() {
-            return Err("无法确定 Git 工作树和管理目录的绝对路径。".into());
-        }
-        Ok(Self {
-            git_dir,
-            common,
-            root,
-        })
-    }
-
     /// 包含条件、作用域及多值顺序全部由 Git 判断。没有匹配项时 Git 返回 1。
     fn values(&self) -> Result<Vec<u8>, String> {
         let mut cmd = git_command(&self.root);
@@ -216,50 +179,13 @@ impl Location {
     /// 或全局身份发生变化，旧表单也不会无意覆盖刚编辑过的配置。
     fn snapshot(&self) -> Result<Snapshot, String> {
         let mut version = DefaultHasher::new();
-        self.hash(&mut version);
-        let directory =
-            fs::metadata(&self.git_dir).map_err(|e| format!("无法检查工作树管理目录：{e}"))?;
-        directory.created().ok().hash(&mut version);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            (directory.dev(), directory.ino()).hash(&mut version);
-        }
-
-        let mut bytes = Vec::new();
-        let path = self.common.join("config");
-        let permissions = match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if is_link(&metadata) || !metadata.is_file() {
-                    return Err("仓库配置是链接或非常规文件，无法安全编辑。".into());
-                }
-                metadata.modified().ok().hash(&mut version);
-                metadata.created().ok().hash(&mut version);
-                metadata.permissions().readonly().hash(&mut version);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    (metadata.dev(), metadata.ino(), metadata.mode()).hash(&mut version);
-                }
-                fs::File::open(&path)
-                    .and_then(|file| file.take(METADATA_LIMIT as u64 + 1).read_to_end(&mut bytes))
-                    .map_err(|e| format!("无法读取 Git 仓库配置：{e}"))?;
-                if bytes.len() > METADATA_LIMIT {
-                    return Err("Git 仓库配置超过读取上限。".into());
-                }
-                Some(metadata.permissions())
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(format!("无法检查 Git 仓库配置：{e}")),
-        };
-        bytes.hash(&mut version);
+        let config = self.config(&mut version)?;
         let values = self.values()?;
         values.hash(&mut version);
         let token = format!("identity-{:016x}", version.finish());
         Ok(Snapshot {
             identity: Identity::parse(&self.root, token, &values)?,
-            bytes,
-            permissions,
+            config,
         })
     }
 }
@@ -268,10 +194,8 @@ impl Location {
 struct Snapshot {
     /// 允许展示的身份和版本。
     identity: Identity,
-    /// 与该版本对应的公共 config 文件内容，保留其他条目的原始字节。
-    bytes: Vec<u8>,
-    /// 原文件权限；有效仓库尚无 config 时，按新文件处理。
-    permissions: Option<fs::Permissions>,
+    /// 与该身份版本对应的原文和权限，供共享锁安装前复核。
+    config: ConfigFile,
 }
 
 /// 读取当前工作树生效的身份。空仓库也能读取，不要求存在 HEAD 提交。
@@ -312,51 +236,16 @@ pub(super) fn bind_commit(
     Ok(())
 }
 
-/// 独占创建 Git 也识别的 config.lock。只有校验通过的完整草稿才可原子替换 config。
-struct ConfigLock {
-    /// 与配置同目录的锁文件，Git 的 --file 子命令只编辑此文件。
-    path: PathBuf,
-    /// 安装成功后路径已释放，析构时不能再删除后来者取得的锁。
-    installed: bool,
-}
-
 impl ConfigLock {
-    /// 先用排他创建占锁，已有锁一律原样保留。Unix 上草稿在写入期间仅属主可读写。
+    /// 从已经确认的身份快照开始编辑，避免把其他版本的配置混入本次事务。
     fn begin(location: &Location, snapshot: &Snapshot) -> Result<Self, String> {
-        if snapshot
-            .permissions
-            .as_ref()
-            .is_some_and(fs::Permissions::readonly)
-        {
-            return Err("Git 仓库配置为只读，请检查文件权限。".into());
-        }
-        let path = location.common.join("config.lock");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&path).map_err(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                "Git 仓库配置已被 config.lock 锁定，请等其他操作结束后刷新。".to_owned()
-            } else {
-                format!("无法锁定 Git 仓库配置：{e}")
-            }
-        })?;
-        let lock = Self {
-            path,
-            installed: false,
-        };
-        file.write_all(&snapshot.bytes)
-            .map_err(|e| format!("无法复制 Git 仓库配置，原配置已保留：{e}"))?;
-        Ok(lock)
+        Self::create(location, &snapshot.config)
     }
 
     /// 让 Git 识别重复的键和跨行配置，只删除草稿中的直接定义，绝不写入 include 文件。
     /// 未设置该键时 --unset-all 返回 5；其他错误都必须中止，不能留下半套身份。
     fn remove_direct(&self, root: &Path, key: &str) -> Result<(), String> {
+        self.verify_owner()?;
         let mut cmd = git_command(root);
         cmd.args(["config", "--file"])
             .arg(&self.path)
@@ -365,47 +254,21 @@ impl ConfigLock {
         if result.status.code() == Some(5) && result.stderr.is_empty() {
             return Ok(());
         }
-        result.checked().map(|_| ())
-    }
-
-    /// 输入已经拒绝控制字符，双引号内只需转义反斜线与引号。仅在缺少行尾时补换行，
-    /// 防止连续保存时不断插入空行，或把新节拼进原文件的最后一项。
-    fn append_pair(&self, name: &str, email: &str) -> io::Result<()> {
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open(&self.path)?;
-        if file.metadata()?.len() > 0 {
-            let mut last = [0];
-            file.seek(SeekFrom::End(-1))?;
-            file.read_exact(&mut last)?;
-            if last != [b'\n'] {
-                file.write_all(b"\n")?;
-            }
-        }
-        let quote = |value: &str| value.replace('\\', "\\\\").replace('"', "\\\"");
-        writeln!(
-            file,
-            "[user]\n\tname = \"{}\"\n\temail = \"{}\"",
-            quote(name),
-            quote(email)
-        )?;
-        if file.metadata()?.len() > METADATA_LIMIT as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "新配置超过读取上限",
-            ));
-        }
-        file.sync_all()
+        result.checked()?;
+        self.accept_git_edit()
     }
 
     /// 将两项放在文件末尾，使前面的 include 或 includeIf 不会再次覆盖新值。
     /// 安装前由 Git 逐字核对，确认每个键都只有一条直接定义。
-    fn prepare(&self, root: &Path, name: &str, email: &str) -> Result<(), String> {
+    fn prepare(&self, root: &Path, name: &str, email: &str) -> Result<Vec<u8>, String> {
         self.remove_direct(root, "user.name")?;
         self.remove_direct(root, "user.email")?;
-        self.append_pair(name, email)
-            .map_err(|e| format!("无法写入完整的 Git 身份，原配置已保留：{e}"))?;
+        let section = format!(
+            "[user]\n\tname = \"{}\"\n\temail = \"{}\"\n",
+            quote(name),
+            quote(email)
+        );
+        let draft = self.append(self.draft()?, &section)?;
         let mut check = git_command(root);
         check.args(["config", "--file"]).arg(&self.path).args([
             "--no-includes",
@@ -417,29 +280,7 @@ impl ConfigLock {
         if actual != format!("user.name\n{name}\0user.email\n{email}\0").as_bytes() {
             return Err("Git 未能准确解析新身份，原配置已保留。".into());
         }
-        Ok(())
-    }
-
-    /// 不先删除真实配置。替换受阻时原文件仍完整，成功后不再持有 config.lock。
-    fn install(&mut self, location: &Location, snapshot: &Snapshot) -> Result<(), String> {
-        if let Some(permissions) = &snapshot.permissions {
-            fs::set_permissions(&self.path, permissions.clone())
-                .map_err(|e| format!("无法保留 Git 仓库配置权限：{e}"))?;
-        }
-        fs::rename(&self.path, location.common.join("config")).map_err(|e| {
-            format!("Git 仓库配置替换失败，原配置已保留。请检查文件占用和权限：{e}")
-        })?;
-        self.installed = true;
-        Ok(())
-    }
-}
-
-impl Drop for ConfigLock {
-    /// 只清理本事务成功创建且尚未安装的草稿，不删除 Git 或其他客户端的锁。
-    fn drop(&mut self) {
-        if !self.installed {
-            let _ = fs::remove_file(&self.path);
-        }
+        Ok(draft)
     }
 }
 
@@ -483,12 +324,12 @@ pub fn save(project: &Path, expected: &str, name: &str, email: &str) -> Result<I
         return Err(warning.clone());
     }
 
-    let mut edit = ConfigLock::begin(&location, &snapshot)?;
-    edit.prepare(&location.root, name, email)?;
+    let edit = ConfigLock::begin(&location, &snapshot)?;
+    let draft = edit.prepare(&location.root, name, email)?;
     if read(project)?.token != expected {
         return Err(CHANGED.into());
     }
-    edit.install(&location, &snapshot)?;
+    edit.install(&snapshot.config, &draft)?;
 
     let saved = Location::discover(project)
         .and_then(|current| {
