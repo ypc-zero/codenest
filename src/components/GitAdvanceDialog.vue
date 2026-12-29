@@ -8,6 +8,8 @@ import GitDiffPreview from './GitDiffPreview.vue'
 
 /** 控制器与工作台标签同寿命。父级正在读回时，即使预览仍可见也不能启动写入。 */
 const props = defineProps<{ state: ReturnType<typeof useGitAdvance>; busy: boolean }>()
+/** 弹窗由临时浮层打开，完成退出动画后交给父级恢复到长期存在的顶栏按钮。 */
+const emit = defineEmits<{ restoreFocus: [] }>()
 const {
   opened, checking, confirming, applying, preview, problem, commits, hasMore, paging, pageError,
   net, files, listing, listError, commit, canAdvance, inspect, more, listFiles, showFile, review, back, confirm, close,
@@ -60,6 +62,7 @@ watch(confirming, value => {
   <Dialog :open="opened" @update:open="!$event && close()">
     <DialogContent class="advance-dialog" :class="{ compact: confirming || !preview || !preview.behind }"
       :show-close-button="false" @escape-key-down="escape" @open-auto-focus.prevent="nextTick(() => dismiss?.focus())"
+      @close-auto-focus.prevent="emit('restoreFocus')"
       @interact-outside="(applying || confirming) && $event.preventDefault()">
       <header class="advance-header">
         <GitCompare class="ic" />

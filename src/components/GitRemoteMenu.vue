@@ -20,6 +20,14 @@ const {
 } = props.state
 /** 每次打开把焦点放在关闭按钮，连续按回车不会启动获取。 */
 const dismiss = ref<HTMLButtonElement>()
+/** 比较弹窗从临时面板进入。关闭时原按钮已卸载，将焦点交还给仍可见的顶栏触发器。 */
+const trigger = ref<HTMLButtonElement>()
+
+/** 只向当前可见标签恢复焦点，避免后台标签或正在更新的仓库抢占键盘。 */
+function focusTrigger() {
+  if (props.active && !props.busy) trigger.value?.focus({ preventScroll: true })
+}
+defineExpose({ focusTrigger })
 /** 顶栏仅放紧凑计数，完整来源与状态留在鼠标和读屏提示中。 */
 const tooltip = computed(() => {
   if (fetching.value) return '正在从 ' + selected.value + ' 获取，点击查看或取消'
@@ -57,7 +65,7 @@ function advance() {
 <template>
   <PopoverRoot :open="opened" @update:open="toggle">
     <PopoverTrigger as-child>
-      <button class="btn xs remote-trigger" type="button" :class="{ attention }"
+      <button ref="trigger" class="btn xs remote-trigger" type="button" :class="{ attention }"
         aria-label="远端与上游" :title="tooltip" :aria-description="tooltip" :disabled="!active || (busy && !fetching)">
         <RefreshCw v-if="fetching" class="ic ic-xs animate-spin" />
         <Cloud v-else class="ic ic-xs" />

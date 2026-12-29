@@ -55,6 +55,46 @@ describe('工作台快进与跨标签同步', () => {
     }
   })
 
+  it.each(['切换项目', '修正路径', '关闭重开'])('快进期间%s，迟到的错误和草稿只交给原项目与原路径', async mode => {
+    const work = useGitWorkbench(() => true)
+    const reopened = useGitWorkbench(() => true)
+    const id = '原项目-' + mode
+    const path = 'D:/旧位置'
+    try {
+      await work.open(id, path)
+      work.message.value = '原项目草稿'
+      let refuse!: (error: string) => void
+      vi.mocked(fastForwardGit).mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject }))
+      const pending = expect(work.fastForward(request)).rejects.toThrow('原项目核对')
+      await Promise.resolve()
+      let opening: Promise<void> | undefined
+      if (mode === '关闭重开') {
+        work.dispose()
+        opening = reopened.open(id, path)
+        expect(reopened.repositoryLoading.value).toBe(true)
+      } else {
+        await work.open(mode === '切换项目' ? '另一项目' : id, mode === '修正路径' ? 'D:/新位置' : path)
+        expect(work.message.value).toBe('')
+        work.message.value = '不同上下文的草稿'
+      }
+      refuse('分支未移动，请核对暂存区')
+      await pending
+      if (!opening) {
+        expect(work.feedback.value).toBeNull()
+        expect(work.message.value).toBe('不同上下文的草稿')
+        opening = reopened.open(id, path)
+      }
+      await opening
+      expect(reopened.feedback.value).toEqual({ text: '分支未移动，请核对暂存区', error: true })
+      expect(reopened.message.value).toBe('原项目草稿')
+      expect(reopened.writing.value).toBeNull()
+      expect(fastForwardGit).toHaveBeenCalledExactlyOnceWith(id, request)
+    } finally {
+      work.dispose()
+      reopened.dispose()
+    }
+  })
+
   it('已抵达目标且钩子有警告时完成确认，在工作台保留核对提示', async () => {
     const work = useGitWorkbench()
     await work.open('钩子')

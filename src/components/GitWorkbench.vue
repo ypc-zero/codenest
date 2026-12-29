@@ -46,6 +46,8 @@ const updating = computed(() => repositoryLoading.value || !!writing.value || pe
 const refreshCount = ref(0)
 /** 焦点恢复、引用写入和手动刷新会同时影响条件身份配置及上游关系。 */
 const revision = computed(() => historyRevision.value + refreshCount.value)
+/** 上游预览弹窗关闭后使用当前工作台的云按钮恢复键盘焦点。 */
+const remoteMenu = ref<InstanceType<typeof GitRemoteMenu> | null>(null)
 const remoteState = useGitRemote({
   project: () => props.project, active: () => props.active, repository, updating, revision, fetchRemote,
 })
@@ -238,7 +240,7 @@ onUnmounted(() => {
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
-        <GitRemoteMenu v-if="repository" :repository="repository" :active="active" :busy="updating"
+        <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
           :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
@@ -365,7 +367,7 @@ onUnmounted(() => {
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
-    <GitAdvanceDialog :state="advanceState" :busy="updating" />
+    <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="remoteMenu?.focusTrigger()" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"

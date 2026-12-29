@@ -144,6 +144,22 @@ describe('快进前预览和确认', () => {
     dispose()
   })
 
+  it('刷新和确认在同一调用栈时，监听器执行前也不能确认旧引用', async () => {
+    const { state, revision, fastForward, dispose } = setup()
+    await state.inspect()
+    state.review()
+    expect(state.confirming.value).toBe(true)
+    revision.value++
+    // 不等待 nextTick。确认入口必须同步核对预览时的刷新序号。
+    const attempted = state.confirm()
+    expect(state.canAdvance.value).toBe(false)
+    expect(fastForward).not.toHaveBeenCalled()
+    await attempted
+    expect(state.problem.value).toContain('重新预览')
+    expect(state.confirming.value).toBe(false)
+    dispose()
+  })
+
   it('焦点刷新和切换标签作废确认与迟到的补丁', async () => {
     const { state, revision, active, fastForward, dispose } = setup()
     await state.inspect()

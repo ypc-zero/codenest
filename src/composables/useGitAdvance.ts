@@ -35,8 +35,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
   const checking = ref(false)
   const confirming = ref(false)
   const applying = ref(false)
-  /** 展示的两个端点与第一次预检时的工作台版本必须成对使用。 */
-  const preview = shallowRef<(AdvancePreview & { expected: string }) | null>(null)
+  /** 同时保存索引版本和引用刷新序号。上游移动可能不改变本地 HEAD 与索引。 */
+  const preview = shallowRef<(AdvancePreview & { expected: string; revision: number }) | null>(null)
   /** 预检和拒绝提示保留到下一次用户主动重新预览。 */
   const problem = ref('')
   /** 分页只追加当前快照的提交，失败时已加载的行仍然可读。 */
@@ -58,7 +58,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
     return opened.value && ctx.active() && !ctx.updating.value && !checking.value && !applying.value
       && !previewGit && !problem.value && !view?.blockedReason && !!view?.token && !!view.expected
       && repo?.headState === 'branch' && repo.root === view.root && repo.branch === view.branch
-      && repo.writeToken === view.expected && view.ahead === 0 && view.behind > 0
+      && repo.writeToken === view.expected && ctx.revision.value === view.revision
+      && view.ahead === 0 && view.behind > 0
       && view.comparison.base === view.comparison.head && view.comparison.head !== view.comparison.target
       && !!net.value && !listError.value && !pageError.value && commits.value.length > 0 && !paging.value
   })
@@ -150,7 +151,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
         || ctx.repository.value?.writeToken !== repo.writeToken) {
         throw new Error('当前分支已变化，请重新预览。')
       }
-      preview.value = { ...view, expected: repo.writeToken }
+      preview.value = { ...view, expected: repo.writeToken, revision }
       hasMore.value = view.behind > 0
       if (!hasMore.value) net.value = []
       else await Promise.all([more(), listFiles()])
