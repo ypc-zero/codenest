@@ -2,7 +2,7 @@
 
 use super::{
     bounded, git_command, read_patch, run, run_with_input, validate_oid, validate_path, GitDiff,
-    Worktree, METADATA_LIMIT, PATCH_OPTIONS, PREVIEW_LIMIT, STATUS_LIMIT,
+    GitOutput, Worktree, METADATA_LIMIT, PATCH_OPTIONS, PREVIEW_LIMIT, STATUS_LIMIT,
 };
 use serde::Serialize;
 use std::{
@@ -10,6 +10,10 @@ use std::{
     path::Path,
     process::Command,
 };
+
+/// 在已核对的本地与上游快照之间分页，并按指定基点读取两棵提交树的净差异。
+#[path = "git_incoming.rs"]
+pub mod incoming;
 
 /// 每次最多向页面交付的提交数，额外读取一条来判断是否还有下一页。
 const PAGE_LIMIT: u32 = 200;
@@ -71,7 +75,7 @@ pub struct HistoryPage {
     pub has_more: bool,
 }
 
-/// 某次提交相对于所选父节点的文件条目，不携带补丁内容。
+/// 两棵提交树之间的文件条目，根提交以空树为基准，不携带补丁内容。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CommitFile {
@@ -161,6 +165,27 @@ pub fn refs(project: &Path) -> Result<HistoryRefs, String> {
     })
 }
 
+/// 历史和上游分页使用相同的拓扑顺序、字段格式和多取一条的规则。调用方只需补上已核对的范围。
+fn page_command(project: &Path, offset: u32, limit: u32) -> Result<Command, String> {
+    if limit == 0 || limit > PAGE_LIMIT {
+        return Err(format!("每页提交数须在 1 至 {PAGE_LIMIT} 之间。"));
+    }
+    // Git 将 --skip 解析为有符号整数，拒绝超出其范围的偏移，避免原生报错或意外回到首页。
+    if offset > i32::MAX as u32 {
+        return Err("分页偏移量过大，请刷新后重试。".into());
+    }
+    // 历史只指定对象，不传路径筛选。从子目录读取时也能看到工作树的完整拓扑。
+    let mut cmd = history_command(project);
+    cmd.arg("log").args(LOG_OPTIONS).args([
+        "--topo-order",
+        "-z",
+        "--format=%H%x00%P%x00%aI%x00%an%x00%s",
+        &format!("--skip={offset}"),
+        &format!("--max-count={}", limit + 1),
+    ]);
+    Ok(cmd)
+}
+
 /// 在固定起点集合上查询一页。排序前先归一化起点顺序，有多个同时间分支时翻页也保持一致。
 pub fn page(
     project: &Path,
@@ -168,9 +193,7 @@ pub fn page(
     offset: u32,
     limit: u32,
 ) -> Result<HistoryPage, String> {
-    if limit == 0 || limit > PAGE_LIMIT {
-        return Err(format!("每页提交数须在 1 至 {PAGE_LIMIT} 之间。"));
-    }
+    let mut cmd = page_command(project, offset, limit)?;
     let mut starts = BTreeSet::new();
     for tip in tips {
         validate_oid(tip)?;
@@ -182,15 +205,6 @@ pub fn page(
             has_more: false,
         });
     }
-    // 历史只指定对象，不传路径筛选。从子目录读取时也能看到工作树的完整拓扑。
-    let mut cmd = history_command(project);
-    cmd.arg("log").args(LOG_OPTIONS).args([
-        "--topo-order",
-        "-z",
-        "--format=%H%x00%P%x00%aI%x00%an%x00%s",
-        &format!("--skip={offset}"),
-        &format!("--max-count={}", limit + 1),
-    ]);
     // 少数起点直接传参；大量分支改走 stdin，避免触及 Windows 的进程命令行长度上限。
     let output = if starts.len() <= 64 {
         cmd.args(starts).arg("--");
@@ -204,6 +218,11 @@ pub fn page(
         }
         run_with_input(&mut cmd, METADATA_LIMIT, Some(input))?
     };
+    parse_page(output, limit)
+}
+
+/// 拒绝超出预算的残缺结果，按 NUL 字段解析提交与全部父节点，额外的记录只用于判断下一页。
+fn parse_page(output: GitOutput, limit: u32) -> Result<HistoryPage, String> {
     if output.stdout.len() > METADATA_LIMIT {
         return Err("本页提交元数据过大，请减少每页条数。".into());
     }
@@ -293,14 +312,14 @@ fn metadata(root: &Path, oid: &str, parent: Option<&str>) -> Result<CommitDetail
 }
 
 /// 仅比较两个指定的树；根提交使用 Git 的 --root 语义，兼容 SHA-1 和 SHA-256 仓库。
-fn comparison(root: &Path, detail: &CommitDetail, options: &[&str]) -> Command {
+fn comparison(root: &Path, base: Option<&str>, target: &str, options: &[&str]) -> Command {
     let mut cmd = history_command(root);
     cmd.args(["diff-tree", "-r", "--no-commit-id", "--root"])
         .args(options);
-    if let Some(parent) = &detail.parent {
-        cmd.arg(parent);
+    if let Some(base) = base {
+        cmd.arg(base);
     }
-    cmd.arg(&detail.oid).arg("--");
+    cmd.arg(target).arg("--");
     cmd
 }
 
@@ -320,9 +339,20 @@ fn comparison_error(error: String) -> String {
 pub fn detail(project: &Path, oid: &str, parent: Option<&str>) -> Result<CommitDetail, String> {
     let root = Worktree::find_root(project)?;
     let mut detail = metadata(&root, oid, parent)?;
+    detail.files = comparison_files(&root, detail.parent.as_deref(), &detail.oid)?;
+    Ok(detail)
+}
+
+/// 读取指定树之间的文件清单，按 NUL 分隔保留原始路径，重命名或复制记录同时保留源和目标。
+fn comparison_files(
+    root: &Path,
+    base: Option<&str>,
+    target: &str,
+) -> Result<Vec<CommitFile>, String> {
     let cmd = comparison(
-        &root,
-        &detail,
+        root,
+        base,
+        target,
         &[
             "--name-status",
             "-z",
@@ -333,9 +363,10 @@ pub fn detail(project: &Path, oid: &str, parent: Option<&str>) -> Result<CommitD
             "--ignore-submodules=none",
         ],
     );
-    let bytes = bounded(cmd, STATUS_LIMIT, "本次提交的文件清单").map_err(comparison_error)?;
+    let bytes = bounded(cmd, STATUS_LIMIT, "本次比较的文件清单").map_err(comparison_error)?;
     let text = std::str::from_utf8(&bytes).map_err(|_| "提交中含无法识别编码的文件名")?;
     let mut fields = text.split_terminator('\0');
+    let mut files = Vec::new();
     while let Some(code) = fields.next() {
         let status = code.chars().next().ok_or("提交文件状态缺失")?;
         let first = fields.next().ok_or("提交文件路径缺失")?;
@@ -347,13 +378,35 @@ pub fn detail(project: &Path, oid: &str, parent: Option<&str>) -> Result<CommitD
         } else {
             (first, None)
         };
-        detail.files.push(CommitFile {
+        files.push(CommitFile {
             path: path.into(),
             original_path,
             status,
         });
     }
-    Ok(detail)
+    Ok(files)
+}
+
+/// 在启动 Git 前同时校验目标路径与可选的原路径，防止其中任一参数越出仓库范围。
+fn validate_paths(path: &str, original_path: Option<&str>) -> Result<(), String> {
+    validate_path(path)?;
+    if let Some(original) = original_path {
+        validate_path(original)?;
+    }
+    Ok(())
+}
+
+/// 仅在分隔符后追加已校验的字面路径，沿用禁用外部比较器和文本转换的有界补丁读取逻辑。
+fn comparison_patch(
+    mut cmd: Command,
+    path: &str,
+    original_path: Option<&str>,
+) -> Result<GitDiff, String> {
+    cmd.arg(path);
+    if let Some(original) = original_path {
+        cmd.arg(original);
+    }
+    read_patch(cmd).map_err(comparison_error)
 }
 
 /// 点击文件后读取该父节点对应的补丁。路径始终是字面仓库相对路径，不访问工作区文件内容。
@@ -364,16 +417,9 @@ pub fn commit_diff(
     path: &str,
     original_path: Option<&str>,
 ) -> Result<GitDiff, String> {
-    validate_path(path)?;
-    if let Some(original) = original_path {
-        validate_path(original)?;
-    }
+    validate_paths(path, original_path)?;
     let root = Worktree::find_root(project)?;
     let detail = metadata(&root, oid, parent)?;
-    let mut cmd = comparison(&root, &detail, PATCH_OPTIONS);
-    cmd.arg(path);
-    if let Some(original) = original_path {
-        cmd.arg(original);
-    }
-    read_patch(cmd).map_err(comparison_error)
+    let cmd = comparison(&root, detail.parent.as_deref(), &detail.oid, PATCH_OPTIONS);
+    comparison_patch(cmd, path, original_path)
 }
