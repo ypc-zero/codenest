@@ -1,6 +1,6 @@
 use crate::{
     model::{now, Project, Source},
-    store::merge_project,
+    store::merge_project_at,
     AppState, WorkspaceOperation,
 };
 use serde::Serialize;
@@ -12,8 +12,12 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager};
 
-/// 每次进度通知最多合并的目录数，限制一次事务和数据锁的持有时间。
+/// 每个来源从 16 项进度边界起步，保持小目录首次入库和进度反馈的粒度。
 pub(crate) const SCAN_BATCH_SIZE: usize = 16;
+
+/// 每次报告后将进度间隔翻倍，到 128 项封顶。锁内只合并这一批，最多提交一次快照；
+/// 异常中断最多有这一批未提交，正常取消仍会保存已发现的尾批。
+pub(crate) const MAX_SCAN_BATCH_SIZE: usize = 128;
 
 /// 单批合并的最终分类，事务失败时整批计数都不进入已公布的进度。
 #[derive(Default)]
@@ -22,7 +26,7 @@ pub(crate) struct BatchCounts {
     pub added: usize,
     /// 已存在的项目数，包含恢复可用状态和补来源关联的项目。
     pub existing: usize,
-    /// 遍历期间新进入来源忽略列表的项目数。
+    /// 按提交时来源的最新忽略列表跳过的项目数。
     pub skipped: usize,
 }
 
@@ -97,41 +101,40 @@ pub(crate) fn walk_source(
     mut found: impl FnMut(&[String]) -> Result<BatchCounts, String>,
     mut report: impl FnMut(&Progress),
 ) -> Result<(), String> {
-    // 根目录不可访问时不刷新原项目可用状态，避免将离线盘误判成删除。
-    fs::read_dir(&source.path).map_err(|e| format!("来源不可用：{e}"))?;
-    let mut paths = Vec::with_capacity(SCAN_BATCH_SIZE);
+    let mut batch_size = SCAN_BATCH_SIZE;
+    let mut paths = Vec::with_capacity(MAX_SCAN_BATCH_SIZE);
     let mut stack = vec![(PathBuf::from(&source.path), 0u8)];
-    while let Some((directory, depth)) = stack.pop() {
+    'walk: while let Some((directory, depth)) = stack.pop() {
         if cancelled() {
             progress.cancelled = true;
             break;
         }
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
+            // 根目录只打开一次。离线时中止该来源，不能把所有项目误标为失效。
+            Err(e) if depth == 0 => return Err(format!("来源不可用：{e}")),
             Err(e) => {
-                progress.failed += 1;
-                progress.error = format!("无法读取目录 {}：{e}", directory.display());
+                progress.fail(format!("无法读取目录 {}：{e}", directory.display()));
                 continue;
             }
         };
         for entry in entries {
             if cancelled() {
                 progress.cancelled = true;
-                break;
+                break 'walk;
             }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(e) => {
-                    progress.failed += 1;
-                    progress.error = e.to_string();
+                    progress.fail(e.to_string());
                     continue;
                 }
             };
-            let metadata = match fs::symlink_metadata(entry.path()) {
+            // DirEntry::metadata 不跟随符号链接，Windows 可复用枚举时获得的隐藏和重解析属性。
+            let metadata = match entry.metadata() {
                 Ok(m) => m,
                 Err(e) => {
-                    progress.failed += 1;
-                    progress.error = e.to_string();
+                    progress.fail(e.to_string());
                     continue;
                 }
             };
@@ -157,8 +160,7 @@ pub(crate) fn walk_source(
             let path = match crate::store::normalize(&entry.path().to_string_lossy()) {
                 Ok(p) => p,
                 Err(e) => {
-                    progress.failed += 1;
-                    progress.error = e;
+                    progress.fail(e);
                     continue;
                 }
             };
@@ -166,21 +168,83 @@ pub(crate) fn walk_source(
             if depth + 1 < source.depth {
                 stack.push((PathBuf::from(&path), depth + 1));
             }
-            if source.ignored.contains(&path) {
-                progress.skipped += 1;
-                continue;
-            }
+            // 初始来源的忽略列表可能已因移除、撤销或手动添加而变化，留到锁内统一判断。
             paths.push(path);
-            // 排除或隐藏项可能跨过进度边界，因此还需单独限制缓冲区容量。
-            if progress.processed.is_multiple_of(SCAN_BATCH_SIZE) || paths.len() == SCAN_BATCH_SIZE
-            {
+            // 进度在来源间累计，排除或隐藏项可能跨过进度边界，缓冲区始终另有硬上限。
+            if progress.processed.is_multiple_of(batch_size) || paths.len() == batch_size {
                 flush_entries(&mut paths, progress, &mut found)?;
                 report(progress);
+                batch_size = (batch_size * 2).min(MAX_SCAN_BATCH_SIZE);
             }
         }
     }
     // 正常结束或取消时，已遍历的尾批仍落盘。取消之后不再访问新目录。
-    flush_entries(&mut paths, progress, &mut found)
+    let result = flush_entries(&mut paths, progress, &mut found);
+    // 最后一项的进度回调或尾批落盘期间也可能收到取消，此时已没有下一轮遍历来检查。
+    progress.cancelled |= cancelled();
+    result
+}
+
+/// 只为本批路径建索引。锁内各遍历一次最新忽略列表和项目清单，索引不跨批次复用。
+/// 键保持规范路径原有的大小写；同一批次重复命中时读取已合并的结果，保留首次发现顺序。
+pub(crate) fn merge_scan_batch(
+    state: &AppState,
+    source: &Source,
+    paths: &[String],
+) -> Result<BatchCounts, String> {
+    debug_assert!(paths.len() <= MAX_SCAN_BATCH_SIZE);
+    let mut positions: HashMap<&str, Option<usize>> =
+        paths.iter().map(|path| (path.as_str(), None)).collect();
+    let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
+    let current_source = store
+        .data
+        .sources
+        .iter()
+        .find(|s| s.id == source.id)
+        .ok_or("来源不存在")?;
+    // 删掉忽略项后，键缺失表示跳过，值为空表示尚未匹配到项目。
+    for ignored in &current_source.ignored {
+        positions.remove(ignored.as_str());
+    }
+    // 已提交快照中的项目路径经过唯一性校验。全部忽略或已找齐时不必再遍历后续项目。
+    let mut unmatched = positions.len();
+    for (index, project) in store.data.projects.iter().enumerate() {
+        if unmatched == 0 {
+            break;
+        }
+        if let Some(position) = positions.get_mut(project.path.as_str()) {
+            *position = Some(index);
+            unmatched -= 1;
+        }
+    }
+    let mut next = None;
+    let mut counts = BatchCounts::default();
+    for path in paths {
+        let Some(position) = positions.get_mut(path.as_str()) else {
+            counts.skipped += 1;
+            continue;
+        };
+        if let Some(index) = *position {
+            let current = next.as_ref().unwrap_or(&store.data);
+            let project = &current.projects[index];
+            if project.available && project.source_ids.contains(&current_source.id) {
+                counts.existing += 1;
+                continue;
+            }
+        }
+        // 副本只会追加项目或补充原位置的资料，不移动已有元素，索引在本次持锁期间有效。
+        let snapshot = next.get_or_insert_with(|| store.data.clone());
+        if merge_project_at(snapshot, path.clone(), Some(current_source), *position) {
+            *position = Some(snapshot.projects.len() - 1);
+            counts.added += 1;
+        } else {
+            counts.existing += 1;
+        }
+    }
+    if let Some(snapshot) = next {
+        store.commit(snapshot)?;
+    }
+    Ok(counts)
 }
 
 /// 按批次合并目录。获取数据锁后读取最新快照，整批无变化时不复制也不写库。
@@ -194,45 +258,7 @@ pub(crate) fn scan_entries(
         source,
         progress,
         || state.cancel.load(Ordering::Relaxed),
-        |paths| {
-            let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
-            // 遍历开始后用户仍可移除项目，必须先核对锁内最新的来源和忽略项。
-            let current_source = store
-                .data
-                .sources
-                .iter()
-                .find(|s| s.id == source.id)
-                .ok_or("来源不存在")?;
-            let mut next = None;
-            let mut counts = BatchCounts::default();
-            for path in paths {
-                // 来源快照可能早于用户的移除操作，必须按锁内最新记录计入跳过数量。
-                if current_source.ignored.contains(path) {
-                    counts.skipped += 1;
-                    continue;
-                }
-                // 与 merge_project 的路径和来源规则一致。同批内有重复路径时也只合并一次。
-                let current = next.as_ref().unwrap_or(&store.data);
-                if current.projects.iter().any(|project| {
-                    project.path == *path
-                        && project.available
-                        && project.source_ids.contains(&current_source.id)
-                }) {
-                    counts.existing += 1;
-                    continue;
-                }
-                let snapshot = next.get_or_insert_with(|| store.data.clone());
-                if merge_project(snapshot, path.clone(), Some(current_source)) {
-                    counts.added += 1;
-                } else {
-                    counts.existing += 1;
-                }
-            }
-            if let Some(snapshot) = next {
-                store.commit(snapshot)?;
-            }
-            Ok(counts)
-        },
+        |paths| merge_scan_batch(state, source, paths),
         report,
     )
 }

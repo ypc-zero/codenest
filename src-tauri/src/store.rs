@@ -213,7 +213,22 @@ pub fn normalize(path: &str) -> Result<String, String> {
 
 /// 把目录合并进快照；已有项目只补来源和可用状态，保留所有用户资料。
 pub fn merge_project(data: &mut Snapshot, path: String, source: Option<&Source>) -> bool {
-    if let Some(project) = data.projects.iter_mut().find(|p| p.path == path) {
+    let index = data.projects.iter().position(|p| p.path == path);
+    merge_project_at(data, path, source, index)
+}
+
+/// 复用已查明的路径位置，避免扫描批次中的每个目录再次线性查找整个项目列表。
+/// index 必须来自当前快照或其仅追加项目的副本，空值表示已确认是新路径。
+/// 手动添加和扫描共用资料保留、来源关联与新增默认值规则，返回是否新增。
+pub(crate) fn merge_project_at(
+    data: &mut Snapshot,
+    path: String,
+    source: Option<&Source>,
+    index: Option<usize>,
+) -> bool {
+    if let Some(index) = index {
+        let project = &mut data.projects[index];
+        debug_assert_eq!(project.path, path);
         project.available = true;
         if let Some(s) = source {
             if !project.source_ids.contains(&s.id) {
