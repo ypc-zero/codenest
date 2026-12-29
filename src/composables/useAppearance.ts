@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch, watchEffect } from 'vue'
 import { act, data, notify } from './useWorkspace'
+import { storageKey } from '@/lib/storage'
 
 /** 暖纸与冷瓷共享旧配置的 light 模式，曜石对应 dark。 */
 export const tones = { paper: '暖纸', porcelain: '冷瓷', obsidian: '曜石' } as const
@@ -8,7 +9,7 @@ export const densities = { compact: '紧凑', dense: '极致' } as const
 /** 从外框到标签使用同一组分级圆角。 */
 export const radii = { sharp: '锐利', crisp: '利落' } as const
 /** 本机视觉偏好独立于可导入导出的工作区快照。 */
-const key = 'fast-project-appearance-v1'
+const key = storageKey('appearance-v1')
 /** 仅接受已知选项，损坏的偏好不会导致应用启动失败。 */
 export function parseAppearance(json: string | null) {
   let saved: Record<string, unknown> = {}

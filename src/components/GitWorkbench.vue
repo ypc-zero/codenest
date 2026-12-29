@@ -6,6 +6,7 @@ import {
   GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert,
 } from '@lucide/vue'
 import { projectName } from '@/lib/projects'
+import { storageKey } from '@/lib/storage'
 import { copyPath, defaultTool, launch, launching, notify } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitHistory from './GitHistory.vue'
@@ -96,7 +97,7 @@ function submit(event: Event) {
 }
 
 /** 分栏偏好独立于业务快照，默认 272px，窄窗保留至少一半空间展示差异。 */
-const preferredWidth = useStorage('fast-project-git-split-v1', 272)
+const preferredWidth = useStorage(storageKey('git-split-v1'), 272)
 const dragging = ref(false)
 const splitWidth = computed(() => Math.max(190, Math.min(480, preferredWidth.value || 272)))
 

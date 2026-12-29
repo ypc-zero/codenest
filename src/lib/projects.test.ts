@@ -7,13 +7,14 @@ const defaults: Filters = { view: 'all', query: '', source: '', status: 'all', s
 
 describe('紧凑项目列表', () => {
   it('长路径保留盘符或共享主机，以及末两级目录', () => {
-    expect(projectPathLabel('E:\\Code\\Personal\\fast-project')).toBe('E:\\…\\Personal\\fast-project')
+    expect(projectPathLabel('E:\\Code\\Personal\\codenest')).toBe('E:\\…\\Personal\\codenest')
     expect(projectPathLabel('\\\\nas\\shared\\src\\api')).toBe('\\\\nas\\…\\src\\api')
     expect(projectPathLabel('C:\\src\\api')).toBe('C:\\src\\api')
   })
   it('徽标优先显示别名，支持多词目录和中文', () => {
     const [project] = previewData().projects
-    expect(projectMark(project)).toBe('FP')
+    expect(projectMark(project)).toBe('CO')
+    expect(projectMark({ ...project, alias: 'Code Nest' })).toBe('CN')
     expect(projectMark({ ...project, alias: '业务中台' })).toBe('业务')
   })
   it('区间多选遵循当前排序、包含首尾，忽略隐藏的项目', () => {
@@ -34,7 +35,7 @@ describe('项目检索与排序', () => {
     first.alias = ' zebra '
     second.alias = 'alpha'
     expect(filterProjects([first, second], { ...defaults, sort: 'name' }).map(projectName)).toEqual(['alpha', 'zebra'])
-    expect(filterProjects([first], { ...defaults, query: 'zebra fast-project' })).toEqual([first])
+    expect(filterProjects([first], { ...defaults, query: 'zebra codenest' })).toEqual([first])
   })
   it('多词跨字段匹配，英文忽略大小写', () => {
     const data = previewData()
@@ -50,7 +51,7 @@ describe('项目检索与排序', () => {
   it('未打开项目排在最后，不修改原数组', () => {
     const data = previewData(); data.projects[0].lastOpened = 0
     const result = filterProjects(data.projects, defaults)
-    expect(result.at(-1)?.name).toBe('fast-project')
-    expect(data.projects[0].name).toBe('fast-project')
+    expect(result.at(-1)?.name).toBe('codenest')
+    expect(data.projects[0].name).toBe('codenest')
   })
 })

@@ -96,6 +96,6 @@ defineExpose({ title, back })
         </div>
       </div>
     </section>
-    <p class="s-hint">Fast Project 0.1.0 · 配色偏好、密度与圆角仅保存在本机。</p>
+    <p class="s-hint">CodeNest 0.1.0 · 配色偏好、密度与圆角仅保存在本机。</p>
   </template>
 </template>

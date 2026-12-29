@@ -4,9 +4,12 @@ import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import type { Action, Project, ScanProgress, Snapshot, Tool } from '@/lib/types'
 import { previewAction, previewData } from '@/lib/preview'
+import { storageKey } from '@/lib/storage'
 
 /** 是否处于受控桌面 WebView，普通浏览器只能访问独立示例资料。 */
 export const native = isTauri()
+/** 浏览器预览与真实项目清单隔离，桌面端无需迁移示例数据。 */
+const previewKey = native ? '' : storageKey('preview-v1')
 /** 当前快照，仅在持久化成功后整体替换。 */
 export const data = ref<Snapshot>({ schemaVersion: 1, projects: [], sources: [], groups: [], tools: [], settings: { theme: 'system', editorId: null, terminalId: null, refreshOnStart: false } })
 /** 最近一次扫描事件。 */
@@ -70,7 +73,7 @@ export function act(request: Action | (() => Extract<Action, { type: 'save_proje
     const next = native
       ? await invoke<Snapshot>('apply_action', { action: clone(action) })
       : previewAction(clone(previous), clone(action))
-    if (!native) localStorage.setItem('fast-project-preview-v1', JSON.stringify(next))
+    if (!native) localStorage.setItem(previewKey, JSON.stringify(next))
     if (action.type === 'remove_projects') {
       // 实际恢复数据由后端持有，浏览器仅恢复本次操作前的演示资料。
       notify(message || '已移除管理记录', false, () => {
@@ -78,7 +81,7 @@ export function act(request: Action | (() => Extract<Action, { type: 'save_proje
         void change(async () => {
           if (native) return invoke<Snapshot>('undo_removal')
           if (toRaw(data.value) !== next) throw new Error('清单已更新，无法撤销')
-          localStorage.setItem('fast-project-preview-v1', JSON.stringify(previous))
+          localStorage.setItem(previewKey, JSON.stringify(previous))
           return previous
         }, '已撤销移除')
       })
@@ -90,7 +93,7 @@ export function act(request: Action | (() => Extract<Action, { type: 'save_proje
 /** 初始化快照和扫描监听；返回监听清理函数。 */
 export async function initialize(): Promise<() => void> {
   if (!native) {
-    try { data.value = JSON.parse(localStorage.getItem('fast-project-preview-v1') || 'null') || previewData() }
+    try { data.value = JSON.parse(localStorage.getItem(previewKey) || 'null') || previewData() }
     catch { data.value = previewData() }
     return () => {}
   }
@@ -164,7 +167,7 @@ export async function copyPath(path: string) { try { await navigator.clipboard.w
 /** 导出由原生对话框确认的位置。 */
 export async function exportConfig() {
   if (!native) { notify('请在桌面应用中导出配置', true); return }
-  try { const path = await save({ defaultPath: 'fast-project-config.json', filters: [{ name: 'JSON 配置', extensions: ['json'] }] }); if (path) { await invoke('export_config', { path }); notify('配置已导出') } }
+  try { const path = await save({ defaultPath: 'codenest-config.json', filters: [{ name: 'JSON 配置', extensions: ['json'] }] }); if (path) { await invoke('export_config', { path }); notify('配置已导出') } }
   catch (error) { notify(String(error), true) }
 }
 
@@ -180,7 +183,7 @@ export async function previewImport(): Promise<Snapshot | null> {
 export function importConfig(snapshot: Snapshot) {
   if (native) return change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份')
   return change(async () => {
-    localStorage.setItem('fast-project-preview-v1', JSON.stringify(snapshot))
+    localStorage.setItem(previewKey, JSON.stringify(snapshot))
     return snapshot
   }, '已恢复浏览器示例资料')
 }

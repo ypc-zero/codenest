@@ -2,7 +2,7 @@ import type { Action, Snapshot } from './types'
 
 /** 浏览器仅用于界面预览，示例数据与桌面真实数据库完全隔离。 */
 export function previewData(): Snapshot {
-  const names = ['fast-project', 'order-service', 'admin-console', 'design-kit', 'notes', 'scripts', 'docs-site', 'legacy-tools']
+  const names = ['codenest', 'order-service', 'admin-console', 'design-kit', 'notes', 'scripts', 'docs-site', 'legacy-tools']
   const aliases = names.map(() => '')
   const descriptions = ['本地项目管理与快捷打开', '订单接口与业务处理', '内部管理系统', '通用界面组件与设计规范', '日常学习与技术记录', '常用工具与自动化脚本', '项目使用说明与开发指南', '']
   return {

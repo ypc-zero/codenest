@@ -45,7 +45,7 @@ export async function loadGitRepository(projectId: string): Promise<GitRepositor
 /** 暂存补丁需核对列表版本，其他层传空值，按当前工作树内容读取。 */
 export async function loadGitDiff(projectId: string, change: GitChange, expected: string | null): Promise<GitDiff> {
   if (previewGit) return change.layer === 'untracked'
-    ? { kind: 'text', content: '# Fast Project\n\n本地项目与 Git 工作台' }
+    ? { kind: 'text', content: '# CodeNest\n\n本地项目与 Git 工作台' }
     : (await import('./gitPreview')).patch(change.layer === 'unstaged')
   return invoke<GitDiff>('git_file_diff', {
     projectId,

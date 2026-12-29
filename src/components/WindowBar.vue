@@ -40,8 +40,8 @@ function wheel(event: WheelEvent) {
 <template>
   <header class="titlebar" aria-label="窗口与标签栏" @mousedown="drag">
     <div class="tb-brand">
-      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic ic-sm" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M9 16v-6q0-1.5 1.5-1.5H15M9 12h4"/></svg></span>
-      <strong>Fast Project</strong>
+      <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" class="ic ic-sm" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="4"/><path d="M15 9a4 4 0 1 0 0 6" stroke-linecap="round"/></svg></span>
+      <strong>CodeNest</strong>
       <span v-if="!native" class="preview-label" title="示例资料与本机数据隔离，启动工具和扫描请使用桌面应用">预览</span>
     </div>
     <nav ref="strip" class="tb-tabs" aria-label="打开的项目" @wheel="wheel">
