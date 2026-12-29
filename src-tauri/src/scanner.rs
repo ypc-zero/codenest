@@ -143,35 +143,54 @@ pub(crate) fn walk_source(
     Ok(())
 }
 
-/// 将可独立测试的目录遍历绑定到真实数据事务与 Tauri 事件。
-fn scan_source(app: &AppHandle, source: &Source, progress: &mut Progress) -> Result<(), String> {
-    let state = app.state::<AppState>();
+/// 遍历来源并逐个合并命中的目录。进度由调用方转发，收尾的可用性复查独立执行。
+pub(crate) fn scan_entries(
+    state: &AppState,
+    source: &Source,
+    progress: &mut Progress,
+    report: impl FnMut(&Progress),
+) -> Result<(), String> {
     walk_source(
         source,
         progress,
         || state.cancel.load(Ordering::Relaxed),
         |path| {
             let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
-            let mut next = store.data.clone();
-            // 读取当前忽略项，允许用户在扫描进行中移除项目而不被再次导入。
-            let current_source = next
+            // 遍历开始后用户仍可移除项目，必须先核对锁内最新的来源和忽略项。
+            let current_source = store
+                .data
                 .sources
                 .iter()
                 .find(|s| s.id == source.id)
-                .cloned()
                 .ok_or("来源不存在")?;
             if current_source.ignored.contains(&path) {
                 return Ok(false);
             }
-            let added = merge_project(&mut next, path, Some(&current_source));
-            // ponytail: 千项目规模采用每项目短事务；性能基线不达标时再批量提交。
+            // 与 merge_project 的路径比较和合并规则保持一致。无变化时仍计为已有项目，
+            // 在复制快照前返回，省去整份数据的校验、序列化与 SQLite 写入。
+            if store.data.projects.iter().any(|project| {
+                project.path == path
+                    && project.available
+                    && project.source_ids.contains(&current_source.id)
+            }) {
+                return Ok(false);
+            }
+            // 新增、恢复可用及补关联仍在同一把锁内基于最新快照逐项提交。
+            let mut next = store.data.clone();
+            let added = merge_project(&mut next, path, Some(current_source));
             store.commit(next)?;
             Ok(added)
         },
-        |progress| {
-            let _ = app.emit("scan-progress", progress);
-        },
-    )?;
+        report,
+    )
+}
+
+/// 向工作台转发扫描进度，仅在遍历正常结束后复查本来源的项目目录。
+fn scan_source(app: &AppHandle, source: &Source, progress: &mut Progress) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    scan_entries(&state, source, progress, |progress| {
+        let _ = app.emit("scan-progress", progress);
+    })?;
     if !progress.cancelled {
         refresh_availability(&state, |p| p.source_ids.contains(&source.id))?;
     }
