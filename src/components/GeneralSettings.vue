@@ -4,6 +4,8 @@ import { Download, Upload } from '@lucide/vue'
 import { appearance, densities, effectiveTone, radii, setTone, tones as palettes } from '@/composables/useAppearance'
 import { act, clone, data, directory, exportConfig, importConfig, native, pending, previewImport, revealData, scan } from '@/composables/useWorkspace'
 import type { Snapshot } from '@/lib/types'
+// 与前端包共用版本号，避免设置面板独自保留上一次交付的版本。
+import { version as appVersion } from '../../package.json'
 
 /** 配色保留跟随系统选项，行距和圆角对应全局样式令牌。 */
 const tones = { ...palettes, system: '跟随系统' } as const
@@ -96,6 +98,6 @@ defineExpose({ title, back })
         </div>
       </div>
     </section>
-    <p class="s-hint">CodeNest 0.1.0 · 配色偏好、密度与圆角仅保存在本机。</p>
+    <p class="s-hint">CodeNest {{ appVersion }} · 配色偏好、密度与圆角仅保存在本机。</p>
   </template>
 </template>
