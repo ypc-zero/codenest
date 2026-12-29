@@ -2,17 +2,22 @@
 
 use super::{diff, files, page};
 use crate::git::{
+    advance::Comparison,
     git_command,
     history::{checked_patch, commit_diff, comparison, PAGE_LIMIT},
     GitDiff, PATCH_OPTIONS, PREVIEW_LIMIT,
 };
-use std::{collections::BTreeSet, fs, path::Path};
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
 use tempfile::TempDir;
 
-/// 仅在传入的临时目录执行样本命令，隔离系统和用户配置，显式禁用换行转换及提交签名。
-fn git(root: &Path, args: &[&str]) -> String {
-    let result = git_command(root)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
+/// 首次发布使用相同的离线样本仓库，单独覆盖新分支的完整历史、空树基点和版本校验。
+#[path = "git_publication_tests.rs"]
+mod publication;
+
+/// 为临时样本隔离系统和用户配置，显式禁用换行转换及提交签名。默认不允许任何传输协议。
+fn sample_command(root: &Path) -> Command {
+    let mut cmd = git_command(root);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
             "GIT_CONFIG_GLOBAL",
             if cfg!(windows) { "NUL" } else { "/dev/null" },
@@ -26,10 +31,13 @@ fn git(root: &Path, args: &[&str]) -> String {
             "core.autocrlf=false",
             "-c",
             "commit.gpgSign=false",
-        ])
-        .args(args)
-        .output()
-        .unwrap();
+        ]);
+    cmd
+}
+
+/// 在指定的临时仓库中执行命令，要求 Git 成功并返回去掉行尾的文本。
+fn git(root: &Path, args: &[&str]) -> String {
+    let result = sample_command(root).args(args).output().unwrap();
     assert!(
         result.status.success(),
         "样本命令失败 {args:?}：{}",
@@ -315,6 +323,7 @@ fn only_full_existing_commit_ids_are_accepted() {
     git(root, &["tag", "-a", "annotated", "-m", "附注标签"]);
     let tag = git(root, &["rev-parse", "refs/tags/annotated"]);
     let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+    let blob = git(root, &["rev-parse", "HEAD:文件"]);
     for invalid in [
         "HEAD",
         "--all",
@@ -324,8 +333,13 @@ fn only_full_existing_commit_ids_are_accepted() {
         &target.to_uppercase(),
         &"0".repeat(64),
         &tree,
+        &blob,
         &tag,
     ] {
+        assert!(
+            Comparison::for_publication(root, root, invalid).is_err(),
+            "{invalid}"
+        );
         assert!(page(root, invalid, &target, 0, 1).is_err(), "{invalid}");
         assert!(page(root, &base, invalid, 0, 1).is_err(), "{invalid}");
         assert!(files(root, invalid, &target).is_err(), "{invalid}");
@@ -519,6 +533,8 @@ fn overlapping_binary_rename_ignores_large_siblings_and_external_drivers() {
     fs::write(root.join(new), data).unwrap();
     fs::write(root.join(sibling), vec![b'x'; PREVIEW_LIMIT + 1]).unwrap();
     let target = commit(root, "二进制改名并新增大文件");
+    // 工作树中的新规则不得改变已固定目标的分类，单独生成重命名对象对时也应读取目标属性。
+    fs::write(root.join(".gitattributes"), "*.bin diff\n*.txt -diff\n").unwrap();
     for key in [
         "diff.external",
         "diff.custom.command",

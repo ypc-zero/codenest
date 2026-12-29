@@ -1,8 +1,8 @@
-//! 已获取上游的离线比较和显式快进。所有写入目标由后端重新解析，界面不能指定命令或目标引用。
+//! 固定提交的离线比较和显式快进。所有写入目标由后端重新解析，界面不能指定命令或目标引用。
 
 use super::{
     advance_guard, git_command,
-    history::{incoming, CommitFile, HistoryPage},
+    history::{self, incoming, CommitFile, HistoryPage},
     tracking::{self, Upstream},
     validate_oid,
     write::{checked_snapshot, git_directory, WriteGuard},
@@ -29,14 +29,17 @@ const NO_BASE: &str = "无法确定唯一的共同祖先，只能查看单次提
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
-    /// 提交列表中排除的一侧。预览上游时为本地 HEAD，预览推送时为上游。
+    /// 提交列表中排除的一侧。首次发布没有远端分支，以当前对象格式的全零标识表示。
     pub head: String,
     /// 待读取的一侧。预览上游时为上游，预览推送时为本地 HEAD。
     pub target: String,
-    /// 文件比较起点。单向更新时为起始提交，分叉时只接受唯一的共同祖先。
+    /// 文件比较起点。单向更新时为起始提交，分叉时只接受唯一共同祖先，首次发布时为 Git 空树。
     pub base: Option<String>,
-    /// 将项目路径、工作树与三个固定端点绑定的只读版本，不用于放行写操作。
+    /// 将比较类型、项目路径、工作树与三个固定端点绑定的只读版本，不用于放行写操作。
     pub version: String,
+    /// 仅首次发布使用全历史和空树基点。普通比较省略该字段，两种取值均参与版本校验。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    initial: bool,
 }
 
 impl Comparison {
@@ -50,18 +53,69 @@ impl Comparison {
         included: u64,
     ) -> Self {
         let base = comparison_base(root, head, target, excluded, included);
-        let version = Self::stamp(project, root, head, target, base.as_deref());
+        let version = Self::stamp(project, root, head, target, base.as_deref(), false);
         Self {
             head: head.to_owned(),
             target: target.to_owned(),
             base,
             version,
+            initial: false,
         }
     }
 
-    /// 根据原始项目路径和 Git 定位的真实工作树生成一次只读版本，不接受任意版本表达式。
-    fn stamp(project: &Path, root: &Path, head: &str, target: &str, base: Option<&str>) -> String {
-        let version = VERSIONS.hash_one((project, root, head, target, base));
+    /// 为已核实的本地 HEAD 创建首次发布快照。只统计该提交可达的历史，无法据此推断服务端缺少的对象数。
+    /// 后续翻页和文件查询只读取固定目标，即使当前分支移动也不重新解析 HEAD。
+    pub(super) fn for_publication(
+        project: &Path,
+        root: &Path,
+        target: &str,
+    ) -> Result<(Self, u64), String> {
+        incoming::validate_commits(root, &[target])?;
+        // 统一的离线命令将标准输入接到空设备。省略 -w，只计算当前仓库格式的空树标识，不写入对象。
+        let base = tracking::line(root, &["hash-object", "-t", "tree", "--stdin"])
+            .ok()
+            .flatten()
+            .filter(|oid| oid.len() == target.len() && validate_oid(oid).is_ok())
+            .ok_or("无法确定首次发布的空树标识。")?;
+        // 只传原始提交标识，忽略同名引用的歧义提示。对象丢失等错误一律拒绝发放不完整的计数。
+        let count = tracking::line(
+            root,
+            &[
+                "-c",
+                "core.warnAmbiguousRefs=false",
+                "rev-list",
+                "--count",
+                target,
+                "--",
+            ],
+        )
+        .ok()
+        .flatten()
+        .and_then(|line| line.parse::<u64>().ok())
+        .filter(|count| *count > 0)
+        .ok_or("无法统计首次发布的提交，请检查本地仓库历史是否完整。")?;
+        let head = "0".repeat(target.len());
+        let version = Self::stamp(project, root, &head, target, Some(&base), true);
+        let comparison = Self {
+            head,
+            target: target.to_owned(),
+            base: Some(base),
+            version,
+            initial: true,
+        };
+        Ok((comparison, count))
+    }
+
+    /// 比较类型由原生构造入口指定并独立绑定，普通范围即使传入全零标识也无法切换成首次发布。
+    fn stamp(
+        project: &Path,
+        root: &Path,
+        head: &str,
+        target: &str,
+        base: Option<&str>,
+        initial: bool,
+    ) -> String {
+        let version = VERSIONS.hash_one((initial, project, root, head, target, base));
         format!("{version:016x}")
     }
 
@@ -74,31 +128,35 @@ impl Comparison {
             &self.head,
             &self.target,
             self.base.as_deref(),
+            self.initial,
         );
         if version != self.version {
             return Err(CHANGED.into());
         }
+        // 只有原生签发的首次发布范围能跳过左侧提交校验，目标始终必须是本机完整提交。
+        if self.initial {
+            incoming::validate_commits(&root, &[&self.target])?;
+        }
         Ok(root)
     }
 
-    /// 按目标侧的独有提交分页，始终排除预览时另一侧的可达历史。
+    /// 普通比较排除另一侧可达的提交。首次发布以目标为唯一起点，保留合并的所有支线。
     pub fn page(&self, project: &Path, offset: u32, limit: u32) -> Result<HistoryPage, String> {
-        incoming::page(
-            &self.root(project)?,
-            &self.head,
-            &self.target,
-            offset,
-            limit,
-        )
+        let root = self.root(project)?;
+        if self.initial {
+            return history::page(&root, std::slice::from_ref(&self.target), offset, limit);
+        }
+        incoming::page(&root, &self.head, &self.target, offset, limit)
     }
 
     /// 仅比较起点和终点两棵树，排除中间提交里后来又撤销的文件改动。
     pub fn files(&self, project: &Path) -> Result<Vec<CommitFile>, String> {
-        incoming::files(
-            &self.root(project)?,
-            self.base.as_deref().ok_or(NO_BASE)?,
-            &self.target,
-        )
+        let root = self.root(project)?;
+        let base = self.base.as_deref().ok_or(NO_BASE)?;
+        if self.initial {
+            return history::comparison_files(&root, Some(base), &self.target);
+        }
+        incoming::files(&root, base, &self.target)
     }
 
     /// 补丁按需读取，不携带索引和工作区内容。重命名同时传递比较两侧的字面路径。
@@ -108,13 +166,13 @@ impl Comparison {
         path: &str,
         original_path: Option<&str>,
     ) -> Result<GitDiff, String> {
-        incoming::diff(
-            &self.root(project)?,
-            self.base.as_deref().ok_or(NO_BASE)?,
-            &self.target,
-            path,
-            original_path,
-        )
+        let root = self.root(project)?;
+        let base = self.base.as_deref().ok_or(NO_BASE)?;
+        if self.initial {
+            history::validate_paths(path, original_path)?;
+            return history::comparison_patch(&root, Some(base), &self.target, path, original_path);
+        }
+        incoming::diff(&root, base, &self.target, path, original_path)
     }
 }
 
