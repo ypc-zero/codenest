@@ -1,4 +1,4 @@
-//! 用独立的临时工作树验证首次发布后的本地配置，所有跟踪引用均由样本直接构造，无网络传输。
+//! 用独立的临时工作树验证首次发布和关联已有分支的本地配置。跟踪引用由样本直接构造，无网络传输。
 
 use super::*;
 use crate::git::write::WriteGuard;
@@ -53,15 +53,26 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// 仅设置样本远端名称和标准提取映射，不创建远端仓库，也不运行推送或获取。
+    /// 常规样本使用完整的 SHA-1 提交标识，独立于本机默认对象格式。
     fn new() -> Self {
+        Self::with_format("sha1")
+    }
+
+    /// 使用指定对象格式建立离线样本，仅设置远端名称和标准提取映射，不运行推送或获取。
+    fn with_format(format: &str) -> Self {
         let dir = tempfile::Builder::new()
             .prefix("codenest-首次发布 ")
             .tempdir()
             .unwrap();
         let common = dir.path().join(".git");
         let command = |args: &[&str]| git(dir.path(), &common, args);
-        command(&["init", "--template=", "-b", "main"]);
+        command(&[
+            "init",
+            "--template=",
+            &format!("--object-format={format}"),
+            "-b",
+            "main",
+        ]);
         command(&["commit", "--allow-empty", "-m", "本地初始提交"]);
         command(&["remote", "add", "origin", "./仅用于名称映射"]);
         let root = PathBuf::from(command(&["rev-parse", "--show-toplevel"]));
@@ -102,6 +113,162 @@ impl Fixture {
     fn install(&self, token: &str) -> Result<(), String> {
         install(&self.root, "main", "origin", &self.head, token)
     }
+
+    /// 固定本地分支和远端，只传入上层已确认的远端分支短名、预期目标提交和配置令牌。
+    fn associate(&self, remote_branch: &str, target: &str, token: &str) -> Result<(), String> {
+        install_existing(
+            &self.root,
+            "main",
+            "origin",
+            &self.head,
+            remote_branch,
+            target,
+            token,
+        )
+    }
+}
+
+/// 两端短名和提交均不同。重打包后按完整引用核对，保留无关配置、原始字节以及工作树全部现场。
+#[test]
+fn existing_upstream_uses_the_selected_remote_branch_and_its_own_commit() {
+    let repo = Fixture::new();
+    let branch = "研发/本地";
+    let remote = "团队/上游";
+    // 中间段 HEAD 是普通目录，不能与远端根下的默认分支别名混淆。
+    let upstream = "发布/HEAD/版本.2#甲;内测";
+    let reference = format!("refs/remotes/{remote}/{upstream}");
+    repo.git(&["branch", "-m", branch]);
+    repo.git(&["remote", "add", remote, "./仅用于关联"]);
+    repo.git(&["update-ref", &reference, &repo.head]);
+    repo.git(&["commit", "--allow-empty", "-m", "本地后续提交"]);
+    let head = repo.git(&["rev-parse", "HEAD"]);
+    assert_ne!(head, repo.head);
+    repo.git(&["config", &format!("branch.{branch}.pushRemote"), "origin"]);
+    repo.git(&["pack-refs", "--all"]);
+    let mut original = repo.config();
+    original.extend_from_slice(b"# keep \xff\r\n[other]\r\n\tkey = original");
+    fs::write(repo.common.join("config"), &original).unwrap();
+    let file = repo.root.join("本地修改.txt");
+    fs::write(&file, "已暂存").unwrap();
+    repo.git(&["add", "--", "本地修改.txt"]);
+    fs::write(&file, "未暂存").unwrap();
+    let refs = repo.git(&["show-ref", "--head"]);
+    let index = fs::read(repo.common.join("index")).unwrap();
+    let token = inspect(&repo.root, branch, remote, &head).unwrap();
+    let _guard = WriteGuard::repository(&repo.common).unwrap();
+    install_existing(
+        &repo.root, branch, remote, &head, upstream, &repo.head, &token,
+    )
+    .unwrap();
+
+    assert_eq!(
+        repo.git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+        reference
+    );
+    assert_eq!(repo.git(&["rev-parse", "@{upstream}"]), repo.head);
+    assert_eq!(
+        repo.git(&["config", "--get-all", &format!("branch.{branch}.remote")]),
+        remote
+    );
+    assert_eq!(
+        repo.git(&["config", "--get-all", &format!("branch.{branch}.merge")]),
+        format!("refs/heads/{upstream}")
+    );
+    assert!(repo.config().starts_with(&original));
+    assert_eq!(repo.git(&["show-ref", "--head"]), refs);
+    assert_eq!(fs::read(repo.common.join("index")).unwrap(), index);
+    assert_eq!(fs::read_to_string(file).unwrap(), "未暂存");
+    assert!(!repo.common.join("config.lock").exists());
+}
+
+/// SHA-256 目标移动不改变配置令牌。旧目标、截断到 40 位的标识和首次发布入口均不能误用新位置。
+#[test]
+fn existing_upstream_rechecks_the_full_target_even_for_the_same_branch_name() {
+    let repo = Fixture::with_format("sha256");
+    repo.track("main");
+    let token = repo.inspect().unwrap();
+    let original = repo.config();
+    let target = repo.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "远端提交"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", &target]);
+    assert_eq!(repo.inspect().unwrap(), token);
+    assert!(repo.install(&token).is_err());
+    for wrong in [&repo.head[..], &target[..40], &target[..12], "HEAD", ""] {
+        assert!(repo.associate("main", wrong, &token).is_err());
+    }
+    assert_eq!(repo.config(), original);
+    assert!(!repo.common.join("config.lock").exists());
+    repo.associate("main", &target, &token).unwrap();
+    assert_eq!(repo.git(&["rev-parse", "@{upstream}"]), target);
+    assert_eq!(repo.git(&["rev-parse", "HEAD"]), repo.head);
+}
+
+/// 即使同名本地分支和别的远端存在，所选远端仍须有独立、精确且直接指向提交的跟踪引用。
+#[test]
+fn existing_upstream_rejects_missing_indirect_or_non_commit_refs() {
+    let repo = Fixture::new();
+    let original = repo.config();
+    let token = repo.inspect().unwrap();
+    let reference = "refs/remotes/origin/release";
+    repo.git(&["update-ref", "refs/heads/release", &repo.head]);
+    repo.git(&["update-ref", "refs/remotes/other/release", &repo.head]);
+    repo.track("release/child");
+    assert!(repo.associate("release", &repo.head, &token).is_err());
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/release/child"]);
+    repo.git(&["symbolic-ref", reference, "refs/heads/release"]);
+    assert!(repo.associate("release", &repo.head, &token).is_err());
+    assert_eq!(repo.git(&["symbolic-ref", reference]), "refs/heads/release");
+    let tree = repo.git(&["rev-parse", "HEAD^{tree}"]);
+    repo.git(&["update-ref", "--no-deref", reference, &tree]);
+    assert!(repo.associate("release", &tree, &token).is_err());
+    repo.track("release");
+    repo.git(&["symbolic-ref", "refs/heads/main", "refs/heads/release"]);
+    assert!(repo.associate("release", &repo.head, &token).is_err());
+    assert_eq!(repo.config(), original);
+    assert!(!repo.common.join("config.lock").exists());
+}
+
+/// 直接存在的 HEAD、伪装完整引用或选项也不能作为短名，控制字符和动态展开语法不得进入配置。
+#[test]
+fn existing_upstream_rejects_reserved_and_injected_short_names() {
+    let repo = Fixture::new();
+    let original = repo.config();
+    let token = repo.inspect().unwrap();
+    for name in ["HEAD", "refs/heads/main", "--option", "@", &repo.head] {
+        repo.track(name);
+        assert!(repo.associate(name, &repo.head, &token).is_err(), "{name}");
+    }
+    repo.git(&["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+    repo.track("hEaD/子分支");
+    for name in ["hEaD/子分支", "", "@{-1}", "../main", "x\n[core]", "a\0b"] {
+        assert!(repo.associate(name, &repo.head, &token).is_err(), "{name}");
+    }
+    assert_eq!(repo.config(), original);
+    assert!(!repo.common.join("config.lock").exists());
+}
+
+/// 异名分支可指向同一提交。预览后出现的外部合并目标即使值相同也不能覆盖，撤去冲突后才能关联。
+#[test]
+fn existing_upstream_respects_late_settings_even_when_the_tips_match() {
+    let repo = Fixture::new();
+    repo.track("stable");
+    let original = repo.config();
+    let token = repo.inspect().unwrap();
+    let external = repo.common.join("fixture-global");
+    let entry = b"[branch \"main\"]\n\tmerge = refs/heads/stable\n";
+    fs::write(&external, entry).unwrap();
+    assert_eq!(
+        repo.associate("stable", &repo.head, &token).unwrap_err(),
+        CONFLICT
+    );
+    assert_eq!(repo.config(), original);
+    assert_eq!(fs::read(&external).unwrap(), entry);
+    assert!(!repo.common.join("config.lock").exists());
+    fs::remove_file(external).unwrap();
+    repo.associate("stable", &repo.head, &token).unwrap();
+    assert_eq!(
+        repo.git(&["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+        "refs/remotes/origin/stable"
+    );
 }
 
 /// 预览先于跟踪引用创建。安装时上层仓库互斥仍有效，两项配置同时生效，引用、HEAD 与索引均不变。
@@ -405,8 +572,11 @@ fn confirmation_cannot_be_redirected_and_errors_stay_private() {
     for remote in [
         "",
         ".",
+        "@",
+        "HEAD",
         "--option",
         "refs/remotes/origin",
+        "ReFs/remotes/origin",
         "bad..name",
         "x\n[key]",
         "https://示例.invalid/保密路径",
