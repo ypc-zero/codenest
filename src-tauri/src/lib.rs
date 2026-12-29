@@ -20,7 +20,7 @@ use tauri::{Manager, State};
 pub struct AppState {
     /// 持久化存储。
     store: Mutex<Store>,
-    /// 扫描、替换配置和修改来源共用的排他标记。
+    /// 扫描、克隆、替换配置和修改来源共用的排他标记。
     operation_busy: Arc<AtomicBool>,
     /// 用户取消请求，后台遍历在每个目录边界读取。
     cancel: AtomicBool,
@@ -33,7 +33,7 @@ impl WorkspaceOperation {
     /// 原子占用工作区，防止扫描使用已被导入或编辑替换的来源。
     fn begin(busy: &Arc<AtomicBool>) -> Result<Self, String> {
         busy.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| "正在扫描、导入或更新来源，请在当前操作结束后重试")?;
+            .map_err(|_| "正在扫描、克隆、导入或更新来源，请在当前操作结束后重试")?;
         Ok(Self(Arc::clone(busy)))
     }
 }
@@ -533,15 +533,110 @@ struct AddedProject {
 /// 在同一事务中完成目录去重、手动标记和定位，避免前端比较路径拼写。
 #[tauri::command]
 async fn add_project(state: State<'_, AppState>, path: String) -> Result<AddedProject, String> {
+    register_project(&state, &path)
+}
+
+/// 手动选择和克隆成功共用同一个项目合并与保存入口。基于最新快照写入，保留传输期间的编辑。
+fn register_project(state: &AppState, path: &str) -> Result<AddedProject, String> {
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
     let mut next = store.data.clone();
-    let (project_id, created) = store::add_manual_project(&mut next, &path)?;
+    let (project_id, created) = store::add_manual_project(&mut next, path)?;
     store.commit(next)?;
     Ok(AddedProject {
         snapshot: store.data.clone(),
         project_id,
         created,
     })
+}
+
+/// 只复制已登记的路径，包括暂时离线的项目。整个网络传输和 Git 核查期间均不占用数据锁。
+fn registered_paths(state: &AppState) -> Result<Vec<PathBuf>, String> {
+    let store = state.store.lock().map_err(|_| "数据锁异常")?;
+    Ok(store
+        .data
+        .projects
+        .iter()
+        .map(|item| PathBuf::from(&item.path))
+        .collect())
+}
+
+/// 文件与项目清单分开确认，克隆成功后即使数据库异常也保留目录并提供恢复办法。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClonedProject {
+    /// 只有已完成最终同卷改名的本机目录才会出现在成功结果中。
+    target: String,
+    /// 项目保存成功后的定位信息和最新快照，保存失败时为空。
+    added: Option<AddedProject>,
+    /// 本机登记失败时提示用户手动加入，避免泄露数据库诊断或误导用户重复下载。
+    warning: Option<&'static str>,
+}
+
+/// 入库失败不能转成克隆失败，已经落盘的文件只归用户管理。
+fn record_cloned_project(state: &AppState, path: PathBuf) -> ClonedProject {
+    let target = path.to_string_lossy().into_owned();
+    let added = register_project(state, &target).ok();
+    let warning = added.is_none().then_some(
+        "仓库已克隆，未能加入项目总览。请保留目标目录，稍后通过“添加项目”手动加入，无需重新克隆。",
+    );
+    ClonedProject {
+        target,
+        added,
+        warning,
+    }
+}
+
+/// 离线解析单个仓库来源及尚不存在的本机目录。阻塞任务异常时不转发可能包含原始输入的消息。
+#[tauri::command]
+async fn git_clone_preview(
+    state: State<'_, AppState>,
+    address: String,
+    parent: String,
+    folder: String,
+) -> Result<git::clone::Preview, String> {
+    let paths = registered_paths(&state)?;
+    let input = git::clone::Input {
+        address,
+        parent,
+        folder,
+    };
+    tauri::async_runtime::spawn_blocking(move || input.preview(&paths))
+        .await
+        .map_err(|_| "无法完成克隆预览，请重新核对来源与目录。")?
+}
+
+/// 在工作区互斥下仅执行已确认的一次克隆。守卫由阻塞任务持有，页面提前关闭也会覆盖落盘和入库。
+#[tauri::command]
+async fn git_clone_repository(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    address: String,
+    parent: String,
+    folder: String,
+    token: String,
+    operation_id: String,
+) -> Result<ClonedProject, String> {
+    let operation = WorkspaceOperation::begin(&state.operation_busy)?;
+    let job = git::clone::Job::register(&operation_id)?;
+    let paths = registered_paths(&state)?;
+    let input = git::clone::Input {
+        address,
+        parent,
+        folder,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _operation = operation;
+        let path = job.run(&input, &paths, &token)?;
+        Ok(record_cloned_project(&app.state::<AppState>(), path))
+    })
+    .await
+    .map_err(|_| "克隆任务意外中断，请先核对目标目录及项目清单。")?
+}
+
+/// 克隆开始时尚无项目编号，按操作类型及唯一任务编号取消，不影响获取和推送。
+#[tauri::command]
+fn git_cancel_clone(operation_id: String) -> Result<bool, String> {
+    git::clone::cancel(&operation_id)
 }
 
 /// 扫描请求立即返回，耗时目录访问在阻塞任务池运行并发送进度事件。
@@ -742,6 +837,9 @@ pub fn run() {
             apply_action,
             undo_removal,
             add_project,
+            git_clone_preview,
+            git_clone_repository,
+            git_cancel_clone,
             git_repository,
             git_init_preview,
             git_initialize,

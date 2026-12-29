@@ -33,14 +33,20 @@ uuid = { version = "1", features = ["v4"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-# 手动 Fetch 使用独立的作业对象管理进程树，并通过管道非阻塞读取诊断信息。
+# 传输使用独立作业管理进程树和诊断管道。配置及克隆按磁盘、目录和文件句柄核对，
+# 通过系统的相对创建与改名操作保证同卷落盘时不会替换已有目录。
 windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Pipes",
     "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }
 
 [profile.release]

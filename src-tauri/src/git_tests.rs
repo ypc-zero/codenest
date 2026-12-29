@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "git_advance_tests.rs"]
 mod advance_tests;
+#[path = "git_clone_tests.rs"]
+mod clone_tests;
 #[path = "git_fetch_tests.rs"]
 mod fetch_tests;
 #[path = "git_branch_tests.rs"]

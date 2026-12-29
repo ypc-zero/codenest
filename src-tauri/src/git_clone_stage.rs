@@ -25,6 +25,16 @@ pub(super) struct Destination {
     parent_id: platform::Identity,
 }
 
+/// 用文件系统分配的标识绑定本机来源和实际 Git 管理目录，防止同名目录重建后沿用旧预览。
+#[derive(Hash)]
+pub(super) struct DirectoryId(platform::Identity);
+
+/// 来源与输出父目录共用同一条本机目录检查路径。身份只参与进程内复核，不传到页面。
+pub(super) fn identity(path: &Path) -> Result<DirectoryId, String> {
+    let guard = Parent::open(path)?;
+    platform::identity(&guard.directory).map(DirectoryId)
+}
+
 /// 从盘根逐级打开，保证遇到重解析点时还未探测它的下级路径。
 #[derive(Debug)]
 struct Parent {
@@ -122,6 +132,15 @@ impl Destination {
     /// 返回确认时的完整目标路径。预览和传输均不预创建此目录。
     pub(super) fn target(&self) -> &Path {
         &self.target
+    }
+
+    /// 已存在的父目录可能使用 Windows 短文件名。在固定身份期间展开为工作台保存的长路径，
+    /// 再拼接尚未创建的末级名称，避免把同一目录误认为另一个可用位置。
+    pub(super) fn resolved_target(&self) -> Result<PathBuf, String> {
+        let _guard = self.parent()?;
+        let parent = self.target.parent().and_then(Path::to_str).ok_or(CHANGED)?;
+        let resolved = crate::store::normalize(parent).map_err(|_| CHANGED)?;
+        Ok(PathBuf::from(resolved).join(self.target.file_name().ok_or(CHANGED)?))
     }
 
     /// 再次从根目录核对，拒绝预览后的原址重建或换入的链接。

@@ -262,7 +262,18 @@ pub(in crate::git) fn connection(
         "config", "--null", "--get-regexp",
         r"^(credential|http)\..+|^remote\..+\.(proxy|proxyauthmethod|promisor)$|^core\.sshcommand$|^ssh\.variant$|^protocol(\..+)?\.allow$",
     ])?.unwrap_or_default();
-    let text = std::str::from_utf8(&values).map_err(|_| ADDRESS)?;
+    connection_settings(&values, remote, protocol, address)
+}
+
+/// 已有工作树从本机仓库读取，首次克隆只从目标位置适用的系统和用户配置读取。
+/// 仅挑选指定协议与远端需要的设置，避免继承额外的 URL 重写和钩子。
+pub(in crate::git) fn connection_settings(
+    values: &[u8],
+    remote: &str,
+    protocol: &str,
+    address: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let text = std::str::from_utf8(values).map_err(|_| ADDRESS)?;
     let mut options = Vec::new();
     let mut fallback = None;
     let mut allowed = None;

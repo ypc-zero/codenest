@@ -441,6 +441,45 @@ fn scan_entries_propagates_write_failure() {
     assert!(state.store.lock().unwrap().data.projects.is_empty());
 }
 
+/// 模拟克隆结束前后的数据库写入，确认已有资料与恢复路径都保留，数据库错误也不回传给页面。
+#[test]
+fn clone_record_survives_sqlite_failure_and_allows_manual_recovery() {
+    let fixture = Fixture::new();
+    let state = scan_state(&fixture, Vec::new());
+    let path = fixture.directory("克隆结果");
+    let marker = PathBuf::from(&path).join("README.md");
+    fs::write(&marker, "保留内容").unwrap();
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER clone_fail BEFORE UPDATE ON application_state BEGIN
+             SELECT RAISE(ABORT, 'private-database-detail');
+         END;",
+    )
+    .unwrap();
+    let result = crate::record_cloned_project(&state, PathBuf::from(&path));
+    assert!(result.added.is_none());
+    assert_eq!(result.target, path);
+    assert!(result.warning.unwrap().contains("无需重新克隆"));
+    assert!(!serde_json::to_string(&result)
+        .unwrap()
+        .contains("private-database-detail"));
+    assert!(crate::registered_paths(&state).unwrap().is_empty());
+    assert_eq!(fs::read_to_string(marker).unwrap(), "保留内容");
+    db.execute_batch("DROP TRIGGER clone_fail").unwrap();
+    let recovered = crate::register_project(&state, &path).unwrap();
+    assert!(recovered.created && recovered.snapshot.projects[0].manual);
+    let same = crate::record_cloned_project(&state, PathBuf::from(&path));
+    assert!(same.warning.is_none());
+    let added = same.added.unwrap();
+    assert!(!added.created);
+    assert_eq!(added.project_id, recovered.project_id);
+    drop(db);
+    drop(state);
+    let store = Store::open(fixture.root.join("db"), None).unwrap();
+    assert_eq!(store.data.projects.len(), 1);
+    assert_eq!(store.data.projects[0].path, path);
+}
+
 /// 真正遍历磁盘以验证深度、隐藏目录、排除名、忽略项和取消。
 #[test]
 fn scanner_respects_depth_exclusions_and_cancellation() {

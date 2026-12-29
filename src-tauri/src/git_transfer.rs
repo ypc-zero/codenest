@@ -25,6 +25,8 @@ pub(super) enum Kind {
     Fetch,
     /// 只向已明确确认的一个远端分支发送一个固定提交。
     Push,
+    /// 尚未生成项目编号的克隆任务，独立工作区互斥和本次 UUID 共同隔离。
+    Clone,
 }
 
 /// 活跃任务的唯一身份。关联工作树的互斥由仓库写入锁另行保证。
@@ -108,6 +110,7 @@ impl Task {
             Kind::Push => {
                 format!("推送{cause}。远端可能已更新，请先获取并核对分支，不要直接重试。")
             }
+            Kind::Clone => format!("克隆{cause}，没有加入项目。请核对目标目录后再试。"),
         })
     }
 
@@ -124,6 +127,22 @@ impl Task {
     pub(super) fn download(&self, command: Command) -> Result<(), String> {
         fetch_process::execute(command, &self.stop, self.remaining()?)?;
         self.remaining().map(|_| ())
+    }
+
+    /// 克隆只在临时目录检出。取消、超时或缺少完整的进程结果均不进入落盘阶段。
+    pub(super) fn clone_into(&self, command: Command) -> Result<(), String> {
+        let result = fetch_process::execute(command, &self.stop, self.remaining()?);
+        self.remaining()?;
+        result.map_err(|reason| {
+            // 进程监控仅返回固定诊断。保留认证和连接分类，其他错误不透出传输地址或进程参数。
+            if reason.contains("认证") || reason.contains("连接远端") {
+                reason
+            } else if reason.contains("访问权限") {
+                "无法访问仓库或保存文件，请检查仓库地址和目录权限。".into()
+            } else {
+                "克隆失败，请检查仓库地址、默认分支、访问权限和磁盘空间。".into()
+            }
+        })
     }
 
     /// 跟踪传输的进程树。若 Git 已返回成功的回执，稍晚送达的取消请求不能把远端成功说成失败。
