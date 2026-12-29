@@ -23,6 +23,8 @@ const CANCELLED: &str = "获取已取消，本地引用可能已变化，请刷�
 const TIMED_OUT: &str = "获取超时，本地引用可能已变化，请刷新后重试。";
 /// 进程或管道异常时不转发系统错误，其中可能包含命令行、地址或路径。
 const MONITOR_FAILED: &str = "无法继续监控 Git 获取进程，请刷新并检查本地引用。";
+/// 同一个本机引用检查用于两种发送模式；首次发布可将此类错误进一步提示为同名冲突。
+pub(super) const PUSH_REFERENCE: &str = "远端分支与预览不符或无法更新，请先获取核对。";
 
 /// 执行一次调用方准备好的 Fetch。只观察退出码，不接收交互输入，也不向外传递原始输出。
 /// 超时从进入函数开始计时，所有提前返回路径都由进程守卫清理本次启动的进程树。
@@ -181,7 +183,7 @@ impl Diagnostics {
         {
             Failure::Other if pushing => "推送未得到完整回执，请检查远端设置和接收规则。",
             Failure::Permission if pushing => "远端拒绝写入，请检查仓库权限和分支保护规则。",
-            Failure::Reference if pushing => "远端分支与预览不符或无法更新，请先获取核对。",
+            Failure::Reference if pushing => PUSH_REFERENCE,
             Failure::Other => "Git 获取失败，请检查远端设置并刷新仓库状态。",
             Failure::Network => "无法连接远端，请检查网络、代理和证书设置。",
             Failure::Permission => "Git 获取失败，请检查仓库和本地目录的访问权限。",

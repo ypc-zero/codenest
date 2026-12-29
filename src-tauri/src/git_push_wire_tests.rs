@@ -45,7 +45,7 @@ fn send(
         remote: "east",
         destination,
         head,
-        previous,
+        previous: Some(previous),
         protocol: "file",
         settings: &[("remote.east.url".into(), bare.0.display().to_string())],
     }

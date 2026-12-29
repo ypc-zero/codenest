@@ -13,6 +13,9 @@ use std::{fs, io, path::Path, process::Command};
 const UNKNOWN: &str = "无法确认远端是否已更新，请先获取并核对分支，不要直接重试。";
 /// Git 对于已失效的目标可能不给出更新行，旧确认不能用于重建远端分支或更新新目标。
 const STALE: &str = "远端分支与预览不符或拒绝更新，请先获取核对。";
+/// 首次发布不得改写现有分支，也不能在服务端未新建引用时顺便写入跟踪配置。
+const OCCUPIED: &str =
+    "远端可能已有同名分支，本次未能新建。请先获取并核对分支，再决定是否在终端设置上游。";
 /// 接收端明确拒绝与传输中断需要不同的恢复步骤，原始诊断中可能包含私有路径或凭据。
 const REJECTED: &str = "远端拒绝更新，请核对分支保护规则、接收钩子和写入权限。";
 /// 隔离仓库不允许静默跳过用户的发布策略。
@@ -89,8 +92,8 @@ pub(super) struct Update<'a> {
     pub destination: &'a str,
     /// 本地预览的完整提交对象，不在子进程中再次读取 HEAD。
     pub head: &'a str,
-    /// 用户核对过的远端跟踪位置。
-    pub previous: &'a str,
+    /// 普通推送必须提供已核对的非零旧提交。只有首次发布使用 None，要求服务端引用不存在。
+    pub previous: Option<&'a str>,
     /// 由 Git 预检解析的单一协议。
     pub protocol: &'a str,
     /// 仅包含已核对的已展开地址和必要的连接配置。
@@ -123,9 +126,13 @@ impl Update<'_> {
     /// 逐个建立命令参数，显式关闭追加标签、递归子模块、强推和清理操作。
     fn command(&self, sandbox: &Sandbox) -> Result<Command, String> {
         validate_oid(self.head)?;
-        validate_oid(self.previous)?;
-        if self.head.len() != self.previous.len()
-            || self.head == self.previous
+        if let Some(old) = self.previous {
+            validate_oid(old)?;
+            if old.len() != self.head.len() || old == self.head || old.bytes().all(|b| b == b'0') {
+                return Err(STALE.into());
+            }
+        }
+        if self.head.bytes().all(|b| b == b'0')
             || !self.destination.starts_with("refs/heads/")
             || self.destination.contains(':')
             || self
@@ -136,9 +143,14 @@ impl Update<'_> {
             return Err(STALE.into());
         }
         let mut cmd = transport::connect(sandbox.command(self.root), self.settings, self.protocol);
+        // pre-push 对新建引用使用与当前仓库对象格式等长的全零旧值。仍交给 Git 执行普通更新。
+        let previous = self
+            .previous
+            .map(str::to_owned)
+            .unwrap_or_else(|| "0".repeat(self.head.len()));
         let expected = format!(
-            "{} {} {} {}",
-            self.head, self.head, self.destination, self.previous
+            "{} {} {} {previous}",
+            self.head, self.head, self.destination
         );
         cmd.env("CODENEST_PUSH_EXPECT", expected)
             .args([
@@ -157,12 +169,18 @@ impl Update<'_> {
         Ok(cmd)
     }
 
-    /// 只接受一个匹配完整 refspec 且表示普通快进的成功回执。Git 的摘要和远端输出绝不发往页面。
+    /// 仅接受一个匹配完整 refspec 的预期动作，区分普通快进与首次新建。绝不以“已同步”代替成功。
     fn verify(&self, receipt: GitOutput) -> Result<(), String> {
         if receipt.stdout.len() > ERROR_LIMIT {
             return Err(UNKNOWN.into());
         }
         let spec = format!("{}:{}", self.head, self.destination);
+        let success = if self.previous.is_none() { b'*' } else { b' ' };
+        let stale = if self.previous.is_none() {
+            OCCUPIED
+        } else {
+            STALE
+        };
         let mut rows = receipt
             .stdout
             .split(|b| *b == b'\n')
@@ -178,14 +196,17 @@ impl Update<'_> {
             }
             let summary = fields.next().unwrap_or_default();
             match status[0] {
-                b' ' if receipt.status.success() => return Ok(()),
+                code if code == success && receipt.status.success() => return Ok(()),
                 b'!' if summary.starts_with(b"[remote rejected]") => return Err(REJECTED.into()),
-                b'!' if summary.starts_with(b"[rejected]") => return Err(STALE.into()),
-                b'=' => return Err(STALE.into()),
+                b'!' if summary.starts_with(b"[rejected]") => return Err(stale.into()),
+                b'=' => return Err(stale.into()),
                 _ => return Err(UNKNOWN.into()),
             }
         }
         if !receipt.status.success() && !receipt.stderr.is_empty() {
+            if self.previous.is_none() && receipt.stderr == super::fetch_process::PUSH_REFERENCE {
+                return Err(OCCUPIED.into());
+            }
             return Err(format!("{}{}", receipt.stderr, UNKNOWN));
         }
         Err(UNKNOWN.into())

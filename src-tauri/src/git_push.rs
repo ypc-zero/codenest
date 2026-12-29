@@ -1,4 +1,4 @@
-//! 查看本地独有的提交，单独确认后向已配置上游发送当前分支。预览和分页全程离线。
+//! 查看本地独有的提交，单独确认后发送到已配置的上游，或仅新建远端同名分支。预览和分页全程离线。
 //! 传输结果与本机跟踪引用的写入结果分别核对，不因本机更新失败而重复发送。
 
 use super::{
@@ -8,6 +8,7 @@ use super::{
     push_wire::{self, Update},
     tracking::{self, Upstream},
     transfer::{self, Kind, Task},
+    upstream_setup,
     write::{self, WriteGuard},
     GitRepository, Worktree,
 };
@@ -24,6 +25,10 @@ static VERSIONS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 const CHANGED: &str = "工作树、分支、上游或推送配置已变化，请刷新后重新预览推送。";
 /// 服务端已经返回明确的成功回执，本机状态不明时必须保留外部变动。
 const REFRESH: &str = "推送已成功，但本地跟踪状态未能同步。请先获取并核对分支，不要重复推送。";
+/// 新分支已经发出时不得自动重发、删除远端分支，或回滚其他进程刚写入的配置。
+const PUBLISHED: &str = "发布已成功，但本地跟踪设置未能核实。请先获取并核对同名远端分支，必要时在终端设置上游，不要重复发布。";
+/// 上游配置和本机引用必须都处于可首次发布的状态。
+const NOT_NEW: &str = "已有上游配置或同名跟踪分支。请先获取并核对跟踪设置，不能按新分支发布。";
 
 /// 浏览和确认共用的脱敏模型。反向比较排除已知上游，目标是实际检出的完整本地提交。
 #[derive(Debug, Serialize)]
@@ -33,15 +38,15 @@ pub struct PushPreview {
     pub root: String,
     /// 当前检出的本地短分支名。
     pub branch: String,
-    /// 本机保存的跟踪分支显示名。
+    /// 已有或拟建立的上游显示名。
     pub upstream: String,
-    /// 由上游映射确定的单个已配置远端。
+    /// 普通推送由上游映射确定，首次发布由用户在已有远端中选择。
     pub remote: String,
     /// 服务端目标引用的全名，允许与本地分支不同名。
     pub destination: String,
     /// 协议与主机说明，绝不展示原始地址或认证信息。
     pub endpoint: String,
-    /// 本地独有提交总数，也是翻页的总量。
+    /// 普通推送为本地独有提交总数，首次发布为当前分支可达提交总数。均用于翻页。
     pub ahead: u64,
     /// 上游独有提交数，非零时禁止推送。
     pub behind: u64,
@@ -61,6 +66,8 @@ struct Plan {
     common: PathBuf,
     /// 只在通过地址和范围检查后才存在的连接快照。
     connection: Option<Connection>,
+    /// 仅首次发布且全部检查通过时，保存用于后续安装上游的配置版本。
+    setup: Option<String>,
 }
 
 /// 无法完整验证检出、历史或本机策略时不发送代码。允许存在普通暂存、未暂存和未跟踪内容。
@@ -225,6 +232,77 @@ impl Plan {
             view,
             common,
             connection,
+            setup: None,
+        })
+    }
+
+    /// 首次发布不能沿用常规跟踪关系。只读解析一个现有远端，预览本地完整历史，禁止把丢失上游
+    /// 或已缓存的同名目标当作新分支，服务器是否已有同名分支则在确认后由引用检查判断。
+    fn publication(project: &Path, expected: &str, remote: &str) -> Result<Self, String> {
+        let snapshot = write::checked_snapshot(project, expected).map_err(|_| CHANGED)?;
+        let head = snapshot
+            .head_oid
+            .as_deref()
+            .ok_or("请创建首次提交后再发布分支。")?;
+        if snapshot.head_state != "branch" {
+            return Err("请先检出本地分支，再预览发布。".into());
+        }
+        let root = Path::new(&snapshot.root);
+        let branch = &snapshot.branch;
+        let tracking = tracking::read(project)?;
+        if tracking.root != snapshot.root || tracking.branch != *branch || tracking.state != "none"
+        {
+            return Err(NOT_NEW.into());
+        }
+        if !tracking.remotes.iter().any(|name| name == remote) {
+            return Err("请选择一个已配置的远端，再预览发布。".into());
+        }
+        let common = common_dir(root)?;
+        let destination = format!("refs/heads/{branch}");
+        let connection = push_target::select(root, branch, remote, &destination)?;
+        if !connection.points_to(head, None) {
+            return Err(NOT_NEW.into());
+        }
+        let (comparison, ahead) = Comparison::for_publication(project, root, head)?;
+        let config = check_repository(root, &snapshot, &common)
+            .and_then(|_| upstream_setup::inspect(root, branch, remote, head));
+        let blocked_reason = config.as_ref().err().cloned();
+        let setup = config.ok();
+        let token = setup.as_ref().map(|config| {
+            let version = VERSIONS.hash_one((
+                "publish",
+                project,
+                root,
+                &common,
+                expected,
+                branch,
+                remote,
+                head,
+                &connection.version,
+                &comparison.version,
+                ahead,
+                config,
+            ));
+            format!("publish-{version:016x}")
+        });
+        let view = PushPreview {
+            upstream: format!("{remote}/{branch}"),
+            root: snapshot.root,
+            branch: snapshot.branch,
+            remote: remote.to_owned(),
+            destination,
+            endpoint: connection.endpoint.clone(),
+            ahead,
+            behind: 0,
+            comparison,
+            blocked_reason,
+            token,
+        };
+        Ok(Self {
+            view,
+            common,
+            connection: Some(connection),
+            setup,
         })
     }
 
@@ -234,8 +312,12 @@ impl Plan {
         expected: &str,
         token: &str,
         common: &Path,
+        publish_to: Option<&str>,
     ) -> Result<Self, String> {
-        let plan = Self::read(project, expected)?;
+        let plan = match publish_to {
+            Some(remote) => Self::publication(project, expected, remote)?,
+            None => Self::read(project, expected)?,
+        };
         if plan.common != common || plan.view.token.as_deref() != Some(token) {
             return Err(CHANGED.into());
         }
@@ -256,6 +338,16 @@ impl Plan {
             return Err(CHANGED.into());
         }
         check_repository(root, &snapshot, &self.common)?;
+        if let Some(config) = &self.setup {
+            // 公共配置文件的身份、字节和写锁也参与检查。外部配置变化另由连接快照核对。
+            upstream_setup::recheck(
+                root,
+                &snapshot.branch,
+                &self.view.remote,
+                &self.view.comparison.target,
+                config,
+            )?;
+        }
         self.connection
             .as_ref()
             .ok_or(CHANGED)?
@@ -271,7 +363,10 @@ impl Plan {
             remote: &self.view.remote,
             destination: &self.view.destination,
             head: &self.view.comparison.target,
-            previous: &self.view.comparison.head,
+            previous: self
+                .setup
+                .is_none()
+                .then_some(self.view.comparison.head.as_str()),
             protocol: connection.protocol,
             settings: &connection.settings,
         })
@@ -284,13 +379,21 @@ impl Plan {
         let reference = &self.connection.as_ref().ok_or(CHANGED)?.reference;
         let head = &view.comparison.target;
         let previous = &view.comparison.head;
+        let edit = if self.setup.is_some() {
+            format!("create {reference} {head}")
+        } else {
+            format!("update {reference} {head} {previous}")
+        };
         let input = format!(
-            "start\nverify refs/heads/{} {head}\nupdate {reference} {head} {previous}\nprepare\ncommit\n",
-            view.branch,
+            "start\nverify refs/heads/{} {head}\n{edit}\nprepare\ncommit\n",
+            view.branch
         );
         let mut cmd = git_command(root);
         cmd.args(["update-ref", "--no-deref", "--stdin", "-m", "CodeNest Push"]);
         let warning = write::execute(cmd, Some(&input)).map_err(|_| REFRESH)?;
+        if let Some(config) = &self.setup {
+            upstream_setup::install(root, &view.branch, &view.remote, head, config)?;
+        }
         let actual = tracking::read(root)?;
         let after = actual.pair.ok_or(REFRESH)?;
         if !warning.is_empty()
@@ -320,6 +423,15 @@ pub fn preview(project: &Path, expected: &str) -> Result<PushPreview, String> {
     Ok(Plan::read(project, expected)?.view)
 }
 
+/// 首次发布只预览单一远端上的当前同名分支，不能传入任意 URL 和目标引用。
+pub fn publication_preview(
+    project: &Path,
+    expected: &str,
+    remote: &str,
+) -> Result<PushPreview, String> {
+    Ok(Plan::publication(project, expected, remote)?.view)
+}
+
 /// 已登记的推送任务。取消、超时和工作线程退出时自动释放操作编号。
 pub struct Job(Task);
 
@@ -336,13 +448,35 @@ impl Job {
         expected: &str,
         token: &str,
     ) -> Result<Option<String>, String> {
+        self.send(project, expected, token, None)
+    }
+
+    /// 首次发布只允许新建当前同名分支。确认时不接收前端选择的提交、别名或配置内容。
+    pub fn publish(
+        &self,
+        project: &Path,
+        expected: &str,
+        remote: &str,
+        token: &str,
+    ) -> Result<Option<String>, String> {
+        self.send(project, expected, token, Some(remote))
+    }
+
+    /// 两种发送共用仓库互斥、取消和回执。仅收到明确成功后，才发布跟踪引用与可选的上游配置。
+    fn send(
+        &self,
+        project: &Path,
+        expected: &str,
+        token: &str,
+        publish_to: Option<&str>,
+    ) -> Result<Option<String>, String> {
         let common = self
             .0
             .local(|| common_dir(&Worktree::find_root(project)?))?;
         let _guard = WriteGuard::repository(&common)?;
         let plan = self
             .0
-            .local(|| Plan::confirmed(project, expected, token, &common))?;
+            .local(|| Plan::confirmed(project, expected, token, &common, publish_to))?;
         let recheck = || plan.recheck(project, expected);
         plan.update()?.send(&self.0, recheck)?;
         let sync = self
@@ -350,7 +484,12 @@ impl Job {
             .local(recheck)
             .and_then(|_| self.0.finish())
             .and_then(|_| plan.sync_tracking());
-        Ok(sync.err().map(|_| REFRESH.to_owned()))
+        let warning = if publish_to.is_some() {
+            PUBLISHED
+        } else {
+            REFRESH
+        };
+        Ok(sync.err().map(|_| warning.to_owned()))
     }
 }
 

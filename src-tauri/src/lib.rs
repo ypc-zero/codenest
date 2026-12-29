@@ -257,7 +257,38 @@ async fn git_push_current(
     .await
 }
 
-/// 申请取消指定推送。连接断开不能证明服务端没有收到更新。
+/// 离线核对已有远端、当前分支的可达历史、最终文件和本机配置条件，不推断服务端是否同名。
+#[tauri::command]
+async fn git_publish_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+) -> Result<git::push::PushPreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::push::publication_preview(&dir, &expected, &remote)
+    })
+    .await
+}
+
+/// 确认后仅在指定远端新建同名分支，再在本机设置上游。服务端成功后不会重复发送。
+#[tauri::command]
+async fn git_publish_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    token: String,
+    operation_id: String,
+) -> Result<Option<String>, String> {
+    let job = git::push::Job::register(&project_id, &operation_id)?;
+    run_project_git(&state, &project_id, move |dir| {
+        job.publish(&dir, &expected, &remote, &token)
+    })
+    .await
+}
+
+/// 申请取消指定的普通推送或首次发布。连接断开不能证明服务端没有收到更新。
 #[tauri::command]
 fn git_cancel_push(project_id: String, operation_id: String) -> Result<bool, String> {
     git::push::cancel(&project_id, &operation_id)
@@ -728,6 +759,8 @@ pub fn run() {
             git_fast_forward,
             git_push_preview,
             git_push_current,
+            git_publish_preview,
+            git_publish_branch,
             git_cancel_push,
             git_fetch_preview,
             git_fetch_remote,

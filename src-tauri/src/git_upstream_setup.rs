@@ -34,6 +34,14 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// 预览和传输前后都尊重其他 Git 客户端的配置锁。即使锁指向悬空链接也不能接管。
+    fn unlocked(&self) -> Result<(), String> {
+        match fs::symlink_metadata(self.location.common.join("config.lock")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            _ => Err(LOCKED.into()),
+        }
+    }
+
     /// 严格从调用方给出的 Git 根目录重新发现仓库，拒绝退回到父仓库或经链接重定向。
     fn read(root: &Path, branch: &str, remote: &str, head: &str) -> Result<Self, String> {
         let location = Location::discover(root).map_err(|_| CHANGED)?;
@@ -174,13 +182,25 @@ pub(super) fn inspect(
 ) -> Result<String, String> {
     validate(root, branch, remote, head)?;
     let snapshot = Snapshot::read(root, branch, remote, head)?;
-    match fs::symlink_metadata(snapshot.location.common.join("config.lock")) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        _ => return Err(LOCKED.into()),
-    }
+    snapshot.unlocked()?;
     require_empty(&snapshot.location, branch)?;
     check_refs(root, branch, None, head)?;
     Ok(snapshot.token)
+}
+
+/// 传输前后快速复核配置文件本身和锁。调用方同时核对有效配置来源、分支和引用。
+pub(super) fn recheck(
+    root: &Path,
+    branch: &str,
+    remote: &str,
+    head: &str,
+    token: &str,
+) -> Result<(), String> {
+    let snapshot = Snapshot::read(root, branch, remote, head)?;
+    if snapshot.token != token {
+        return Err(CHANGED.into());
+    }
+    snapshot.unlocked()
 }
 
 /// 在调用方已持有的仓库写锁内执行。公共配置锁覆盖草稿生成与最后一次检查，整对配置原子生效。
