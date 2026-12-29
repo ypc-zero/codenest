@@ -1,7 +1,7 @@
 use crate::{
     launcher,
     model::*,
-    scanner::{walk_source, Progress},
+    scanner::{scan_entries, walk_source, Progress},
     store::{self, Action, Store},
 };
 use std::{
@@ -238,6 +238,150 @@ fn launcher_preserves_argument_boundaries_and_template_literals() {
     assert!(validate_template("{unknown}").is_err());
     assert!(validate_template("{project_path}").is_ok());
     assert!(launcher::resolve_program("anything.cmd").is_none());
+}
+
+/// 将扫描来源写入独立的真实数据库，扫描期间与工作台共用同一套锁和事务逻辑。
+fn scan_state(fixture: &Fixture, sources: Vec<Source>) -> crate::AppState {
+    let mut store = Store::open(fixture.root.join("db"), None).unwrap();
+    let mut data = store.data.clone();
+    data.sources = sources;
+    store.commit(data).unwrap();
+    crate::AppState {
+        store: std::sync::Mutex::new(store),
+        operation_busy: Default::default(),
+        cancel: Default::default(),
+    }
+}
+
+/// 在来源收尾前统计真实快照写入，防止可用性复查或来源时间更新掩盖逐项合并的行为。
+#[test]
+fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
+    let fixture = Fixture::new();
+    let mut outer = source(fixture.directory("来源"));
+    outer.depth = 2;
+    let mut inner = source(fixture.directory("来源/子目录"));
+    inner.id = "inner".into();
+    let shared = fixture.directory("来源/子目录/共享项目");
+    let state = scan_state(&fixture, vec![outer.clone(), inner.clone()]);
+
+    // 快照行已存在。即使重复提交完全相同的 JSON，SQLite 的更新触发器也会计数。
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TABLE scan_writes (n INTEGER NOT NULL);
+         INSERT INTO scan_writes VALUES (0);
+         CREATE TRIGGER count_writes AFTER UPDATE ON application_state BEGIN
+             UPDATE scan_writes SET n = n + 1;
+         END;",
+    )
+    .unwrap();
+    let writes = || {
+        db.query_row("SELECT n FROM scan_writes", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let scan = |rule: &Source| {
+        let mut progress = Progress::default();
+        scan_entries(&state, rule, &mut progress, |_| {}).unwrap();
+        (progress.added, progress.existing)
+    };
+    assert_eq!(scan(&outer), (2, 0));
+    assert_eq!(writes(), 2);
+    assert_eq!(scan(&outer), (0, 2));
+    assert_eq!(writes(), 2);
+
+    // 模拟上次扫描后已保存的用户资料和失效标记，下一次命中只应恢复这一个项目。
+    {
+        let mut store = state.store.lock().unwrap();
+        let mut next = store.data.clone();
+        let project = next.projects.iter_mut().find(|p| p.path == shared).unwrap();
+        project.alias = "保留别名".into();
+        project.available = false;
+        store.commit(next).unwrap();
+    }
+    let before = writes();
+    assert_eq!(scan(&outer), (0, 2));
+    assert_eq!(writes(), before + 1);
+    // 先单独确认恢复已落盘，防止补关联时顺带恢复可用性而误报通过。
+    // 直接读取快照，避免 Store::open 根据目录是否存在重算可用性。
+    let saved_project = || {
+        let json: String = db
+            .query_row(
+                "SELECT payload FROM application_state WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let saved: Snapshot = serde_json::from_str(&json).unwrap();
+        saved
+            .projects
+            .into_iter()
+            .find(|p| p.path == shared)
+            .unwrap()
+    };
+    assert!(saved_project().available);
+    assert_eq!(scan(&inner), (0, 1));
+    assert_eq!(writes(), before + 2);
+    assert_eq!(scan(&inner), (0, 1));
+    assert_eq!(writes(), before + 2);
+    let project = saved_project();
+    assert!(project.available);
+    assert_eq!(project.alias, "保留别名");
+    assert_eq!(project.source_ids, vec![outer.id, inner.id]);
+}
+
+/// 扫描在进度回调中穿插用户移除，后续命中必须遵循最新忽略项，不得重新导入。
+#[test]
+fn scan_entries_respects_removal_between_directories() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    fixture.directory("来源/甲");
+    fixture.directory("来源/乙");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+
+    // 进度在来源之间累计，前一来源已访问 15 个目录，本来源首个命中便触发第 16 项通知。
+    let mut progress = Progress {
+        processed: 15,
+        ..Default::default()
+    };
+    scan_entries(&state, &rule, &mut progress, |event| {
+        assert_eq!((event.processed, event.existing), (16, 1));
+        let mut store = state.store.try_lock().expect("报告进度前应释放数据锁");
+        // 一次移除两项，使测试不依赖文件系统的目录枚举顺序。
+        let ids = store.data.projects.iter().map(|p| p.id.clone()).collect();
+        store.commit_action(Action::RemoveProjects { ids }).unwrap();
+    })
+    .unwrap();
+    assert_eq!(
+        (progress.added, progress.existing, progress.skipped),
+        (0, 2, 0)
+    );
+    let store = state.store.lock().unwrap();
+    assert!(store.data.projects.is_empty());
+    assert_eq!(store.data.sources[0].ignored.len(), 2);
+}
+
+/// 新项目提交失败时，保留原内存快照且不把失败项计为已处理成功。
+#[test]
+fn scan_entries_propagates_write_failure() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    fixture.directory("来源/项目");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = rusqlite::Connection::open(fixture.root.join("db/projects.sqlite3")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_write BEFORE UPDATE ON application_state BEGIN
+             SELECT RAISE(ABORT, '模拟写入失败');
+         END;",
+    )
+    .unwrap();
+    let mut progress = Progress::default();
+    let error = scan_entries(&state, &rule, &mut progress, |_| {}).unwrap_err();
+    assert!(error.contains("模拟写入失败"));
+    assert_eq!(
+        (progress.processed, progress.added, progress.existing),
+        (1, 0, 0)
+    );
+    assert!(state.store.lock().unwrap().data.projects.is_empty());
 }
 
 /// 真正遍历磁盘以验证深度、隐藏目录、排除名、忽略项和取消。
