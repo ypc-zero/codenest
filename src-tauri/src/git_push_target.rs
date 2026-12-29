@@ -263,10 +263,20 @@ pub(super) fn select(
         if rest.starts_with('/') || rest.contains('\\') {
             return Err(ADDRESS.into());
         }
+        if tauri::Url::parse(&push)
+            .map_err(|_| ADDRESS)?
+            .password()
+            .is_some()
+        {
+            return Err("请先从 HTTP 地址中移除密码或令牌，改用本机 Git 凭据管理器。".into());
+        }
     }
     let (protocol, endpoint) = target::endpoint(&push)?;
-    let settings = target::connection(root, remote, protocol, &push)
+    let mut settings = target::connection(root, remote, protocol, &push)
         .map_err(|_| "无法使用当前传输配置推送，请核对协议策略、SSH 客户端和部分克隆设置。")?;
+    if matches!(protocol, "http" | "https") {
+        super::transport::pin_endpoint(&mut settings);
+    }
     verify_references(root, branch, remote, &reference)?;
     (root, branch, remote, destination).hash(&mut version);
     (original, specs, &settings).hash(&mut version);

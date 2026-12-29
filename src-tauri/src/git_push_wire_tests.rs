@@ -87,6 +87,26 @@ fn missing_branch_or_stale_ancestor_is_never_implicitly_updated() {
     }
 }
 
+/// 接收端可以在最后一刻拒绝写入，分支保护原因按固定文案提示，不能将钩子原文传给页面。
+#[test]
+fn receive_hook_rejection_is_classified_without_leaking_diagnostics() {
+    let (local, bare, base, head) = fixture();
+    let hook = bare.0.join("hooks/pre-receive");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(&hook, "#!/bin/sh\necho private-marker >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let error = send(&local, &bare, &head, &base, "refs/heads/main", || Ok(())).unwrap_err();
+    assert!(
+        error.contains("分支保护") && !error.contains("private-marker"),
+        "{error}"
+    );
+    assert_eq!(bare.git(&["rev-parse", "main"]).trim(), base);
+}
+
 /// 存在推送钩子、签名或附加选项时保持只读，不能绕过本地检查。
 #[test]
 fn hook_and_signing_requirements_are_respected_without_running_hooks() {

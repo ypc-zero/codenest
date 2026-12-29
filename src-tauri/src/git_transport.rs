@@ -43,6 +43,14 @@ pub(super) fn connect(mut cmd: Command, settings: &[(String, String)], protocol:
     cmd
 }
 
+/// 用于确认单一目标的传输。Git 会优先使用更具体的 URL 级别配置，即使命令行中另行关闭了
+/// 重定向也不例外。移除这些例外并在本次命令里显式禁用跳转，避免把写入发送到另一个仓库。
+pub(super) fn pin_endpoint(settings: &mut Vec<(String, String)>) {
+    settings.retain(|(key, _)| !key.starts_with("http.") || !key.ends_with(".followredirects"));
+    // 固定规则置于队首，末项仍按连接约定保留唯一的 remote.<name>.url。
+    settings.insert(0, ("http.followredirects".into(), "false".into()));
+}
+
 /// 同一任务私有的裸仓，只复用真实对象库，不把传输中间状态发布为用户引用。
 pub(super) struct Sandbox {
     /// 生命周期覆盖所有子进程，退出时清理本任务创建的引用和锁文件。

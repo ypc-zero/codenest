@@ -94,6 +94,41 @@ fn selects_an_unpublished_branch_without_mutating_either_repository() {
     assert!(!root.join(".git/FETCH_HEAD").exists());
 }
 
+/// 更具体的 URL 规则会覆盖普通命令行参数，最终连接配置中不能遗留这类重定向例外。
+#[test]
+fn pins_http_url_despite_host_specific_redirects_and_rejects_passwords() {
+    let dir = sample();
+    let root = &dir.path().join("local");
+    let url = "https://sample.invalid/team.git";
+    git(root, &["remote", "set-url", "origin", url]);
+    git(root, &["config", "http.followRedirects", "true"]);
+    git(
+        root,
+        &["config", &format!("http.{url}.followRedirects"), "initial"],
+    );
+    let connection = check(root).unwrap();
+    let redirects: Vec<_> = connection
+        .settings
+        .into_iter()
+        .filter(|(name, _)| name.ends_with(".followredirects"))
+        .collect();
+    assert_eq!(
+        redirects,
+        [("http.followredirects".to_string(), "false".to_string())]
+    );
+    git(
+        root,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://user:fake-pass@sample.invalid/team.git",
+        ],
+    );
+    let error = check(root).err().unwrap();
+    assert!(error.contains("凭据") && !error.contains("fake-pass"));
+}
+
 /// 分别让 Git 处理两套重写规则。显式 pushurl 关闭 pushInsteadOf，仍须按 insteadOf 展开。
 #[test]
 fn freezes_the_single_effective_url_and_binds_its_original_spelling() {

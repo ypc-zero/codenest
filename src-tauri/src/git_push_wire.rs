@@ -13,6 +13,8 @@ use std::{fs, io, path::Path, process::Command};
 const UNKNOWN: &str = "无法确认远端是否已更新，请先获取并核对分支，不要直接重试。";
 /// Git 对于已失效的目标可能不给出更新行，旧确认不能用于重建远端分支或更新新目标。
 const STALE: &str = "远端分支与预览不符或拒绝更新，请先获取核对。";
+/// 接收端明确拒绝与传输中断需要不同的恢复步骤，原始诊断中可能包含私有路径或凭据。
+const REJECTED: &str = "远端拒绝更新，请核对分支保护规则、接收钩子和写入权限。";
 /// 隔离仓库不允许静默跳过用户的发布策略。
 const POLICY: &str = "仓库有 pre-push 钩子、推送签名或附加选项，请使用终端推送以保留这些检查。";
 /// 只有成功加载本轮预推送检查后才能开放网络。不回显脚本或临时路径。
@@ -140,8 +142,6 @@ impl Update<'_> {
         );
         cmd.env("CODENEST_PUSH_EXPECT", expected)
             .args([
-                "-c",
-                "http.followRedirects=false",
                 "push",
                 "--porcelain",
                 "--no-progress",
@@ -172,12 +172,16 @@ impl Update<'_> {
             return Err(UNKNOWN.into());
         }
         if let Some(status) = row {
-            if status.split(|b| *b == b'\t').nth(1) != Some(spec.as_bytes()) {
+            let mut fields = status.splitn(3, |b| *b == b'\t').skip(1);
+            if fields.next() != Some(spec.as_bytes()) {
                 return Err(UNKNOWN.into());
             }
+            let summary = fields.next().unwrap_or_default();
             match status[0] {
                 b' ' if receipt.status.success() => return Ok(()),
-                b'!' | b'=' => return Err(STALE.into()),
+                b'!' if summary.starts_with(b"[remote rejected]") => return Err(REJECTED.into()),
+                b'!' if summary.starts_with(b"[rejected]") => return Err(STALE.into()),
+                b'=' => return Err(STALE.into()),
                 _ => return Err(UNKNOWN.into()),
             }
         }
