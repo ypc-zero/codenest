@@ -159,15 +159,19 @@ fn counts(root: &Path, head: &str, upstream: &str) -> Option<(u64, u64)> {
     Some((ahead.parse().ok()?, behind.parse().ok()?))
 }
 
-/// 让 Git 解析当前分支的有效上游和所属远端，支持单分支克隆、自定义映射与本地上游。
-/// 查询过程中发生错误时保留 unknown，只有已确认缺少引用时才报告 gone。
-fn read_branch(root: &Path, head: &str, snapshot: &mut Tracking) -> Result<(), String> {
-    let Some(row) = ref_record(
+/// 状态计数及持锁后的最终检查共用同一行数据，并按完整引用名精确匹配。
+pub(super) fn branch_record(root: &Path, head: &str) -> Result<Option<String>, String> {
+    ref_record(
         root,
         head,
         "%(HEAD)%00%(objectname)%00%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(symref)",
-    )?
-    else {
+    )
+}
+
+/// 让 Git 解析当前分支的有效上游和所属远端，支持单分支克隆、自定义映射与本地上游。
+/// 查询过程中发生错误时保留 unknown，只有已确认缺少引用时才报告 gone。
+fn read_branch(root: &Path, head: &str, snapshot: &mut Tracking) -> Result<(), String> {
+    let Some(row) = branch_record(root, head)? else {
         snapshot.head_state = "unborn";
         snapshot.state = "unborn";
         return Ok(());

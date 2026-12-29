@@ -291,22 +291,239 @@ fn rejects_replaced_objects_and_multiply_checked_out_branches() {
     }
 }
 
-/// Git 通常忽略 post-merge 的非零退出码。带诊断的失败要按真实落点给出警告，不回显钩子内容。
-#[test]
-fn post_merge_diagnostics_report_real_success_without_leaking_output() {
-    let fixture = sample();
-    let root = &fixture.0;
-    let hook = root.join(".git/fixture-hooks/post-merge");
-    fs::write(
-        &hook,
-        "#!/bin/sh\nprintf 'hook-private:%20000s' x >&2\nexit 1\n",
-    )
-    .unwrap();
+/// 只在独立样本中安装钩子。钩子可模拟外部并发或搅动真实索引，禁止依赖用户主目录下的配置。
+fn install_hook(root: &Path, name: &str, body: &str) {
+    let hook = root.join(".git/fixture-hooks").join(name);
+    fs::write(&hook, format!("#!/bin/sh\n{body}\n")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
+}
+
+/// 事务准备钩子拒绝时，必须连同工作区和索引原始字节一起保留，拒绝信息不回显钩子输出。
+#[test]
+fn reference_hook_can_refuse_before_any_checkout() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, view) = inspect(root);
+    let before = fs::read(root.join(".git/index")).unwrap();
+    let original = fixture.git(&["show-ref"]);
+    install_hook(
+        root,
+        "reference-transaction",
+        r#"cat >/dev/null
+if test "$1" = prepared; then echo hook-secret >&2; exit 1; fi"#,
+    );
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert!(
+        reason.contains("未开始检出") && !reason.contains("hook-secret"),
+        "{reason}"
+    );
+    assert_eq!(fixture.git(&["show-ref"]), original);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+    assert_eq!(fs::read(root.join("tracked")).unwrap(), b"base\n");
+    assert!(!root.join(".git/index.lock").exists());
+    assert!(!root.join(".git/HEAD.lock").exists());
+}
+
+/// 用 Git 事务的 prepared 回调建立精确的并发点。外部新增的第二条 merge 不影响第一条上游显示。
+#[test]
+fn rechecks_unique_mapping_after_preparation() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, view) = inspect(root);
+    install_hook(
+        root,
+        "reference-transaction",
+        r#"cat >/dev/null
+if test "$1" = prepared; then git config --add branch.main.merge refs/heads/unexpected; fi"#,
+    );
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert!(reason.contains("唯一上游"), "{reason}");
+    assert_eq!(head(&fixture), view.comparison.head);
+    assert_eq!(fixture.git(&["diff", "--cached", "--name-only"]), "");
+    assert_eq!(fs::read(root.join("tracked")).unwrap(), b"base\n");
+}
+
+/// 准备钩子在状态清单之外新建同名忽略文件，持锁后的覆盖检查也要保护该文件。
+#[test]
+fn rechecks_hidden_files_created_by_prepared_hook() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["update-ref", UPSTREAM, "next~1"]);
+    fs::write(root.join(".git/info/exclude"), "temp\n").unwrap();
+    let (expected, view) = inspect(root);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    install_hook(
+        root,
+        "reference-transaction",
+        r#"cat >/dev/null
+if test "$1" = prepared; then echo local >temp; fi"#,
+    );
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert!(reason.contains("temp"), "{reason}");
+    assert_eq!(head(&fixture), view.comparison.head);
+    assert_eq!(
+        fs::read_to_string(root.join("temp")).unwrap().trim(),
+        "local"
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join(".git/HEAD.lock").exists());
+}
+
+/// 预览之后本地的目标对象消失时，即使两个提交标识不变也不能开始检出。
+#[test]
+fn missing_target_after_preview_never_starts_checkout() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, view) = inspect(root);
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let blob = fixture.git(&["rev-parse", "next:tracked"]);
+    let blob = blob.trim();
+    let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+    fs::rename(object, root.join(".git/parked-object")).unwrap();
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert!(
+        reason.contains("文件对象缺失") && reason.contains("tracked"),
+        "{reason}"
+    );
+    assert!(inspect(root).1.token.is_none());
+    assert_eq!(head(&fixture), view.comparison.head);
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(fs::read(root.join("tracked")).unwrap(), b"base\n");
+}
+
+/// 快进应使用工作树自己的换行规则，并在临时目录释放后仍能通过 Git 访问真实的拆分索引。
+#[test]
+fn honors_worktree_settings_and_preserves_split_index() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["config", "extensions.worktreeConfig", "true"]);
+    fixture.git(&["config", "--worktree", "core.autocrlf", "true"]);
+    fixture.git(&["config", "core.splitIndex", "true"]);
+    fixture.git(&["update-index", "--split-index"]);
+    let shared = fixture.git(&["rev-parse", "--shared-index-path"]);
+    assert!(!shared.trim().is_empty());
+    let (expected, view) = inspect(root);
+    advance::apply(root, &expected, &view.token.unwrap()).unwrap();
+    let after = fixture.git(&["rev-parse", "--shared-index-path"]);
+    assert!(!after.trim().is_empty() && root.join(after.trim()).is_file());
+    assert_eq!(fixture.git(&["show", ":tracked"]), "incoming\n");
+    assert_eq!(fs::read(root.join("tracked")).unwrap(), b"incoming\r\n");
+    assert_eq!(head(&fixture), view.comparison.target);
+    assert!(repository(root).unwrap().changes.is_empty());
+}
+
+/// 稀疏检出保留只读比较，不向实际工作树写入稀疏范围外的文件。
+#[test]
+fn sparse_checkout_keeps_preview_but_has_no_write_token() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["sparse-checkout", "init", "--cone"]);
+    let (_, view) = inspect(root);
+    assert!(view.token.is_none());
+    assert!(view.blocked_reason.unwrap().contains("稀疏"));
+    assert_eq!(view.comparison.files(root).unwrap()[0].path, "tracked");
+}
+
+/// 同一提交上的另一分支也不能抢占已确认的快进。用真实 Git 命令验证 HEAD 锁与索引锁。
+#[test]
+fn prepared_transaction_blocks_switch_and_updates_only_confirmed_branch() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["branch", "sibling"]);
+    let (expected, view) = inspect(root);
+    install_hook(
+        root,
+        "reference-transaction",
+        r#"cat >/dev/null
+if test "$1" = prepared; then
+  test -f .git/index.lock && test -f .git/HEAD.lock || exit 1
+  git -c core.filesRefLockTimeout=0 symbolic-ref HEAD refs/heads/sibling 2>/dev/null && exit 1
+  git -c core.filesRefLockTimeout=0 switch sibling 2>/dev/null && exit 1
+  echo locked >.git/check-lock
+fi"#,
+    );
+    advance::apply(root, &expected, &view.token.unwrap()).unwrap();
+    assert!(root.join(".git/check-lock").exists());
+    assert_eq!(
+        fixture.git(&["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/main"
+    );
+    assert_eq!(head(&fixture), view.comparison.target);
+    assert_eq!(
+        fixture.git(&["rev-parse", "sibling"]).trim(),
+        view.comparison.head
+    );
+    assert_eq!(
+        fixture.git(&["rev-parse", "HEAD@{1}"]).trim(),
+        view.comparison.head
+    );
+}
+
+/// 已完成快进后，真实 post-merge 仍可以更新索引。此类结果必须提醒用户先核对暂存内容。
+#[test]
+fn post_merge_changes_to_real_index_require_attention() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, view) = inspect(root);
+    install_hook(
+        root,
+        "post-merge",
+        "echo ran >>.git/ran\necho staged >local\ngit add local",
+    );
+    let warning = advance::apply(root, &expected, &view.token.unwrap())
+        .unwrap()
+        .unwrap();
+    assert!(
+        warning.contains("暂存区") && warning.contains("不要直接提交"),
+        "{warning}"
+    );
+    assert_eq!(head(&fixture), view.comparison.target);
+    assert_eq!(fixture.git(&["show", ":local"]).trim(), "staged");
+    assert_eq!(
+        fs::read_to_string(root.join(".git/ran"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+/// 后置钩子切到另一分支时不能把新分支当成原分支，应用不自动切回或回退。
+#[test]
+fn post_merge_branch_change_is_reported_without_rollback() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, view) = inspect(root);
+    install_hook(root, "post-merge", "git symbolic-ref HEAD refs/heads/next");
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert!(
+        reason.contains("其他变化") && reason.contains("不要直接重试"),
+        "{reason}"
+    );
+    assert_eq!(
+        fixture.git(&["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/next"
+    );
+    assert_eq!(
+        fixture.git(&["rev-parse", "main"]).trim(),
+        view.comparison.target
+    );
+}
+
+/// 后置钩子报错时按真实落点给出警告，不回显钩子内容。
+#[test]
+fn post_merge_diagnostics_report_real_success_without_leaking_output() {
+    let fixture = sample();
+    let root = &fixture.0;
+    install_hook(
+        root,
+        "post-merge",
+        "printf 'hook-private:%20000s' x >&2\nexit 1",
+    );
     let (expected, view) = inspect(root);
     let warning = advance::apply(root, &expected, &view.token.unwrap())
         .unwrap()

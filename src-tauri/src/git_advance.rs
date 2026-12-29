@@ -5,9 +5,12 @@ use super::{
     history::{incoming, CommitFile, HistoryPage},
     tracking::{self, Upstream},
     validate_oid,
-    write::{checked_snapshot, execute, git_directory, WriteGuard},
+    write::{checked_snapshot, git_directory, WriteGuard},
     GitDiff, GitRepository, Worktree,
 };
+
+#[path = "git_advance_transaction.rs"]
+mod transaction;
 use serde::{Deserialize, Serialize};
 use std::{
     hash::{BuildHasher, RandomState},
@@ -210,7 +213,43 @@ impl Plan {
         format!("{version:016x}")
     }
 
-    /// 确认直接引用、唯一上游和真实祖先关系。Git 不会替用户从多个跟踪分支中挑选一个。
+    /// Git 的上游查询只返回第一条映射。每次最终核对都需单独确认唯一性及 HEAD 的直接指向。
+    fn verify_branch(&self) -> Result<(), String> {
+        let root = Path::new(&self.snapshot.root);
+        let branch = &self.snapshot.branch;
+        let reference = format!("refs/heads/{branch}");
+        if !self.pair.direct || !self.pair.source.starts_with("refs/heads/") {
+            return Err("当前分支或上游使用间接引用，无法安全快进。".into());
+        }
+        let key = format!("branch.{branch}.merge");
+        if tracking::line(root, &["config", "--get-all", &key])
+            .ok()
+            .flatten()
+            .as_deref()
+            != Some(&self.pair.source)
+        {
+            return Err("无法确定唯一上游，请检查当前分支的跟踪配置。".into());
+        }
+        let current = tracking::line(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?;
+        if current.as_deref() != Some(&reference) {
+            return Err(CHANGED.into());
+        }
+        // 计数和文件检查可能耗时。最后一条查询不再计算历史，直接核对当前分支、旧值和全部有效映射。
+        let row = tracking::branch_record(root, &reference)?.ok_or(CHANGED)?;
+        if !row.split('\0').eq([
+            "*",
+            self.pair.head.as_str(),
+            self.pair.reference.as_str(),
+            self.pair.remote.as_str(),
+            self.pair.source.as_str(),
+            "",
+        ]) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    /// 快进仅支持唯一的直接上游和已知的真实祖先关系。分叉、同步或操作进行中均保留只读预览。
     fn ready(&self, project: &Path) -> Result<(), String> {
         if self.behind == 0 {
             return Err(if self.ahead == 0 {
@@ -223,25 +262,9 @@ impl Plan {
         if self.ahead > 0 {
             return Err("分支已分叉，无法快进。请在终端核对两侧提交后处理。".into());
         }
+        self.verify_branch()?;
         let root = Path::new(&self.snapshot.root);
-        let branch = &self.snapshot.branch;
-        let reference = format!("refs/heads/{branch}");
-        let current = tracking::line(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?;
-        if !self.pair.direct
-            || current.as_deref() != Some(&reference)
-            || !self.pair.source.starts_with("refs/heads/")
-        {
-            return Err("当前分支或上游使用间接引用，无法安全快进。".into());
-        }
-        let key = format!("branch.{branch}.merge");
-        if tracking::line(root, &["config", "--get-all", &key])
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(&self.pair.source)
-        {
-            return Err("无法确定唯一上游，请检查当前分支的跟踪配置。".into());
-        }
+        transaction::check_format(root)?;
         let ancestor = tracking::query(
             root,
             &[
@@ -317,8 +340,8 @@ pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String>
     })
 }
 
-/// Git 在检出工作树后才写分支，并允许 post-merge 钩子产生诊断。以真实 HEAD 判定结果，绝不自动回退。
-fn outcome(plan: &Plan, execution: Result<String, String>) -> Result<Option<String>, String> {
+/// 只接受已确认的分支及两个固定端点。遇到钩子或外部操作产生的其他结果时保留现场。
+fn at_target(plan: &Plan) -> Result<bool, String> {
     let root = Path::new(&plan.snapshot.root);
     let branch = format!("refs/heads/{}", plan.snapshot.branch);
     let current = tracking::line(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"]);
@@ -331,63 +354,17 @@ fn outcome(plan: &Plan, execution: Result<String, String>) -> Result<Option<Stri
             "快进期间分支或 HEAD 发生其他变化，请检查钩子和当前工作树，不要直接重试。".into(),
         );
     }
-    if head != plan.pair.target {
-        return Err(
-            "Git 未将分支快进到目标。请核对工作区、暂存区、引用锁和 Git 配置后重新预览。".into(),
-        );
-    }
-    // Git 的合并后钩子可能输出凭据或远端地址，因此只提示核对，绝不透传原始诊断。
-    if execution.is_ok_and(|message| message.is_empty()) {
-        Ok(None)
-    } else {
-        Ok(Some("分支已快进到确认的提交。Git 返回了额外诊断，请检查工作树和 post-merge 钩子，无需重复快进。".into()))
-    }
+    Ok(head == plan.pair.target)
 }
 
 /// 按已确认的本机上游执行一次快进。与获取、提交和配置变更共用仓库锁，不排队执行过期意图。
 pub fn apply(project: &Path, expected: &str, token: &str) -> Result<Option<String>, String> {
     let common = common_dir(&Worktree::find_root(project)?)?;
-    let _guard = WriteGuard::repository(&common)?;
+    let guard = WriteGuard::repository(&common)?;
     let plan = Plan::read(project, expected)?;
     if plan.common != common || plan.token(project) != token {
         return Err(CHANGED.into());
     }
     plan.ready(project)?;
-    // 文件风险检查可能需要扫描很多路径。最后再核对当前项目、分支、暂存版本与上游，避免改用新目标。
-    let latest = Plan::read(project, expected)?;
-    if latest.token(project) != token || latest.snapshot.changes != plan.snapshot.changes {
-        return Err(CHANGED.into());
-    }
-    let mut command = git_command(Path::new(&plan.snapshot.root));
-    // 以环境配置键单独传递分支名，避免含等号的合法分支被 -c key=value 误拆。
-    // 覆盖分支级 mergeOptions，阻止其引入 squash、autostash 或额外的合并目标。
-    command
-        .env("GIT_CONFIG_COUNT", "1")
-        .env(
-            "GIT_CONFIG_KEY_0",
-            format!("branch.{}.mergeOptions", plan.snapshot.branch),
-        )
-        .env("GIT_CONFIG_VALUE_0", "")
-        .env("GIT_LFS_SKIP_SMUDGE", "1")
-        .args([
-            "--no-replace-objects",
-            "-c",
-            "core.warnAmbiguousRefs=false",
-            "-c",
-            "submodule.recurse=false",
-            "-c",
-            "maintenance.auto=false",
-            "-c",
-            "gc.auto=0",
-            "merge",
-            "--ff-only",
-            "--no-autostash",
-            "--no-overwrite-ignore",
-            "--no-edit",
-            "--quiet",
-            "--no-stat",
-            "--",
-            &plan.pair.target,
-        ]);
-    outcome(&plan, execute(command, None))
+    transaction::apply(&plan, project, expected, token, &guard)
 }

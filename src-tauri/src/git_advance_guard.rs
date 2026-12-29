@@ -88,7 +88,7 @@ fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), S
             return Err(format!("Git 正在更新{name}，请稍后刷新再快进。"));
         }
     }
-    protect_checkout(root, branch)
+    Ok(())
 }
 
 /// Windows 下两个尚未落盘的目标可能占用同一路径，或一个目标文件恰好是另一个目标的上级目录。
@@ -198,6 +198,19 @@ pub fn check(
         return Err("当前分支或 HEAD 已变化，请刷新后重新核对快进目标。".into());
     }
 
+    protect_references(root, &git_dir, &snapshot.branch)?;
+    check_files(project, root, snapshot, head, target)
+}
+
+/// 引用事务准备钩子可在首次预检后修改工作树。持有真实索引锁及引用锁后重做覆盖检查，
+/// 此时不可把本次操作自己持有的 Git 锁误判为外部写入。
+pub(super) fn check_files(
+    project: &Path,
+    root: &Path,
+    snapshot: &GitRepository,
+    head: &str,
+    target: &str,
+) -> Result<(), String> {
     let mut local = BTreeMap::new();
     for change in &snapshot.changes {
         if change.layer == GitLayer::Staged {
@@ -266,7 +279,8 @@ pub fn check(
         protect_target_paths(targets)?;
     }
     protect_index(root, tracked)?;
-    protect_references(root, &git_dir, &snapshot.branch)
+    protect_checkout(root, &snapshot.branch)?;
+    super::advance_content::check(root, head, target)
 }
 
 #[cfg(test)]
