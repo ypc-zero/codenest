@@ -99,4 +99,9 @@ impl Sandbox {
             .env("GIT_OBJECT_DIRECTORY", &self.objects);
         cmd
     }
+
+    /// 仅在本次隔离裸仓内安装传输前的检查，不写入真实仓库的钩子目录。
+    pub(super) fn directory(&self) -> &Path {
+        self.directory.path()
+    }
 }

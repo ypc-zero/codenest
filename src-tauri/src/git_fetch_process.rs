@@ -1,4 +1,4 @@
-//! 手动 Fetch 的进程边界。调用方决定命令、目录和环境，这里只管理生命周期及脱敏诊断。
+//! Git 传输的进程边界。调用方决定命令、目录和环境，这里管理生命周期及脱敏诊断。
 
 use super::{GitOutput, ERROR_LIMIT};
 use std::{
@@ -35,13 +35,33 @@ pub(super) fn execute(cmd: Command, cancel: &AtomicBool, timeout: Duration) -> R
     }
 }
 
-/// 网络命令丢弃标准输出。本地核对需要结构化内容与退出码，只保留调用方上限加一个溢出字节。
+/// 获取时丢弃标准输出。本地核对需要结构化内容与退出码，只保留调用方上限加一个溢出字节。
 /// 两种路径都由同一个作业守卫管理，诊断只返回固定分类，不传递原始错误流。
 pub(super) fn monitor(
+    cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+    limit: Option<usize>,
+) -> Result<GitOutput, String> {
+    observe(cmd, cancel, timeout, limit, false)
+}
+
+/// 推送需读取有界的 porcelain 回执。取消或异常发生时，远端可能已接收提交。
+pub(super) fn push(
+    cmd: Command,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<GitOutput, String> {
+    observe(cmd, cancel, timeout, Some(ERROR_LIMIT), true)
+}
+
+/// 两类传输共用同一个作业。诊断按动作区分，不能让推送失败显示“获取失败”或声称远端未变化。
+fn observe(
     mut cmd: Command,
     cancel: &AtomicBool,
     timeout: Duration,
     limit: Option<usize>,
+    pushing: bool,
 ) -> Result<GitOutput, String> {
     let started = Instant::now();
     // 用耗时相减，允许调用方传入极大时长，避免构造截止时刻时溢出。
@@ -99,7 +119,7 @@ pub(super) fn monitor(
             let stderr = if (status.success() || limit.is_some()) && diagnostics.used == 0 {
                 String::new()
             } else {
-                diagnostics.message().to_owned()
+                diagnostics.message(pushing).to_owned()
             };
             // 回收本次进程树，确保残余助手不持有管道写端，随后取得本机查询的完整结果。
             drop(process);
@@ -154,11 +174,14 @@ impl Diagnostics {
     }
 
     /// 合并最后一个不足整块的诊断。每个分支都只返回固定文案，包括无法识别的错误。
-    fn message(&mut self) -> &'static str {
+    fn message(&mut self, pushing: bool) -> &'static str {
         match self
             .failure
             .max(Failure::detect(&mut self.bytes[..self.used]))
         {
+            Failure::Other if pushing => "推送未得到完整回执，请检查远端设置和接收规则。",
+            Failure::Permission if pushing => "远端拒绝写入，请检查仓库权限和分支保护规则。",
+            Failure::Reference if pushing => "远端分支与预览不符或无法更新，请先获取核对。",
             Failure::Other => "Git 获取失败，请检查远端设置并刷新仓库状态。",
             Failure::Network => "无法连接远端，请检查网络、代理和证书设置。",
             Failure::Permission => "Git 获取失败，请检查仓库和本地目录的访问权限。",
@@ -202,6 +225,7 @@ impl Failure {
             "unable to write ref",
             "bad ref",
             "not our ref",
+            "codenest-push-ref-changed",
         ]) {
             Self::Reference
         } else if contains(&[

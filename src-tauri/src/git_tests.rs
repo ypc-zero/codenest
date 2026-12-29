@@ -10,6 +10,8 @@ mod fetch_tests;
 mod local_branch_tests;
 #[path = "git_write_tests.rs"]
 mod local_write_tests;
+#[path = "git_push_wire_tests.rs"]
+mod push_wire_tests;
 
 /// 仅在系统临时目录建立测试样本，目录名覆盖 Windows 中文和空格。
 struct Fixture(PathBuf);

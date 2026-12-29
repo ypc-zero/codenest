@@ -1,6 +1,6 @@
 //! 手动传输共享的任务登记、取消和本地复查预算。所有状态只在本进程内有效。
 
-use super::fetch_process;
+use super::{fetch_process, GitOutput};
 use std::{
     cell::RefCell,
     collections::{btree_map::Entry, BTreeMap},
@@ -23,6 +23,8 @@ const JOB_ERROR: &str = "无法识别本次 Git 传输任务，请重新核对�
 pub(super) enum Kind {
     /// 获取只在隔离仓库准备临时引用，成功之后单独写入本地跟踪分支。
     Fetch,
+    /// 只向已明确确认的一个远端分支发送一个固定提交。
+    Push,
 }
 
 /// 活跃任务的唯一身份。关联工作树的互斥由仓库写入锁另行保证。
@@ -103,6 +105,9 @@ impl Task {
         };
         Err(match self.key.0 {
             Kind::Fetch => format!("获取{cause}，未写入跟踪分支。"),
+            Kind::Push => {
+                format!("推送{cause}。远端可能已更新，请先获取并核对分支，不要直接重试。")
+            }
         })
     }
 
@@ -119,6 +124,18 @@ impl Task {
     pub(super) fn download(&self, command: Command) -> Result<(), String> {
         fetch_process::execute(command, &self.stop, self.remaining()?)?;
         self.remaining().map(|_| ())
+    }
+
+    /// 跟踪传输的进程树。若 Git 已返回成功的回执，稍晚送达的取消请求不能把远端成功说成失败。
+    pub(super) fn push(&self, command: Command) -> Result<GitOutput, String> {
+        let result = fetch_process::push(command, &self.stop, self.remaining()?);
+        match result {
+            Ok(receipt) => Ok(receipt),
+            Err(_) => {
+                self.remaining()?;
+                Err("推送连接中断，无法确认远端状态。请先获取并核对分支，不要直接重试。".into())
+            }
+        }
     }
 
     /// 与取消请求同锁完成最后一次检查。开始写入本地引用后只等待事务正常结束。
@@ -190,4 +207,16 @@ fn expired_task_stops_before_work_and_finishing_task_cannot_be_cancelled() {
     task.finish().unwrap();
     assert!(!cancel(Kind::Fetch, "boundary", &id).unwrap());
     assert!(task.finish().is_err());
+}
+
+/// 两种传输同一时刻拿到相同 UUID，也不能由另一个入口取消。
+#[test]
+fn cancellation_never_crosses_transfer_kinds() {
+    let id = Uuid::new_v4().to_string();
+    let fetch = Task::register(Kind::Fetch, "project", &id).unwrap();
+    let push = Task::register(Kind::Push, "project", &id).unwrap();
+    assert!(cancel(Kind::Push, "project", &id).unwrap());
+    let message = push.remaining().unwrap_err();
+    assert!(message.contains("推送已取消") && message.contains("先获取"));
+    fetch.finish().unwrap();
 }
