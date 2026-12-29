@@ -2,6 +2,8 @@
 
 use super::*;
 
+#[path = "git_branch_tests.rs"]
+mod local_branch_tests;
 #[path = "git_write_tests.rs"]
 mod local_write_tests;
 

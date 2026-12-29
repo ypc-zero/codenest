@@ -3,7 +3,7 @@
 use super::*;
 
 /// 建立具有独立本地身份与钩子目录的样本，避免用户的全局签名或钩子影响测试。
-fn writable_fixture() -> Fixture {
+pub(super) fn writable_fixture() -> Fixture {
     let fixture = Fixture::new();
     fixture.init();
     fixture.git(&["config", "user.name", "工作台测试"]);

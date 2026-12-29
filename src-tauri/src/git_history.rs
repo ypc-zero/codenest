@@ -1,8 +1,8 @@
 //! 只读提交历史。一次读取引用，随后使用快照中的完整对象标识分页，分支移动不会改变已有页的排序。
 
 use super::{
-    git_command, read_patch, run, run_with_input, validate_path, GitDiff, Worktree, PATCH_OPTIONS,
-    PREVIEW_LIMIT, STATUS_LIMIT,
+    bounded, git_command, read_patch, run, run_with_input, validate_oid, validate_path, GitDiff,
+    Worktree, METADATA_LIMIT, PATCH_OPTIONS, PREVIEW_LIMIT, STATUS_LIMIT,
 };
 use serde::Serialize;
 use std::{
@@ -13,8 +13,6 @@ use std::{
 
 /// 每次最多向页面交付的提交数，额外读取一条来判断是否还有下一页。
 const PAGE_LIMIT: u32 = 200;
-/// 单页提交元数据、引用快照允许的最大输出，不随整个提交历史的大小增长。
-const METADATA_LIMIT: usize = 8 * 1024 * 1024;
 /// 关闭会从仓库配置开启的附加输出，保证提交字段和原始头的解析方式确定。
 const LOG_OPTIONS: &[&str] = &[
     "--no-decorate",
@@ -100,33 +98,11 @@ pub struct CommitDetail {
     pub files: Vec<CommitFile>,
 }
 
-/// 仅允许完整 SHA-1 或 SHA-256 标识，调用者不能传入选项或动态引用表达式。
-fn validate_oid(oid: &str) -> Result<(), String> {
-    if matches!(oid.len(), 40 | 64)
-        && oid
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
-        Ok(())
-    } else {
-        Err("提交标识无效，请刷新历史后重试。".into())
-    }
-}
-
 /// 历史查询只从本地对象读取。忽略可移动的替换引用，固定提交标识的分页和详情使用同一组真实对象。
 fn history_command(root: &Path) -> Command {
     let mut cmd = git_command(root);
     cmd.arg("--no-replace-objects");
     cmd
-}
-
-/// 读取一次固定大小的结构化输出，拒绝拿截断数据绘制历史或展示半份文件清单。
-fn bounded(cmd: Command, limit: usize, context: &str) -> Result<Vec<u8>, String> {
-    let output = run(cmd, limit)?;
-    if output.stdout.len() > limit {
-        return Err(format!("{context}超过读取上限。"));
-    }
-    output.checked()
 }
 
 /// 读取全部分支与标签的固定起点。show-ref 同时提供 HEAD 和附注标签的剥离记录，离线可用。
