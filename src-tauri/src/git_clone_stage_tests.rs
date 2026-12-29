@@ -141,6 +141,56 @@ fn cancelled_stages_are_discarded_independently() {
     assert!(!destination.target().exists());
 }
 
+/// Windows 的最后一个只读句柄关闭前，已标记删除的检出仍占用暂存根。模拟助手晚于主进程释放目录。
+#[cfg(windows)]
+#[test]
+fn windows_cleanup_waits_for_the_last_checkout_reader() {
+    let dir = sample();
+    let stage = Destination::inspect(dir.path(), "测试清理")
+        .unwrap()
+        .begin()
+        .unwrap();
+    checkout(&stage, "已取消的检出");
+    let temporary = stage.root().to_owned();
+    let reader = open_directory(stage.checkout(), Access::Inspect).unwrap();
+    std::thread::scope(|scope| {
+        // 进程退出后系统异步收回最后的句柄。此处只持有共享读取权限，不妨碍标记删除。
+        let release = scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            drop(reader);
+        });
+        drop(stage);
+        release.join().unwrap();
+    });
+    assert!(!temporary.exists(), "暂存目录不应在检出释放后残留");
+    assert_eq!(fs::read_to_string(dir.path().join("保留")).unwrap(), "原文");
+}
+
+/// Windows 助手有时把当前目录设在检出中。在它关闭不共享删除权限的句柄之前不应放弃清理。
+#[cfg(windows)]
+#[test]
+fn windows_cleanup_waits_for_the_checkout_working_directory() {
+    let dir = sample();
+    let stage = Destination::inspect(dir.path(), "临时占用")
+        .unwrap()
+        .begin()
+        .unwrap();
+    let temporary = stage.root().to_owned();
+    let path = stage.checkout().to_owned();
+    fs::create_dir_all(path.join(".git/objects")).unwrap();
+    let reader = open_directory(&path, Access::Pin).unwrap();
+    std::thread::scope(|scope| {
+        let release = scope.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(140));
+            drop(reader);
+        });
+        drop(stage);
+        release.join().unwrap();
+    });
+    assert!(!temporary.exists());
+    assert_eq!(fs::read_to_string(dir.path().join("保留")).unwrap(), "原文");
+}
+
 /// 同一路径移走重建必须作废旧快照。目录里多一个无关文件不应妨碍合法传输。
 #[test]
 fn snapshot_binds_parent_identity_but_ignores_other_siblings() {

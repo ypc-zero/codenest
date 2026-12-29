@@ -243,6 +243,8 @@ impl Stage {
     pub(super) fn publish(mut self) -> Result<PathBuf, String> {
         self.verify()?;
         let output = self.output()?;
+        // 获取独占句柄可能短暂等待。再核对一次，等待期间新增的不明目录项也必须保留。
+        self.verify()?;
         require_vacant(self.destination.target())?;
         platform::rename(&self, &output).map_err(|e| format!("无法安全移入克隆目标目录：{e}"))?;
         self.discard_checkout = false;
@@ -260,10 +262,15 @@ impl Drop for Stage {
             match absent(&self.checkout) {
                 Ok(true) if self.observed.get().is_none() => {}
                 Ok(false) => {
+                    // Git 还没完成检出就被取消时，先记录能核对的当前身份。等待期间如有替换就保留现场。
+                    let _ = self.checkout();
+                    if !matches!(self.observed.get(), Some(Some(_))) {
+                        return;
+                    }
                     let Ok(output) = self.output() else {
                         return;
                     };
-                    if platform::discard(self, &output).is_err() {
+                    if self.verify().is_err() || platform::discard(self, &output).is_err() {
                         return;
                     }
                 }
@@ -298,7 +305,10 @@ mod platform {
             },
         },
         Win32::{
-            Foundation::{RtlNtStatusToDosError, UNICODE_STRING},
+            Foundation::{
+                RtlNtStatusToDosError, ERROR_ACCESS_DENIED, ERROR_DIR_NOT_EMPTY,
+                ERROR_SHARING_VIOLATION, UNICODE_STRING,
+            },
             Storage::FileSystem::{
                 FileDispositionInfo, FileIdInfo, GetFileInformationByHandleEx, QueryDosDeviceW,
                 SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_INFO,
@@ -347,11 +357,17 @@ mod platform {
             Access::Pin => (FILE_READ_ATTRIBUTES | FILE_TRAVERSE, FILE_SHARE_WRITE),
             Access::Exclusive => (FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE, 0),
         };
-        fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        options
             .access_mode(rights)
             .share_mode(FILE_SHARE_READ | share)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+        // 未经身份核对的普通读取不重试。需要独占检出目录时，系统 Git 可能正在释放当前目录。
+        // 成功打开后仍由调用方严格比较预先记录的文件标识，不能因为等待而接纳替换目录。
+        if matches!(access, Access::Exclusive) {
+            return retry_busy(|| options.open(path));
+        }
+        options.open(path)
     }
 
     /// 文件系统不支持可靠文件身份时直接拒绝本次操作。
@@ -470,9 +486,32 @@ mod platform {
         delete_on_close(output)
     }
 
-    /// 只删除本次创建的空外壳，绝不释放保护句柄后再按路径删除。
+    /// 进程树退出后，Windows 可能仍在回收助手持有的目录句柄。只为已确定对象的占用错误短暂等待。
+    fn retry_busy<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+        // 只有系统报告有占用时才等待，累计最多 630 毫秒。第一轮成功的常见路径不会休眠。
+        for wait_ms in [10, 20, 40, 80, 160, 320] {
+            match attempt() {
+                Err(error)
+                    if matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_DIR_NOT_EMPTY | ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                    ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(wait_ms))
+                }
+                result => return result,
+            }
+        }
+        attempt()
+    }
+
+    /// 删除标记要到最后一个读取检出的句柄关闭才生效。只在原有暂存根句柄上重试空目录删除。
+    /// 未知内容、身份变化一律保留，绝不重新遍历删除内容或按名字清理新出现的文件。
     pub(super) fn remove_empty(stage: &Stage) {
-        let _ = delete_on_close(&stage.directory);
+        let _ = retry_busy(|| {
+            stage.verify().map_err(io::Error::other)?;
+            delete_on_close(&stage.directory)
+        });
     }
 
     /// 仅将已核对的空目录标记为关闭句柄时删除。若仍有其他内容，系统会拒绝删除。
