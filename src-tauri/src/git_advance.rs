@@ -31,7 +31,7 @@ const NO_BASE: &str = "无法确定唯一的共同祖先，只能查看单次提
 pub struct Comparison {
     /// 提交列表中排除的一侧。首次发布没有远端分支，以当前对象格式的全零标识表示。
     pub head: String,
-    /// 待读取的一侧。预览上游时为上游，预览推送时为本地 HEAD。
+    /// 待读取的一侧。预览上游默认取上游，预览推送默认取本地 HEAD，分叉切换时取另一端。
     pub target: String,
     /// 文件比较起点。单向更新时为起始提交，分叉时只接受唯一共同祖先，首次发布时为 Git 空树。
     pub base: Option<String>,
@@ -43,6 +43,22 @@ pub struct Comparison {
 }
 
 impl Comparison {
+    /// 用同一次跟踪查询得到的完整提交和计数创建预览。只有双方都有独有提交时才提供反向范围。
+    /// 两个方向共用一次基点判断（包括无法唯一确定的结果），不再解析可能已移动的分支引用。
+    pub(super) fn for_branches(
+        project: &Path,
+        root: &Path,
+        head: &str,
+        target: &str,
+        excluded: u64,
+        included: u64,
+    ) -> (Self, Option<Self>) {
+        let comparison = Self::between(project, root, head, target, excluded, included);
+        let reverse = (excluded > 0 && included > 0)
+            .then(|| Self::pinned(project, root, target, head, comparison.base.clone()));
+        (comparison, reverse)
+    }
+
     /// 两种预览共用同一份查询范围。交换端点时一并交换各自独有提交数，避免误用比较基点。
     pub(super) fn between(
         project: &Path,
@@ -53,6 +69,11 @@ impl Comparison {
         included: u64,
     ) -> Self {
         let base = comparison_base(root, head, target, excluded, included);
+        Self::pinned(project, root, head, target, base)
+    }
+
+    /// 只用已固定的对象创建普通比较。方向参与版本校验，交换端点后必须重新计算版本。
+    fn pinned(project: &Path, root: &Path, head: &str, target: &str, base: Option<String>) -> Self {
         let version = Self::stamp(project, root, head, target, base.as_deref(), false);
         Self {
             head: head.to_owned(),
@@ -192,6 +213,9 @@ pub struct AdvancePreview {
     pub behind: u64,
     /// 绑定项目和固定端点的只读查询参数。
     pub comparison: Comparison,
+    /// 分叉时供查看本地独有历史使用，只有读取权限，不含快进或推送令牌。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverse: Option<Comparison>,
     /// 无法快进时给出的中文说明，预览接口不在受阻时发放写入版本。
     pub blocked_reason: Option<String>,
     /// 只用于确认快进的独立版本。执行前必须在仓库锁内重新生成并比对。
@@ -383,7 +407,7 @@ impl Plan {
 pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String> {
     let plan = Plan::read(project, expected)?;
     let root = Path::new(&plan.snapshot.root);
-    let comparison = Comparison::between(
+    let (comparison, reverse) = Comparison::for_branches(
         project,
         root,
         &plan.pair.head,
@@ -400,6 +424,7 @@ pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String>
         ahead: plan.ahead,
         behind: plan.behind,
         comparison,
+        reverse,
         blocked_reason,
         token,
     })

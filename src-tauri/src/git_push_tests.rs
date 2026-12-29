@@ -59,6 +59,7 @@ fn preview_and_push_only_confirmed_commit_preserve_layers_and_tags() {
     assert_eq!(view.destination, "refs/heads/main");
     assert_eq!(view.upstream, "origin/main");
     assert_eq!((view.ahead, view.behind), (2, 0));
+    assert!(view.reverse.is_none());
     assert_eq!(view.comparison.head, base);
     assert_eq!(view.comparison.target, head);
     assert_eq!(view.comparison.base.as_ref(), Some(&base));
@@ -92,26 +93,59 @@ fn preview_and_push_only_confirmed_commit_preserve_layers_and_tags() {
     assert!(submit(&project, &expected, &view).is_err());
 }
 
-/// 分叉只允许查看本地侧，双方各自独有的文件不会被混为待推送删除。
+/// 分叉默认查看本地侧，反向可看上游新增文件。两个只读版本均不能代替推送令牌。
 #[test]
 fn diverged_and_behind_histories_remain_read_only() {
-    let (local, _bare, base, head) = tracked("main");
+    let (local, bare, base, head) = tracked("main");
     local.git(&["switch", "-c", "peer", &base]);
     fs::write(local.0.join("peer"), "other").unwrap();
     local.git(&["add", "peer"]);
     local.git(&["commit", "-m", "另一侧"]);
     local.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
     local.git(&["switch", "main"]);
-    let (_, view) = inspect(&local.0);
+    let refs = local.git(&["show-ref"]);
+    let index = fs::read(local.0.join(".git/index")).unwrap();
+    let (expected, view) = inspect(&local.0);
     assert_eq!((view.ahead, view.behind), (1, 1));
     assert_eq!(view.comparison.base.as_ref(), Some(&base));
     assert_eq!(view.comparison.target, head);
     assert!(view.comparison.files(&local.0).unwrap().is_empty());
+    let reverse = view.reverse.as_ref().unwrap();
+    assert_eq!(view.comparison.head, reverse.target);
+    assert_eq!(reverse.head, head);
+    assert_eq!(reverse.base, view.comparison.base);
+    assert_ne!(reverse.version, view.comparison.version);
+    let wire = serde_json::to_value(&view).unwrap();
+    assert_eq!(wire["reverse"]["target"], reverse.target);
+    assert!(wire["reverse"].get("token").is_none());
+    let incoming = advance::preview(&local.0, &expected).unwrap();
+    assert_eq!(reverse.version, incoming.comparison.version);
+    assert_eq!(view.comparison.version, incoming.reverse.unwrap().version);
+    assert_eq!(
+        reverse.page(&local.0, 0, 1).unwrap().commits[0].subject,
+        "另一侧"
+    );
+    let files = reverse.files(&local.0).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].path, "peer");
+    assert!(reverse
+        .diff(&local.0, "peer", None)
+        .unwrap()
+        .content
+        .contains("+other"));
     assert!(view.token.is_none() && view.blocked_reason.unwrap().contains("分叉"));
+    for range in [&view.comparison, reverse] {
+        let job = push::Job::register("diverged", &Uuid::new_v4().to_string()).unwrap();
+        assert!(job.push(&local.0, &expected, &range.version).is_err());
+    }
+    assert_eq!(local.git(&["show-ref"]), refs);
+    assert_eq!(fs::read(local.0.join(".git/index")).unwrap(), index);
+    assert_eq!(bare.git(&["rev-parse", "main"]).trim(), base);
     local.git(&["switch", "--no-track", "-c", "behind", &base]);
     local.git(&["branch", "--set-upstream-to=origin/main"]);
     let (_, view) = inspect(&local.0);
     assert_eq!((view.ahead, view.behind), (0, 1));
+    assert!(view.reverse.is_none());
     assert!(view.token.is_none() && view.blocked_reason.unwrap().contains("落后"));
 }
 
