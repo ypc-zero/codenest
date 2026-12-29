@@ -1,0 +1,326 @@
+#requires -Version 7.0
+<#
+.SYNOPSIS
+在唯一的本机临时目录中建立普通推送、拒绝推送和首次发布分支的离线样本。
+.DESCRIPTION
+各场景使用不同的目标分支或裸仓。完整提交和标签标识保存在 Root 下的 ids.json。
+不接受已有仓库路径，不修改调用者的 Git 配置，不清理本轮或以往的样本。
+.PARAMETER Verify
+只读核对待交付的全部样本，不执行待验收的推送。检查失败时抛出异常并保留现场。
+.OUTPUTS
+一个路径对象，含 Root、Bare、Push、Linked、Peer、Backup、Diverged、Stale、NoUpstream、
+Rejected 和 RejectedBare。各字段均为绝对目录路径。
+#>
+[CmdletBinding()]
+param([switch]$Verify)
+
+$ErrorActionPreference = 'Stop'
+
+<#
+.SYNOPSIS
+用隔离的配置、模板、身份和文件协议运行 Git。仅修改子进程的环境，保留样本自身的接收钩子。
+.PARAMETER Repository
+本次推送样本根目录下的一级仓库目录，初始化和克隆也在该目录中运行。
+.PARAMETER Arguments
+按原始参数边界传递给 Git 的子命令和选项，保留中文、空格及引用表达式。
+.PARAMETER Read
+返回去除末尾换行的 UTF-8 标准输出，保留状态列的前导空格和路径间的空字符。默认不输出。
+#>
+function Invoke-PushGit([string]$Repository, [string[]]$Arguments, [switch]$Read) {
+    # 先消解路径中的上级目录，再核对临时根目录和样本名称，防止核对时误选日常仓库。
+    $root = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($Repository))
+    if (-not [IO.Path]::IsPathFullyQualified($Repository) -or
+        [IO.Path]::GetDirectoryName($root) -ne [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath()) -or
+        [IO.Path]::GetFileName($root) -cnotmatch '^codenest-git-push-[0-9a-f]{32} 推送样本$') {
+        throw "拒绝在推送样本目录外执行 Git 命令（$Repository）。"
+    }
+    # 不继承外部的仓库定位、配置注入、URL 改写、凭据助手或模板钩子。
+    $empty = Join-Path $root '空模板'
+    $start = [Diagnostics.ProcessStartInfo]::new('git')
+    $start.UseShellExecute = $false
+    $start.WorkingDirectory = $Repository
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $start.StandardErrorEncoding = [Text.Encoding]::UTF8
+    foreach ($name in @($start.Environment.Keys)) {
+        if ($name -like 'GIT_*') { [void]$start.Environment.Remove($name) }
+    }
+    $start.Environment['HOME'] = $empty
+    $start.Environment['XDG_CONFIG_HOME'] = $empty
+    $start.Environment['GIT_CONFIG_NOSYSTEM'] = '1'
+    $start.Environment['GIT_CONFIG_GLOBAL'] = Join-Path $root 'empty.config'
+    $start.Environment['GIT_ATTR_NOSYSTEM'] = '1'
+    $start.Environment['GIT_TEMPLATE_DIR'] = $empty
+    $start.Environment['GIT_CEILING_DIRECTORIES'] = $root
+    $start.Environment['GIT_ALLOW_PROTOCOL'] = 'file'
+    $start.Environment['GIT_TERMINAL_PROMPT'] = '0'
+    # 固定身份和时间，使不同轮次的同一提交和附注标签可以直接对照。
+    $start.Environment['GIT_AUTHOR_NAME'] = '推送样本'
+    $start.Environment['GIT_AUTHOR_EMAIL'] = 'push@example.invalid'
+    $start.Environment['GIT_AUTHOR_DATE'] = '2026-01-01T00:00:00+00:00'
+    $start.Environment['GIT_COMMITTER_NAME'] = $start.Environment['GIT_AUTHOR_NAME']
+    $start.Environment['GIT_COMMITTER_EMAIL'] = $start.Environment['GIT_AUTHOR_EMAIL']
+    $start.Environment['GIT_COMMITTER_DATE'] = $start.Environment['GIT_AUTHOR_DATE']
+    $options = @(
+        '--no-optional-locks', '-c', 'core.autocrlf=false', '-c', 'core.quotepath=false',
+        '-c', 'commit.gpgSign=false', '-c', 'push.gpgSign=false', '-c', 'maintenance.auto=false'
+    )
+    foreach ($argument in $options + $Arguments) { $start.ArgumentList.Add($argument) }
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        # 同时排空两个管道，避免克隆、获取和推送的进度信息阻塞子进程。
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            throw "推送样本执行 git $($Arguments[0]) 失败（$Repository）$($stderr.GetAwaiter().GetResult())"
+        }
+        if ($Read) { $stdout.GetAwaiter().GetResult().TrimEnd("`r`n".ToCharArray()).Replace("`r`n", "`n") }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+<#
+.SYNOPSIS
+逐字比较 Git 输出，保留大小写、双列状态和文件名边界。
+.PARAMETER Repository
+本轮需要核对的工作树或裸仓。
+.PARAMETER Arguments
+检查提交、引用、分支配置或文件内容的只读 Git 参数。
+.PARAMETER Expected
+预期的完整输出。空字符串表示没有匹配的引用、上游或工作树改动。
+#>
+function Assert-PushGit([string]$Repository, [string[]]$Arguments, [string]$Expected) {
+    $actual = Invoke-PushGit $Repository $Arguments -Read
+    if (-not [string]::Equals($actual, $Expected, [StringComparison]::Ordinal)) {
+        throw "推送样本检查失败（$Repository）git $($Arguments -join ' ')，预期「$Expected」，实际「$actual」。".Replace("`0", '␀')
+    }
+}
+
+<#
+.SYNOPSIS
+在指定工作树从基线创建一条独有提交，用不同文件区分同伴更新、各个本地分支和首次发布。
+.PARAMETER Repository
+准备在当前分支提交的样本副本。
+.PARAMETER Name
+新文件的名称（不含扩展名），同时用于文件原文和提交标题。
+#>
+function Add-PushCommit([string]$Repository, [string]$Name) {
+    [IO.File]::WriteAllText((Join-Path $Repository "$Name.txt"), "$Name`n")
+    Invoke-PushGit $Repository @('add', '--', "$Name.txt")
+    Invoke-PushGit $Repository @('commit', '-m', $Name)
+}
+
+<#
+.SYNOPSIS
+只读核对生成时记录的完整标识、各裸仓全部引用、两棵关联工作树、独立副本和未提交内容。
+.PARAMETER Sample
+本轮脚本返回的目录对象。可在关闭预览或拒绝推送后再次核对同一批样本。
+.PARAMETER Pushed
+预期 Push 已成功推送 main，只有 Bare 的 main 和共享的 origin/main 应前进到原本地提交。
+#>
+function Test-PushSample($Sample, [switch]$Pushed) {
+    $ids = [IO.File]::ReadAllText((Join-Path $Sample.Root 'ids.json')) | ConvertFrom-Json
+    $base = $ids.Base
+    $main = if ($Pushed) { $ids.Tip } else { $base }
+    # 精确比较全部引用，可同时发现误送的标签、备用远端改动和意外创建的分支。
+    $refs = @('for-each-ref', '--format=%(refname) %(objectname)')
+    Assert-PushGit $Sample.Bare $refs "refs/heads/main $main`nrefs/heads/qa/diverged $($ids.Peer)`nrefs/heads/qa/stale $($ids.Peer)"
+    Assert-PushGit $Sample.Backup $refs "refs/heads/main $base"
+    Assert-PushGit $Sample.RejectedBare $refs "refs/heads/main $base"
+    Assert-PushGit $Sample.Bare @('rev-parse', 'qa/stale^') $base
+    if ($ids.Stale -ceq $ids.Peer) { throw '缓存过期样本必须与实际远端各有一个独有提交。' }
+    if (-not [IO.File]::Exists((Join-Path $Sample.RejectedBare 'hooks/pre-receive'))) {
+        throw '拒绝样本缺少 pre-receive 钩子。'
+    }
+
+    # Linked 和 Push 共用远端跟踪引用。Peer、Stale 等副本没有获取其他分支后续的推进。
+    $branches = [ordered]@{
+        Push = 'main'                 # 本地三次提交及分层修改所在的主工作树。
+        Linked = 'qa/linked'          # 本地仍在基线，跟踪主工作树的同一个 origin/main。
+        Peer = 'main'                 # 同伴切回基线，缓存的 main 不随 Push 的操作移动。
+        Diverged = 'qa/diverged'      # 已获取同伴的独有提交。
+        Stale = 'qa/stale'            # 仍缓存同伴推进之前的基线。
+        NoUpstream = 'qa/first-push'  # 仅本地存在，尚无对应的远端分支。
+        Rejected = 'main'             # 使用另一座带拒绝钩子的裸仓。
+    }
+    $status = @('status', '--porcelain=v1', '--untracked-files=all')
+    foreach ($key in $branches.Keys) {
+        $repo = $Sample.$key
+        $branch = $branches[$key]
+        $origin = if ($key -eq 'Rejected') { $Sample.RejectedBare } else { $Sample.Bare }
+        $upstream = switch ($key) {
+            'NoUpstream' { '' }
+            'Linked' { 'refs/remotes/origin/main' }
+            default { "refs/remotes/origin/$branch" }
+        }
+        Assert-PushGit $repo @('remote', 'get-url', '--push', '--all', 'origin') $origin
+        Assert-PushGit $repo @('symbolic-ref', 'HEAD') "refs/heads/$branch"
+        Assert-PushGit $repo @('for-each-ref', '--format=%(upstream)', "refs/heads/$branch") $upstream
+        if ($key -ne 'Push') { Assert-PushGit $repo $status '' }
+    }
+    $counts = @('rev-list', '--left-right', '--count', 'HEAD...@{upstream}')
+    $ahead = if ($Pushed) { 0 } else { 3 }
+    Assert-PushGit $Sample.Push $counts "$ahead`t0"
+    Assert-PushGit $Sample.Push @('rev-list', '--reverse', 'HEAD') "$base`n$($ids.First)`n$($ids.Second)`n$($ids.Tip)"
+    Assert-PushGit $Sample.Push @('remote', 'get-url', '--push', '--all', 'backup') $Sample.Backup
+    # 在同伴更新前克隆的旁支缓存能暴露额外的整仓获取，即使 main 的缓存看起来正确。
+    Assert-PushGit $Sample.Push @('rev-parse', 'origin/main', 'backup/main', 'origin/qa/diverged', 'origin/qa/stale') "$main`n$base`n$base`n$base"
+    Assert-PushGit $Sample.Push @('config', '--bool', 'push.followTags') 'true'
+    Assert-PushGit $Sample.Push @('cat-file', '-t', 'qa/local-only') 'tag'
+    Assert-PushGit $Sample.Push @('rev-parse', 'qa/local-only', 'qa/local-only^{}') "$($ids.Tag)`n$($ids.Tip)"
+    $trees = Invoke-PushGit $Sample.Push @('worktree', 'list', '--porcelain') -Read
+    Assert-PushGit $Sample.Linked @('worktree', 'list', '--porcelain') $trees
+    Assert-PushGit $Sample.Linked @('rev-parse', 'HEAD', 'origin/main') "$base`n$main"
+    Assert-PushGit $Sample.Peer @('rev-parse', 'HEAD', 'origin/main', 'qa/stale') "$base`n$base`n$($ids.Peer)"
+    foreach ($key in @('Diverged', 'Stale', 'Rejected', 'NoUpstream')) {
+        Assert-PushGit $Sample.$key @('rev-parse', 'HEAD', 'HEAD^') "$($ids.$key)`n$base"
+    }
+    Assert-PushGit $Sample.Diverged @('rev-parse', '@{upstream}') $ids.Peer
+    Assert-PushGit $Sample.Diverged $counts "1`t1"
+    foreach ($repo in @($Sample.Stale, $Sample.Rejected)) {
+        Assert-PushGit $repo @('rev-parse', '@{upstream}') $base
+        Assert-PushGit $repo $counts "1`t0"
+    }
+    Assert-PushGit $Sample.NoUpstream @('for-each-ref', 'refs/remotes/origin/qa/first-push') ''
+
+    # 始终用原始端点比较，成功推送后仍可核对当时的预览。过渡文件不计入净变化。
+    $changes = @('D', '删除.txt', 'R100', '改名 前.txt', '改名 后.txt', 'A', '新增.txt', 'M', '说明.md', '') -join "`0"
+    Assert-PushGit $Sample.Push @('diff', '--name-status', '--find-renames', '-z', $base, $ids.Tip, '--') $changes
+    Assert-PushGit $Sample.Push @('show', 'HEAD^:过渡.txt') '只在中间提交存在'
+    Assert-PushGit $Sample.Push $status "MM 说明.md`n?? 草稿.txt"
+    Assert-PushGit $Sample.Push @('show', 'HEAD:说明.md') '最终说明'
+    Assert-PushGit $Sample.Push @('show', ':说明.md') '已暂存的说明'
+    if ([IO.File]::ReadAllText((Join-Path $Sample.Push '说明.md')) -cne "未暂存的说明`n" -or
+        [IO.File]::ReadAllText((Join-Path $Sample.Push '草稿.txt')) -cne "未跟踪的草稿`n") {
+        throw '推送样本的工作树说明或未跟踪草稿已被改写。'
+    }
+}
+
+<#
+.SYNOPSIS
+从同一基线建立三个独立裸仓和各工作树。先分配独立目标，再让同伴只推进分叉和过期场景。
+.OUTPUTS
+全部目录的绝对路径。原始完整标识另存到本轮根目录，以便桌面操作后重复核对。
+#>
+function New-PushSample {
+    # 文件协议也能访问共享盘，Windows 下提前拒绝 UNC 或映射的网络临时目录。
+    $temp = [IO.Path]::GetTempPath()
+    if ($IsWindows -and ($temp -match '^[\\/]{2}' -or
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($temp)).DriveType -eq [IO.DriveType]::Network)) {
+        throw '请将系统临时目录设置为本机目录后再生成推送样本。'
+    }
+    $name = 'codenest-git-push-' + [Guid]::NewGuid().ToString('N') + ' 推送样本'
+    $root = (New-Item -ItemType Directory -Path (Join-Path $temp $name)).FullName
+    Write-Verbose "本轮推送样本目录 $root"
+    $null = New-Item -ItemType Directory -Path (Join-Path $root '空模板')
+    $null = New-Item -ItemType File -Path (Join-Path $root 'empty.config')
+    $sample = [ordered]@{ Root = $root }  # 本轮唯一的临时根目录，含原始标识和各个平级仓库。
+    $directories = [ordered]@{
+        Bare = '本机 裸仓.git'           # 共享主裸仓，分别接收 main 和两条测试分支。
+        Push = '普通 推送'               # main 领先三次，保留分层修改、未跟踪文件和附注标签。
+        Linked = '关联 工作树'           # 共享 Push 的引用和对象，独立检出 qa/linked。
+        Peer = '同伴 副本'               # 创建基线和同伴提交，最后检出 main。
+        Backup = '备用 裸仓.git'         # 仅供 Push 的 backup 使用，始终停在基线。
+        Diverged = '双方 分叉'           # 已知本地和远端各有一次独有提交。
+        Stale = '缓存 过期'              # 尚未获取同伴更新，只有实际推送才发现分叉。
+        NoUpstream = '首次 发布'         # 已有本地提交和 origin，当前分支尚无上游。
+        Rejected = '接收 拒绝'           # 本地可快进推送，接收端主动拒绝。
+        RejectedBare = '拒绝 裸仓.git'   # 只在这座裸仓安装 pre-receive，避免影响其他场景。
+    }
+    foreach ($entry in $directories.GetEnumerator()) {
+        $sample[$entry.Key] = (New-Item -ItemType Directory -Path (Join-Path $root $entry.Value)).FullName
+    }
+
+    # 固定 UTF-8 无 BOM 和 LF。各文件原文不同，确保纯改名不会误配为另一对增删。
+    $peer = $sample.Peer
+    Invoke-PushGit $peer @('init', '--initial-branch=main', '.')
+    [IO.File]::WriteAllText((Join-Path $peer '说明.md'), "基线说明`n")
+    [IO.File]::WriteAllText((Join-Path $peer '改名 前.txt'), "改名时保留原文`n")
+    [IO.File]::WriteAllText((Join-Path $peer '删除.txt'), "此文件将被移除`n")
+    Invoke-PushGit $peer @('add', '--', '.')
+    Invoke-PushGit $peer @('commit', '-m', '建立推送样本基线')
+    foreach ($bare in @($sample.Bare, $sample.Backup, $sample.RejectedBare)) {
+        Invoke-PushGit $bare @('init', '--bare', '--initial-branch=main', '.')
+    }
+    # 仅主裸仓登记为同伴的 origin。另两个裸仓用本机绝对路径各接收一次基线。
+    Invoke-PushGit $peer @('remote', 'add', 'origin', $sample.Bare)
+    Invoke-PushGit $peer @('push', '-u', 'origin', 'main')
+    Invoke-PushGit $peer @('push', 'origin', 'main:refs/heads/qa/diverged', 'main:refs/heads/qa/stale')
+    Invoke-PushGit $peer @('push', $sample.Backup, 'main:refs/heads/main')
+    Invoke-PushGit $peer @('push', $sample.RejectedBare, 'main:refs/heads/main')
+    # 禁用克隆硬链接。只让关联工作树与 Push 共享本地引用、远端缓存及对象库。
+    foreach ($key in @('Push', 'NoUpstream', 'Rejected', 'Diverged', 'Stale')) {
+        $origin = if ($key -eq 'Rejected') { $sample.RejectedBare } else { $sample.Bare }
+        $branch = if ($key -in 'Diverged', 'Stale') { 'qa/' + $key.ToLowerInvariant() } else { 'main' }
+        Invoke-PushGit $sample[$key] @('clone', '--no-local', '--branch', $branch, '--', $origin, '.')
+    }
+    $push = $sample.Push
+    Invoke-PushGit $push @('worktree', 'add', '--track', '-b', 'qa/linked', $sample.Linked, 'origin/main')
+    Invoke-PushGit $push @('remote', 'add', 'backup', $sample.Backup)
+    Invoke-PushGit $push @('fetch', '--no-tags', '--no-write-fetch-head', 'backup')
+
+    # 三次提交合并比较后有四项变化。首尾两次修改说明，中间提交保留过渡文件。
+    [IO.File]::WriteAllText((Join-Path $push '说明.md'), "修订中的说明`n")
+    [IO.File]::WriteAllText((Join-Path $push '过渡.txt'), "只在中间提交存在`n")
+    Invoke-PushGit $push @('add', '--', '.')
+    Invoke-PushGit $push @('commit', '-m', '修订说明并添加过渡文件')
+    Invoke-PushGit $push @('mv', '--', '改名 前.txt', '改名 后.txt')
+    Invoke-PushGit $push @('rm', '--', '删除.txt')
+    [IO.File]::WriteAllText((Join-Path $push '新增.txt'), "待推送的新文件`n")
+    Invoke-PushGit $push @('add', '--', '新增.txt')
+    Invoke-PushGit $push @('commit', '-m', '改名并增删中文文件')
+    [IO.File]::WriteAllText((Join-Path $push '说明.md'), "最终说明`n")
+    Invoke-PushGit $push @('rm', '--', '过渡.txt')
+    Invoke-PushGit $push @('commit', '-am', '定稿说明并移除过渡文件')
+    # 标签指向待推送提交，普通推送须显式避免随附标签。未提交版本均不应进入预览。
+    Invoke-PushGit $push @('tag', '-a', 'qa/local-only', '-m', '只应留在本地的附注标签')
+    Invoke-PushGit $push @('config', 'push.followTags', 'true')
+    [IO.File]::WriteAllText((Join-Path $push '说明.md'), "已暂存的说明`n")
+    Invoke-PushGit $push @('add', '--', '说明.md')
+    [IO.File]::WriteAllText((Join-Path $push '说明.md'), "未暂存的说明`n")
+    [IO.File]::WriteAllText((Join-Path $push '草稿.txt'), "未跟踪的草稿`n")
+
+    # 让两条目标分支分别前进到同一个同伴提交。只获取 Diverged，故 Stale 仍显示领先一次。
+    Add-PushCommit $sample.Diverged '分叉副本独有的提交'
+    Add-PushCommit $sample.Stale '过期副本独有的提交'
+    Invoke-PushGit $peer @('switch', '--track', 'origin/qa/stale')
+    Add-PushCommit $peer '同伴独有的提交'
+    Invoke-PushGit $peer @('push', 'origin', 'HEAD:refs/heads/qa/diverged', 'HEAD:refs/heads/qa/stale')
+    Invoke-PushGit $peer @('switch', 'main')
+    Invoke-PushGit $sample.Diverged @('fetch', '--no-tags', '--no-write-fetch-head', 'origin')
+    Invoke-PushGit $sample.NoUpstream @('switch', '--no-track', '-c', 'qa/first-push')
+    Add-PushCommit $sample.NoUpstream '仅本地的首次发布提交'
+    Add-PushCommit $sample.Rejected '等待接收端拒绝的提交'
+
+    # 只打印固定的假地址与标记，不解析输入、不访问网络。Git for Windows 可直接运行带 shebang 的脚本。
+    $hooks = [IO.Directory]::CreateDirectory((Join-Path $sample.RejectedBare 'hooks'))
+    $hook = Join-Path $hooks.FullName 'pre-receive'
+    [IO.File]::WriteAllText($hook, "#!/bin/sh`necho 'CN_PUSH_TEST_ONLY https://placeholder:sample-only@host.invalid/repo?token=fake-only' >&2`nexit 1`n")
+    if (-not $IsWindows) {
+        chmod +x -- $hook
+        if ($LASTEXITCODE -ne 0) { throw "无法设置接收钩子的可执行权限（$hook）。" }
+    }
+
+    # 单独落盘，保证返回对象只含目录。即使推送后跟踪引用移动，也能按原始 ID 核对。
+    $ids = [ordered]@{
+        Base = Invoke-PushGit $peer @('rev-parse', 'main') -Read                 # 各样本共同基线。
+        First = Invoke-PushGit $push @('rev-parse', 'HEAD~2') -Read              # 首次修改说明并引入过渡文件。
+        Second = Invoke-PushGit $push @('rev-parse', 'HEAD^') -Read              # 改名、删除和新增文件。
+        Tip = Invoke-PushGit $push @('rev-parse', 'HEAD') -Read                  # 主分支预期送达的最终提交。
+        Tag = Invoke-PushGit $push @('rev-parse', 'refs/tags/qa/local-only') -Read  # 附注标签对象本身。
+        Peer = Invoke-PushGit $peer @('rev-parse', 'qa/stale') -Read             # 两条拒绝分支的实际远端提交。
+        Diverged = Invoke-PushGit $sample.Diverged @('rev-parse', 'HEAD') -Read  # 本地已知分叉端点。
+        Stale = Invoke-PushGit $sample.Stale @('rev-parse', 'HEAD') -Read        # 本地缓存过期端点。
+        NoUpstream = Invoke-PushGit $sample.NoUpstream @('rev-parse', 'HEAD') -Read  # 首次发布候选提交。
+        Rejected = Invoke-PushGit $sample.Rejected @('rev-parse', 'HEAD') -Read  # 钩子应拒绝的本地提交。
+    }
+    [IO.File]::WriteAllText((Join-Path $root 'ids.json'), ($ids | ConvertTo-Json))
+    [pscustomobject]$sample
+}
+
+$result = New-PushSample
+if ($Verify) { Test-PushSample $result }
+$result
