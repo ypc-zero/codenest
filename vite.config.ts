@@ -1,5 +1,5 @@
 import { fileURLToPath, URL } from 'node:url'
-import { defineConfig } from 'vite'
+import { configDefaults, defineConfig } from 'vitest/config'
 import vue from '@vitejs/plugin-vue'
 import tailwindcss from '@tailwindcss/vite'
 
@@ -7,6 +7,9 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig({
   plugins: [vue(), tailwindcss()],
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
+  // 开发验收可在项目根目录下暂存其他版本的完整源码。只排除根下的副本与交付物，
+  // 保留 Vitest 默认规则，避免重复计数或让旧测试误用当前工作区的路径别名。
+  test: { exclude: [...configDefaults.exclude, 'tmp/**', 'output/**'] },
   server: { port: 1420, strictPort: true, watch: { ignored: ['**/src-tauri/**', '**/tmp/**'] } },
   clearScreen: false,
 })
