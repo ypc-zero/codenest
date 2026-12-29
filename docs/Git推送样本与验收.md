@@ -68,6 +68,31 @@ $s = . ./scripts/New-GitPushSamples.ps1 -Verify
 
 同一分支若已有上游、只有残缺配置、正在合并、存在未解决冲突或外部操作占用配置，请先核对并处理原有状态。若两端已经分叉，可以记录关联，随后需分别核对双方的提交。关联不会自动合并、重置或推送，普通推送和快进仍有各自的检查。
 
+## 添加远端并单独同步
+
+本例在 `NoUpstream` 添加另一个远端 `backup`，把本地 `qa/first-push` 关联到 `backup/main` 并推送。它会改变备用裸仓的默认分支，与上面的普通推送或首次发布应分开使用。每轮先创建全新的样本，在同一个 PowerShell 7 会话中**点调用**脚本，保留核对函数。
+
+```powershell
+$s = . ./scripts/New-GitPushSamples.ps1 -Verify
+$s.NoUpstream
+$s.Backup
+Test-RemoteSetupSample $s -Stage Initial
+```
+
+在隔离桌面实例中打开 `$s.NoUpstream`，每完成一行操作，等工作台刷新，再执行该行命令。核对函数只读，若阶段不匹配会停止并提示核对项。
+
+| 桌面操作 | 核对命令 | 预期状态 |
+|---|---|---|
+| 打开 **添加远端…**，填写名称 `backup` 和 `$s.Backup` 输出的完整目录。预览后返回或取消。 | `Test-RemoteSetupSample $s -Stage Initial` | 仍只有 `origin`，工作树干净。 |
+| 再次预览，核对路径已隐藏和获取规则，点 **确认添加**。 | `Test-RemoteSetupSample $s -Stage Added` | 新增一项地址和一项获取规则。没有 `backup/main`，也没有上游。 |
+| 在 **获取自** 中选择 `backup`，单独确认获取。 | `Test-RemoteSetupSample $s -Stage Fetched` | 可见 `backup/main`，当前分支仍无上游。 |
+| 点 **关联已有上游…**，选择 `backup` 和 `main`。核对领先 1、落后 0，再确认关联。 | `Test-RemoteSetupSample $s -Stage Linked` | 仅设置本地分支的上游。备用裸仓仍在基线。 |
+| 点 **预览推送**。确认目标是 `backup` 的 `refs/heads/main`，再确认推送。 | `Test-RemoteSetupSample $s -Stage Pushed` | 上游同步。只有备用裸仓的 `main` 前进，主裸仓和 `Push` 的备用缓存不动。 |
+
+远端名须为未使用的单级名称。仅大小写不同、占用已有跟踪目录、与旧配置重叠或使用设备保留名都应停止。可填 HTTPS、HTTP、SSH、`用户名@主机:owner/repo.git` 或另一个本机 Git 仓库的绝对目录。地址不得含密码、令牌或查询参数。本机目录须是工作树根或裸仓，不能回指当前仓库及其关联工作树。
+
+添加不会创建托管平台仓库，也不会修改或删除已有地址。测试地址重写、条件包含、外部配置锁或预览后的地址变化时，请在另一组样本中操作。原配置和外部锁应保留。看到“已写入”提示时先刷新核对，避免重复添加。
+
 ## 推送限制与恢复步骤
 
 - 预览使用本机跟踪引用。普通推送只更新已配置上游对应的一个分支，允许本地分支与上游异名。不会删除分支、跟随标签、推送子模块或执行强制更新。服务端的分支若已被删除、前进或回退，即使它仍是本地的祖先，也不能沿用旧确认。
