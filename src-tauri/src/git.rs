@@ -13,6 +13,8 @@ use std::{
 
 #[path = "git_advance.rs"]
 pub mod advance;
+#[path = "git_advance_content.rs"]
+mod advance_content;
 #[path = "git_advance_guard.rs"]
 mod advance_guard;
 #[path = "git_branches.rs"]
