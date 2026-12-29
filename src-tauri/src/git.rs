@@ -21,6 +21,8 @@ mod advance_guard;
 pub mod branches;
 #[path = "git_clone_source.rs"]
 mod clone_source;
+#[path = "git_clone_stage.rs"]
+mod clone_stage;
 #[path = "git_config.rs"]
 mod config;
 #[path = "git_fetch.rs"]
