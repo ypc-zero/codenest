@@ -119,6 +119,7 @@ const titleLength = computed(() => Array.from(message.value.split('\n', 1)[0]).l
 const commitHint = computed(() => conflicted.value ? '请先处理仓库中的冲突。'
   : !stagedCount.value ? '先暂存要提交的文件。' : '提交全部已暂存改动，使用本机 Git 的钩子和签名设置。')
 const canCommit = computed(() => !writeDisabled.value && !editingIdentity.value && !readingIdentity.value
+  && !!identity.value?.token && identity.value.root === repository.value?.root && !identityState.error.value
   && !conflicted.value && !!stagedCount.value && !!message.value.trim())
 
 /** 只响应提交框内的快捷键，忽略中文输入法确认、长按和后台标签。 */
@@ -126,7 +127,7 @@ function submit(event: Event) {
   if (event instanceof KeyboardEvent && (event.isComposing || event.repeat)) return
   if (!props.active || currentView.value !== 'changes' || !canCommit.value) return
   if (missing.value) editIdentity()
-  else void commit()
+  else if (identity.value) void commit(identity.value.token)
 }
 
 /** 分栏偏好独立于业务快照，默认 272px，窄窗保留至少一半空间展示差异。 */

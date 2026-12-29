@@ -61,7 +61,7 @@ export function setGitStaged(projectId: string, change: GitChange, expected: str
   return invoke('git_set_staged', { projectId, change, expected })
 }
 
-/** 创建本地提交。正常完成返回 null，已创建提交但索引需恢复时返回可展示的恢复说明。 */
-export function commitGitStaged(projectId: string, expected: string, message: string): Promise<string | null> {
-  return invoke('git_commit_staged', { projectId, expected, message })
+/** 提交只接受用户已核对的暂存区和身份版本。返回非空说明时提交已创建但索引需恢复。 */
+export function commitGitStaged(projectId: string, expected: string, message: string, identityExpected: string): Promise<string | null> {
+  return invoke('git_commit_staged', { projectId, expected, message, identityExpected })
 }

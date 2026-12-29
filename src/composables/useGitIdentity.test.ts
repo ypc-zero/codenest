@@ -132,12 +132,86 @@ describe('仓库身份编辑与首次提交提示', () => {
     expect(view.editing.value).toBe(false)
   })
 
+  it.each(['根', '另一个仓库'])('打开表单时外部切换分支或工作树，当前根为%s时可安全恢复', async root => {
+    let finish!: (item: GitIdentity) => void
+    vi.mocked(loadGitIdentity).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(complete)
+    const { view, repository } = mount({ ...unborn, headState: 'branch' })
+    view.open()
+    repository.value = { ...unborn, headState: 'branch', root, branch: '其他分支' }
+    await nextTick()
+    finish(incomplete)
+    await nextTick()
+    expect(view.canSave.value).toBe(false)
+    expect(view.identity.value).toBeNull()
+    if (root === '根') {
+      expect(view.error.value).toContain('重新读取配置')
+      await view.read(true)
+      expect(view.email.value).toBe(complete.email)
+      expect(view.canSave.value).toBe(true)
+    } else {
+      expect(view.editing.value).toBe(false)
+    }
+  })
+
   it('读回时根目录不同则拒绝编辑，避免用另一仓库的令牌保存', async () => {
     vi.mocked(loadGitIdentity).mockResolvedValue({ ...complete, root: '错误工作树' })
     const { view } = mount()
     view.open()
     await nextTick()
     expect(view.error.value).toContain('工作树已变化')
+    expect(view.canSave.value).toBe(false)
+  })
+
+  it('首次暂存使仓库暂时为空时，不把被丢弃的身份响应标为已读', async () => {
+    let finish!: (item: GitIdentity) => void
+    vi.mocked(loadGitIdentity).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockResolvedValueOnce(incomplete)
+    const { view, updating, repository } = mount()
+    updating.value = true
+    repository.value = null
+    await nextTick()
+    finish(complete)
+    await nextTick()
+    repository.value = { ...unborn, changes: [{ path: '说明', layer: 'staged', originalPath: null, status: 'A' }] }
+    updating.value = false
+    await nextTick()
+    await nextTick()
+    expect(loadGitIdentity).toHaveBeenCalledTimes(2)
+    expect(view.missing.value).toBe(true)
+    expect(view.identity.value).toEqual(incomplete)
+  })
+
+  it.each(['普通目录', '上级仓库'])('保存失败后恢复成%s时，立即释放之前的表单与身份', async kind => {
+    vi.mocked(loadGitIdentity).mockResolvedValue(complete)
+    const { view, repository, saveIdentity, updating } = mount()
+    view.open()
+    await nextTick()
+    saveIdentity.mockImplementationOnce(async () => {
+      updating.value = true
+      repository.value = null
+      await nextTick()
+      repository.value = kind === '普通目录' ? null : { ...unborn, root: '上级', headState: 'branch' }
+      updating.value = false
+      await nextTick()
+      throw new Error('旧仓库已移动')
+    })
+    await view.save()
+    await nextTick()
+    expect(view.editing.value).toBe(false)
+    expect(view.name.value).toBe('')
+    expect(view.identity.value).toBeNull()
+    expect(view.error.value).toBe('')
+  })
+
+  it('作者和提交者的覆盖项分开显示，缺少有效字段时不能直接提交', async () => {
+    vi.mocked(loadGitIdentity).mockResolvedValue({ ...complete, warning: '已覆盖',
+      author: { ...complete, name: '实际作者' }, committer: { ...complete, email: '' } })
+    const { view } = mount()
+    await nextTick()
+    expect(view.summary.value).toContain('作者 实际作者')
+    expect(view.summary.value).toContain('提交者 林知 · 未设置邮箱')
+    expect(view.missing.value).toBe(true)
     expect(view.canSave.value).toBe(false)
   })
 })

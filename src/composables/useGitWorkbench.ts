@@ -295,13 +295,13 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       removing ? `已取消暂存：${change.path}` : `已暂存：${change.path}`, change)
   }
 
-  /** 提交当前整个暂存区。空说明、未解决冲突或没有已暂存改动时不发送桌面命令。 */
-  async function commit() {
+  /** 提交必须同时绑定用户看到的暂存区与身份，缺任一版本都不向桌面端发送命令。 */
+  async function commit(identityExpected: string) {
     const repo = repository.value
     const text = message.value
-    if (!repo || !text.trim() || !stagedCount.value || conflicted.value) return
+    if (!repo || !identityExpected || !text.trim() || !stagedCount.value || conflicted.value) return
     const id = projectId
-    await write('commit', () => commitGitStaged(id, repo.writeToken, text), '已创建本地提交。')
+    await write('commit', () => commitGitStaged(id, repo.writeToken, text, identityExpected), '已创建本地提交。')
   }
 
   /** 读取所选层的文件。先同步选中态，让快速切换文件时立即得到反馈。 */

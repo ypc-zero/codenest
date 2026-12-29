@@ -1,23 +1,37 @@
 //! 按 Git 的配置优先级读取提交身份。仅替换公共配置文件，包含文件和工作树专属配置只读。
 
 use super::{
-    bounded, git_command, is_link, run,
-    write::{git_directory, WriteGuard},
-    Worktree, METADATA_LIMIT, PREVIEW_LIMIT,
+    bounded, git_command, is_link, run, write::WriteGuard, ERROR_LIMIT, METADATA_LIMIT,
+    PREVIEW_LIMIT,
 };
 use serde::Serialize;
 use std::{
-    collections::{hash_map::DefaultHasher, BTreeSet},
+    collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet},
     fs,
     hash::{Hash, Hasher},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 /// 只向 Git 索取与提交身份有关的配置，不把凭据、远端地址等无关字段传到界面。
 const IDENTITY_KEYS: &str = r"^(user|author|committer)\.(name|email)$";
 /// 仓库、当前配置或其包含的有效身份已经改变时，要求用户重新确认覆盖目标。
 const CHANGED: &str = "工作树或 Git 身份配置已变化，请刷新并核对后重试。";
+
+/// 仅在存在作者或提交者专属配置时返回。未覆盖的单个字段继承 user 配置。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoleIdentity {
+    /// 此角色最终采用的姓名。
+    pub name: String,
+    /// 此角色最终采用的邮箱。
+    pub email: String,
+    /// 姓名的配置范围，未设置时为 none。
+    pub name_scope: String,
+    /// 邮箱的配置范围，未设置时为 none。
+    pub email_scope: String,
+}
 
 /// 当前工作树实际读取到的 user 配置及来源。两个字段可能来自不同层级。
 #[derive(Debug, Serialize)]
@@ -33,10 +47,16 @@ pub struct Identity {
     pub name_scope: String,
     /// 邮箱所在的 Git 配置层级，未配置为 none。
     pub email_scope: String,
-    /// 只供身份保存复核工作树与配置版本，独立于暂存区的 writeToken。
+    /// 保存配置和创建提交都要核对的身份版本，独立于暂存区的 writeToken。
     pub token: String,
     /// 存在优先级更高的身份设置时，解释为什么不能通过仓库身份修改实际提交者。
     pub warning: Option<String>,
+    /// author.* 覆盖时展示该角色的实际配置。无覆盖时沿用上面的 user 字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<RoleIdentity>,
+    /// committer.* 覆盖时展示该角色的实际配置。无覆盖时沿用上面的 user 字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub committer: Option<RoleIdentity>,
 }
 
 impl Identity {
@@ -51,10 +71,13 @@ impl Identity {
             email_scope: "none".into(),
             token,
             warning: None,
+            author: None,
+            committer: None,
         };
         let text = std::str::from_utf8(bytes).map_err(|_| "Git 身份配置的编码无法识别。")?;
         let mut records = text.split_terminator('\0');
         let mut overrides = BTreeSet::new();
+        let mut roles = BTreeMap::new();
         while let Some(scope) = records.next() {
             if !matches!(
                 scope,
@@ -75,6 +98,7 @@ impl Identity {
                 }
                 "author.name" | "author.email" | "committer.name" | "committer.email" => {
                     overrides.insert(format!("{key}（{scope}）"));
+                    roles.insert(key, (value, scope));
                 }
                 _ => return Err("无法识别 Git 身份配置项。".into()),
             }
@@ -92,6 +116,28 @@ impl Identity {
                 overrides.insert(format!("{source}配置 {key}（{scope}）"));
             }
         }
+        // 先汇总完所有来源再补缺项，避免 user 配置位于角色专属设置之后时展示旧值。
+        let role = |name_key: &str, email_key: &str| {
+            if !roles.contains_key(name_key) && !roles.contains_key(email_key) {
+                return None;
+            }
+            let (name, name_scope) = roles
+                .get(name_key)
+                .copied()
+                .unwrap_or((&identity.name, &identity.name_scope));
+            let (email, email_scope) = roles
+                .get(email_key)
+                .copied()
+                .unwrap_or((&identity.email, &identity.email_scope));
+            Some(RoleIdentity {
+                name: name.into(),
+                email: email.into(),
+                name_scope: name_scope.into(),
+                email_scope: email_scope.into(),
+            })
+        };
+        identity.author = role("author.name", "author.email");
+        identity.committer = role("committer.name", "committer.email");
         if !overrides.is_empty() {
             identity.warning = Some(format!(
                 "{} 会覆盖仓库提交身份。请先处理这些覆盖项，再保存 user.name 和 user.email。",
@@ -116,10 +162,29 @@ struct Location {
 impl Location {
     /// 让 Git 识别子目录、关联工作树和分离的管理目录，不依赖已有提交或暂存区。
     fn discover(project: &Path) -> Result<Self, String> {
-        let root = Worktree::find_root(project)?;
+        // 一次 rev-parse 即可得到三条绝对路径，避免为每次身份读取额外启动两个进程。
+        let mut locate = git_command(project);
+        locate.args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--absolute-git-dir",
+            "--git-common-dir",
+        ]);
+        let bytes = bounded(locate, 3 * ERROR_LIMIT, "仓库位置")?;
+        let paths = std::str::from_utf8(&bytes).map_err(|_| "无法识别仓库路径编码。")?;
+        let mut lines = paths.lines().map(PathBuf::from);
+        let (Some(root), Some(git_dir), Some(common), None) =
+            (lines.next(), lines.next(), lines.next(), lines.next())
+        else {
+            return Err("无法唯一确定 Git 工作树和管理目录。".into());
+        };
+        if !root.is_absolute() || !git_dir.is_absolute() || !common.is_absolute() {
+            return Err("无法确定 Git 工作树和管理目录的绝对路径。".into());
+        }
         Ok(Self {
-            git_dir: git_directory(&root, "--absolute-git-dir")?,
-            common: git_directory(&root, "--git-common-dir")?,
+            git_dir,
+            common,
             root,
         })
     }
@@ -212,6 +277,39 @@ struct Snapshot {
 /// 读取当前工作树生效的身份。空仓库也能读取，不要求存在 HEAD 提交。
 pub fn read(project: &Path) -> Result<Identity, String> {
     Ok(Location::discover(project)?.snapshot()?.identity)
+}
+
+/// 在工作树写锁内重新读取用户看过的配置，拒绝身份已变化的提交。
+/// 只给这一次 Git 子进程传入核实的作者和提交者，避免外部程序在检查后改写配置导致署名变化。
+pub(super) fn bind_commit(
+    project: &Path,
+    expected: &str,
+    command: &mut Command,
+) -> Result<(), String> {
+    let identity = read(project)?;
+    if identity.token != expected {
+        return Err("提交身份或仓库配置已变化，请核对最新姓名和邮箱后再次提交。".into());
+    }
+    for (name_key, email_key, role) in [
+        (
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            identity.author.as_ref(),
+        ),
+        (
+            "GIT_COMMITTER_NAME",
+            "GIT_COMMITTER_EMAIL",
+            identity.committer.as_ref(),
+        ),
+    ] {
+        let name = role.map_or(&identity.name, |item| &item.name);
+        let email = role.map_or(&identity.email, |item| &item.email);
+        if name.trim().is_empty() || email.trim().is_empty() {
+            return Err("Git 提交身份未配置完整，请核对作者与提交者的姓名和邮箱。".into());
+        }
+        command.env(name_key, name).env(email_key, email);
+    }
+    Ok(())
 }
 
 /// 独占创建 Git 也识别的 config.lock。只有校验通过的完整草稿才可原子替换 config。

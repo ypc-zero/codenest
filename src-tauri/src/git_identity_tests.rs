@@ -125,6 +125,7 @@ fn command_scope_and_multiline_values_keep_their_record_boundaries() {
     assert_eq!(view.name, "第一行\n第二行=姓名");
     assert_eq!(view.email_scope, "local");
     assert_eq!(view.email, "old@example.invalid");
+    assert!(view.author.is_none() && view.committer.is_none());
     assert!(view.warning.unwrap().contains("command"));
 }
 
@@ -224,6 +225,29 @@ fn repeated_updates_preserve_unterminated_config_and_commit_hooks() {
     assert!(marker.is_file());
 }
 
+/// 复核完成后即使外部工具立即改变配置，当前子进程仍使用用户看到的作者和提交者。
+#[test]
+fn commit_binds_each_confirmed_role_until_the_child_process_finishes() {
+    let repo = Fixture::new();
+    repo.local_identity();
+    repo.git(&["config", "author.name", "确认作者"]);
+    repo.git(&["config", "committer.email", "confirmed@example.invalid"]);
+    let view = read(&repo.0).unwrap();
+    let mut cmd = git_command(&repo.0);
+    isolate_sources(&mut cmd, &repo.0.join(".git"));
+    cmd.args(["commit", "--allow-empty", "-m", "核对两种身份"]);
+    bind_commit(&repo.0, &view.token, &mut cmd).unwrap();
+    repo.git(&["config", "author.name", "之后的作者"]);
+    repo.git(&["config", "user.email", "after@example.invalid"]);
+    repo.git(&["config", "committer.email", "after@example.invalid"]);
+    run(cmd, PREVIEW_LIMIT).unwrap().checked().unwrap();
+    assert_eq!(
+        repo.git(&["log", "-1", "--format=%an|%ae|%cn|%ce"])
+            .trim_end(),
+        "确认作者|old@example.invalid|样本用户|confirmed@example.invalid"
+    );
+}
+
 /// 角色专属配置可以来自全局或本地。即使某一项恰好与用户输入相同，也不能承诺以后使用仓库身份。
 #[test]
 fn role_overrides_warn_and_refuse_to_change_the_repository() {
@@ -239,6 +263,14 @@ fn role_overrides_warn_and_refuse_to_change_the_repository() {
     let view = read(&repo.0).unwrap();
     assert_eq!(view.name, "样本用户");
     assert_eq!(view.email, "old@example.invalid");
+    let author = view.author.as_ref().unwrap();
+    assert_eq!(author.name, "全局作者");
+    assert_eq!(author.name_scope, "global");
+    assert_eq!(author.email, "old@example.invalid");
+    let committer = view.committer.as_ref().unwrap();
+    assert_eq!(committer.name, "样本用户");
+    assert_eq!(committer.email, "committer@example.invalid");
+    assert_eq!(committer.email_scope, "local");
     let warning = view.warning.unwrap();
     assert!(warning.contains("author.name"));
     assert!(warning.contains("committer.email"));

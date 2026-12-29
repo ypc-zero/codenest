@@ -421,7 +421,12 @@ pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<
 }
 
 /// 使用当前索引提交，Git 执行签名、钩子与引用更新。提交已创建时成功返回，附带可选的索引恢复提示。
-pub fn commit(project: &Path, expected: &str, message: &str) -> Result<Option<String>, String> {
+pub fn commit(
+    project: &Path,
+    expected: &str,
+    message: &str,
+    identity_expected: &str,
+) -> Result<Option<String>, String> {
     if message.trim().is_empty() || message.contains('\0') {
         return Err("请输入有效的提交说明。".into());
     }
@@ -443,7 +448,8 @@ pub fn commit(project: &Path, expected: &str, message: &str) -> Result<Option<St
     {
         return Err("暂存区为空，请先暂存要提交的文件。".into());
     }
-    let cmd = edit.command(&root, &["commit", "--file=-"]);
+    let mut cmd = edit.command(&root, &["commit", "--file=-"]);
+    super::identity::bind_commit(project, identity_expected, &mut cmd)?;
     execute(cmd, Some(message))?;
     Ok(edit.install(true).err())
 }

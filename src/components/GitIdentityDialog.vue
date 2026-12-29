@@ -20,6 +20,13 @@ const { editing, loading, saving, identity, name, email, error, invalid, canSave
       <form v-else class="identity-form" @submit.prevent="save">
         <template v-if="identity">
           <p class="root mono" :title="identity.root">{{ identity.root }}</p>
+          <template v-if="identity.author || identity.committer">
+            <p v-for="role in ['author', 'committer'] as const" :key="role">
+              <strong>{{ role === 'author' ? '实际作者' : '实际提交者' }}</strong>
+              {{ (identity[role] ?? identity).name || '未设置' }}（{{ identityScopes[(identity[role] ?? identity).nameScope] }}） ·
+              {{ (identity[role] ?? identity).email || '未设置' }}（{{ identityScopes[(identity[role] ?? identity).emailScope] }}）
+            </p>
+          </template>
           <label>
             <span>姓名 <small>当前来源 · {{ identityScopes[identity.nameScope] }}</small></span>
             <input v-model="name" class="f-input" aria-label="提交姓名" autocomplete="off" spellcheck="false"

@@ -99,7 +99,13 @@ fn initialize_stage_set_identity_commit_and_branch() {
     .unwrap();
     assert_eq!(repository(project).unwrap().write_token, staged.write_token);
     assert_eq!(
-        write::commit(project, &staged.write_token, "首次提交").unwrap(),
+        write::commit(
+            project,
+            &staged.write_token,
+            "首次提交",
+            &identity::read(project).unwrap().token
+        )
+        .unwrap(),
         None
     );
     assert_eq!(fixture.git(&["rev-list", "--all", "--count"]).trim(), "1");

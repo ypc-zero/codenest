@@ -2,6 +2,40 @@
 
 use super::*;
 
+/// 普通提交流程先读取仓库身份，再把用户看过的版本随暂存区版本一起交给提交命令。
+fn commit_as_configured(
+    project: &Path,
+    token: &str,
+    message: &str,
+) -> Result<Option<String>, String> {
+    let author = identity::read(project)?;
+    write::commit(project, token, message, &author.token)
+}
+
+/// 外部改动身份不会影响 porcelain 状态，但必须拒绝使用旧署名确认的提交，保留原暂存区。
+#[test]
+fn stale_identity_cannot_silently_change_the_commit_author() {
+    let fixture = writable_fixture();
+    let root = &fixture.0;
+    fs::write(root.join("说明"), "暂存内容").unwrap();
+    fixture.git(&["add", "说明"]);
+    let token = repository(root).unwrap().write_token;
+    let author = identity::read(root).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    fixture.git(&["config", "user.name", "外部新姓名"]);
+    assert_eq!(token, repository(root).unwrap().write_token);
+    assert!(write::commit(root, &token, "核对姓名", &author.token)
+        .unwrap_err()
+        .contains("身份"));
+    assert_eq!(repository(root).unwrap().head_state, "unborn");
+    assert_eq!(index, fs::read(root.join(".git/index")).unwrap());
+    commit_as_configured(root, &token, "核对姓名").unwrap();
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%an"]).trim(),
+        "外部新姓名"
+    );
+}
+
 /// 建立具有独立本地身份与钩子目录的样本，避免用户的全局签名或钩子影响测试。
 pub(super) fn writable_fixture() -> Fixture {
     let fixture = Fixture::new();
@@ -41,7 +75,7 @@ fn first_and_layered_commit_only_use_the_displayed_index() {
     assert!(fixture.git(&["ls-files"]).is_empty());
     assert_eq!(fs::read(root.join(name)).unwrap(), b"first\n");
     toggle(root, name, GitLayer::Untracked).unwrap();
-    write::commit(
+    commit_as_configured(
         root,
         &repository(root).unwrap().write_token,
         "首个提交\n\n说明正文",
@@ -56,7 +90,7 @@ fn first_and_layered_commit_only_use_the_displayed_index() {
     let ready = repository(root).unwrap();
     fs::write(root.join(name), "working version\n").unwrap();
     assert_eq!(
-        write::commit(root, &ready.write_token, "只用暂存区").unwrap(),
+        commit_as_configured(root, &ready.write_token, "只用暂存区").unwrap(),
         None
     );
     assert_eq!(
@@ -69,10 +103,10 @@ fn first_and_layered_commit_only_use_the_displayed_index() {
         format!("{name}\n")
     );
     let empty = repository(root).unwrap();
-    assert!(write::commit(root, &empty.write_token, "空提交")
+    assert!(commit_as_configured(root, &empty.write_token, "空提交")
         .unwrap_err()
         .contains("暂存区为空"));
-    assert!(write::commit(root, &empty.write_token, "  \n").is_err());
+    assert!(commit_as_configured(root, &empty.write_token, "  \n").is_err());
 }
 
 /// 选中的 R 行必须同时取消旧、新两路径；目录碰撞不能连带其他索引条目。
@@ -128,13 +162,13 @@ fn external_index_head_and_lock_changes_are_detected() {
     fs::write(root.join("f"), "v3\n").unwrap();
     fixture.git(&["add", "--", "f"]);
     let head = fixture.git(&["rev-parse", "HEAD"]);
-    assert!(write::commit(root, &old.write_token, "过期")
+    assert!(commit_as_configured(root, &old.write_token, "过期")
         .unwrap_err()
         .contains("已变化"));
     assert_eq!(fixture.git(&["show", ":f"]), "v3\n");
     let before_switch = repository(root).unwrap();
     fixture.git(&["switch", "-c", "feature"]);
-    assert!(write::commit(root, &before_switch.write_token, "分支不符").is_err());
+    assert!(commit_as_configured(root, &before_switch.write_token, "分支不符").is_err());
     let now = repository(root).unwrap();
     let lock = root.join(".git/index.lock");
     fs::write(&lock, b"external").unwrap();
@@ -146,7 +180,7 @@ fn external_index_head_and_lock_changes_are_detected() {
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
     fixture.git(&["checkout", "--detach"]);
     let detached = repository(root).unwrap();
-    write::commit(root, &detached.write_token, "分离提交").unwrap();
+    commit_as_configured(root, &detached.write_token, "分离提交").unwrap();
     assert_eq!(fixture.git(&["rev-parse", "feature"]), head);
 }
 
@@ -165,7 +199,7 @@ fn hooks_identity_and_in_progress_merge_are_respected() {
     let head = fixture.git(&["rev-parse", "HEAD"]);
     let index = fs::read(root.join(".git/index")).unwrap();
     fixture.git(&["config", "user.name", ""]);
-    assert!(write::commit(root, &token, "缺少身份")
+    assert!(commit_as_configured(root, &token, "缺少身份")
         .unwrap_err()
         .contains("身份"));
     fixture.git(&["config", "user.name", "回归测试"]);
@@ -177,12 +211,12 @@ fn hooks_identity_and_in_progress_merge_are_respected() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    assert!(write::commit(root, &token, "被钩子拒绝")
+    assert!(commit_as_configured(root, &token, "被钩子拒绝")
         .unwrap_err()
         .contains("钩子"));
     fs::remove_file(&hook).unwrap();
     fs::write(root.join(".git/MERGE_HEAD"), &head).unwrap();
-    assert!(write::commit(root, &token, "合并尚未完成")
+    assert!(commit_as_configured(root, &token, "合并尚未完成")
         .unwrap_err()
         .contains("正在进行合并"));
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
@@ -210,7 +244,7 @@ fn linked_split_index_and_sparse_checkout_keep_their_own_contents() {
     let sub = linked.join("保留");
     fs::write(linked.join(name), "linked\n").unwrap();
     toggle(&sub, name, GitLayer::Unstaged).unwrap();
-    write::commit(&sub, &repository(&sub).unwrap().write_token, "linked").unwrap();
+    commit_as_configured(&sub, &repository(&sub).unwrap().write_token, "linked").unwrap();
     assert_eq!(source.git(&["rev-parse", "main"]), head);
     assert_eq!(source.git(&["show", "feature:保留/文件"]), "linked\n");
     assert_eq!(fs::read(source.0.join(name)).unwrap(), b"base\n");
@@ -218,7 +252,7 @@ fn linked_split_index_and_sparse_checkout_keep_their_own_contents() {
     assert!(!source.0.join("省略/文件").exists());
     fs::write(source.0.join(name), "main sparse\n").unwrap();
     toggle(&source.0, name, GitLayer::Unstaged).unwrap();
-    write::commit(
+    commit_as_configured(
         &source.0,
         &repository(&source.0).unwrap().write_token,
         "sparse",
@@ -267,7 +301,7 @@ fn committed_but_locked_index_returns_recovery_warning() {
         .share_mode(3)
         .open(&index)
         .unwrap();
-    let warning = write::commit(root, &token, "已经创建")
+    let warning = commit_as_configured(root, &token, "已经创建")
         .unwrap()
         .expect("应给出恢复提示");
     assert_eq!(

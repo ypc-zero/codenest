@@ -130,6 +130,23 @@ describe('Git 工作台的异步选择', () => {
 })
 
 describe('按文件暂存与本地提交', () => {
+  it('身份未核实或版本变化时不丢失任何提交内容，用户再次确认才采用新版本', async () => {
+    vi.mocked(loadGitRepository).mockResolvedValue(repository('署名'))
+    vi.mocked(commitGitStaged).mockRejectedValueOnce('提交身份已变化').mockResolvedValueOnce(null)
+    const view = useGitWorkbench()
+    await view.open('署名')
+    view.message.value = '保留此草稿'
+    await view.commit('')
+    expect(commitGitStaged).not.toHaveBeenCalled()
+    await view.commit('旧姓名')
+    expect(view.message.value).toBe('保留此草稿')
+    expect(view.stagedCount.value).toBe(1)
+    expect(view.feedback.value?.text).toContain('身份')
+    await view.commit('新姓名')
+    expect(commitGitStaged).toHaveBeenLastCalledWith('署名', 'snapshot-署名', '保留此草稿', '新姓名')
+    expect(view.message.value).toBe('')
+  })
+
   beforeEach(() => { vi.resetAllMocks() })
 
   it('同一文件的两层独立，连续暂存只发一次，读回后继续查看移动到暂存区的文件', async () => {
@@ -173,10 +190,10 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
     await view.open('commit')
     view.message.value = '更新功能\n\n补充说明'
-    const first = view.commit()
-    await view.commit()
+    const first = view.commit('身份版本')
+    await view.commit('身份版本')
     expect(commitGitStaged).toHaveBeenCalledTimes(1)
-    expect(commitGitStaged).toHaveBeenCalledWith('commit', 'snapshot-commit', '更新功能\n\n补充说明')
+    expect(commitGitStaged).toHaveBeenCalledWith('commit', 'snapshot-commit', '更新功能\n\n补充说明', '身份版本')
     expect(setGitStaged).not.toHaveBeenCalled()
     job.resolve(null)
     await first
@@ -192,12 +209,12 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockRejectedValueOnce('暂存区已变化').mockResolvedValueOnce(null)
     await view.open('stale')
     view.message.value = '保留这份说明'
-    await view.commit()
+    await view.commit('身份版本')
     expect(view.feedback.value).toEqual({ text: '暂存区已变化', error: true })
     expect(view.message.value).toBe('保留这份说明')
     expect(commitGitStaged).toHaveBeenCalledTimes(1)
-    await view.commit()
-    expect(commitGitStaged).toHaveBeenLastCalledWith('stale', 'snapshot-changed', '保留这份说明')
+    await view.commit('身份版本')
+    expect(commitGitStaged).toHaveBeenLastCalledWith('stale', 'snapshot-changed', '保留这份说明', '身份版本')
   })
 
   it('离开写入中的仓库后，旧结果不会清除另一仓的说明，重返同一仓时等候已发出的操作', async () => {
@@ -207,7 +224,7 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
     await first.open('old', 'D:/old')
     first.message.value = '旧仓提交'
-    const pending = first.commit()
+    const pending = first.commit('身份版本')
     first.dispose()
     const second = useGitWorkbench()
     const waiting = second.open('old', 'D:/old')
@@ -233,12 +250,12 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockResolvedValueOnce(null)
     await view.open('refresh-failed')
     view.message.value = '已落盘'
-    await view.commit()
+    await view.commit('身份版本')
     expect(view.feedback.value).toEqual({ text: '已创建本地提交。', error: false })
     expect(view.repositoryError.value).toBe('目录已移动')
     expect(view.repository.value).toBeNull()
     expect(view.message.value).toBe('')
-    await view.commit()
+    await view.commit('身份版本')
     expect(commitGitStaged).toHaveBeenCalledTimes(1)
   })
 
@@ -258,7 +275,7 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockReturnValueOnce(job.promise)
     await original.open(repoId, originalPath)
     original.message.value = draft
-    const pending = original.commit()
+    const pending = original.commit('身份版本')
     original.dispose()
 
     const next = useGitWorkbench()
@@ -287,12 +304,12 @@ describe('按文件暂存与本地提交', () => {
     vi.mocked(commitGitStaged).mockResolvedValueOnce(warning)
     await view.open('recover-index')
     view.message.value = '已提交的说明'
-    await view.commit()
+    await view.commit('身份版本')
     expect(view.feedback.value).toEqual({ text: warning, error: true })
     expect(view.message.value).toBe('')
     expect(view.stagedCount.value).toBe(1)
     expect(view.historyRevision.value).toBe(1)
-    await view.commit()
+    await view.commit('身份版本')
     expect(commitGitStaged).toHaveBeenCalledTimes(1)
   })
 
@@ -303,13 +320,13 @@ describe('按文件暂存与本地提交', () => {
       .mockResolvedValueOnce(repository('guards')).mockResolvedValue(repository('guards', [conflict, unstaged, staged]))
     await view.open('guards')
     view.message.value = '草稿'
-    await view.commit()
+    await view.commit('身份版本')
     await view.open('guards')
     view.message.value = '  \n '
-    await view.commit()
+    await view.commit('身份版本')
     await view.open('guards')
     view.message.value = '草稿'
-    await view.commit()
+    await view.commit('身份版本')
     await view.toggleStaged(conflict)
     expect(commitGitStaged).not.toHaveBeenCalled()
     expect(setGitStaged).not.toHaveBeenCalled()
@@ -340,7 +357,7 @@ describe('分支面板交给工作台统一写入', () => {
     expect(view.writing.value).toBe('branch')
     expect(await view.switchBranch(request)).toBe(false)
     await view.toggleStaged(staged)
-    await view.commit()
+    await view.commit('身份版本')
     expect(setGitStaged).not.toHaveBeenCalled()
     expect(commitGitStaged).not.toHaveBeenCalled()
     pending.resolve(null)
@@ -467,7 +484,7 @@ describe('标签再次显示与同一工作树同步', () => {
     await nextTick()
     expect(view.repositoryLoading.value).toBe(true)
     expect(view.repository.value?.branch).toBe('tree')
-    await view.commit()
+    await view.commit('身份版本')
     expect(commitGitStaged).not.toHaveBeenCalled()
     pending.resolve({ ...repository('tree'), branch: 'feature', writeToken: 'updated' })
     await vi.waitFor(() => expect(view.diff.value?.content).toBe('新'))
@@ -553,7 +570,7 @@ describe('标签再次显示与同一工作树同步', () => {
     await second.open('linked-worktree')
     first.message.value = '完成修改'
     vi.mocked(commitGitStaged).mockResolvedValueOnce(null)
-    await first.commit()
+    await first.commit('身份版本')
     expect(second.historyRevision.value).toBe(1)
     expect(second.repository.value?.branch).toBe('linked-worktree')
     expect(loadGitRepository).toHaveBeenCalledTimes(3)
@@ -568,7 +585,7 @@ describe('标签再次显示与同一工作树同步', () => {
     vi.mocked(commitGitStaged).mockRejectedValueOnce('钩子拒绝')
     await view.open('offline')
     view.message.value = '失败后保留'
-    await view.commit()
+    await view.commit('身份版本')
     await view.synchronize()
     expect(view.repository.value).toBeNull()
     expect(view.repositoryError.value).toContain('目录离线')
@@ -584,7 +601,7 @@ describe('标签再次显示与同一工作树同步', () => {
     const original = useGitWorkbench(() => true)
     await original.open('reopened')
     original.message.value = '原始说明'
-    const write = original.commit()
+    const write = original.commit('身份版本')
     original.dispose()
     const reopened = useGitWorkbench(() => true)
     const read = reopened.open('reopened')

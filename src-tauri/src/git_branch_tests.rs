@@ -546,7 +546,7 @@ fn worktree_write_guard_covers_root_nested_project_staging_and_commit() {
         let view = repository(root).unwrap();
         let locked = root.join(".git/index.lock").exists();
         let stage = write::set_staged(root, &view.changes[0], &view.write_token);
-        let commit = write::commit(&sub, &view.write_token, "不可抢占");
+        let commit = write::commit(&sub, &view.write_token, "不可抢占", "尚未核对身份");
         let switch = branches::switch(root, &view.write_token, "second", true, None);
         fs::write(root.join(".git/resume"), "").unwrap();
         assert_eq!(switching.join().unwrap().unwrap(), None);

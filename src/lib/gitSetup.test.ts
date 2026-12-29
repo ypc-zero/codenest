@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
+import { commitGitStaged } from './git'
 import { initializeGit, inspectGitDirectory, loadGitIdentity, saveGitIdentity } from './gitSetup'
 
 /** 所有测试都止于桌面调用边界，不访问用户配置。 */
@@ -15,6 +16,14 @@ describe('初始化与身份桌面接口', () => {
     vi.stubGlobal('window', { location: { search: '' } })
   })
   afterEach(() => { vi.unstubAllGlobals() })
+
+  it('提交分别传递暂存区版本和已确认的署名版本，保留多行说明', async () => {
+    const message = '首次提交\n\n保留正文'
+    await commitGitStaged('项目', '暂存区版本', message, '署名版本')
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_commit_staged', {
+      projectId: '项目', expected: '暂存区版本', identityExpected: '署名版本', message,
+    })
+  })
 
   it('只按项目标识预览和读取，不从前端接受任意配置范围或文件内容', async () => {
     const init = { expected: '目录', branch: '初始/测试', template: null }

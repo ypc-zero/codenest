@@ -21,13 +21,19 @@ export interface InitRequest {
 /** Git 配置的作用范围。两个字段可以来自不同配置文件。 */
 export type IdentityScope = 'local' | 'global' | 'system' | 'worktree' | 'command' | 'none'
 
-/** 桌面端读取的仓库提交身份，缺失的字段用空字符串表示。 */
-export interface GitIdentity {
-  /** 当前工作树的实际根目录，用于防止配置表单套用到另一仓库。 */ root: string
-  /** 当前生效的 user.name。 */ name: string
-  /** 当前生效的 user.email。 */ email: string
+/** Git 配置里的一组身份，姓名与邮箱各自保留生效来源。 */
+export interface GitPerson {
+  /** 该角色采用的姓名。 */ name: string
+  /** 该角色采用的邮箱。 */ email: string
   /** 姓名来自哪个配置范围。 */ nameScope: IdentityScope
   /** 邮箱来自哪个配置范围。 */ emailScope: IdentityScope
+}
+
+/** 当前工作树的 user 配置，角色覆盖项仅在实际存在时返回。 */
+export interface GitIdentity extends GitPerson {
+  /** 当前工作树的实际根目录，用于防止配置表单套用到另一仓库。 */ root: string
+  /** author.* 与 user.* 合并后的作者身份。 */ author?: GitPerson
+  /** committer.* 与 user.* 合并后的提交者身份。 */ committer?: GitPerson
   /** 初始配置版本，和工作树的 writeToken 分开管理。 */ token: string
   /** 检测到更高优先级或特殊配置时的提示。 */ warning: string | null
 }

@@ -144,9 +144,10 @@ async fn git_commit_staged(
     project_id: String,
     expected: String,
     message: String,
+    identity_expected: String,
 ) -> Result<Option<String>, String> {
     run_project_git(&state, &project_id, move |dir| {
-        git::write::commit(&dir, &expected, &message)
+        git::write::commit(&dir, &expected, &message, &identity_expected)
     })
     .await
 }
