@@ -40,15 +40,31 @@ $package = [IO.File]::ReadAllText((Join-Path $root 'package.json')) | ConvertFro
 $tauri = [IO.File]::ReadAllText((Join-Path $root 'src-tauri/tauri.conf.json')) | ConvertFrom-Json
 $cargo = [IO.File]::ReadAllText((Join-Path $root 'src-tauri/Cargo.toml'))
 $packageSection = [regex]::Match($cargo, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)').Groups[1].Value
-$cargoVersion = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
-if (!$package.version -or $package.version -cne $tauri.version -or $package.version -cne $cargoVersion) {
-    throw 'package.json、tauri.conf.json 与 Cargo.toml 的应用版本必须一致。'
+
+# Cargo.lock 顶层的 version 是格式号。按表头划分包，避免借用相邻依赖或其他表的版本。
+$lock = [IO.File]::ReadAllText((Join-Path $root 'src-tauri/Cargo.lock'))
+$lockPackages = [regex]::Matches($lock, '(?ms)^[ \t]*\[\[package\]\].*?(?=^[ \t]*\[|\z)')
+# 先按完整包名确认唯一性，再取版本，防止同名包中只有一个版本符合时误通过。
+$lockedApp = $lockPackages.Where({ $_.Value -cmatch '(?m)^[ \t]*name[ \t]*=[ \t]*"codenest"[ \t]*(?:#.*)?\r?$' })
+if ($lockedApp.Count -ne 1) {
+    throw "Cargo.lock 中应有且仅有一个名为 codenest 的 [[package]]，实际找到 $($lockedApp.Count) 个。"
+}
+
+# 两份 Cargo 文件都只读取包表内独占一行的版本字段，允许行尾注释、LF 和 CRLF。
+$versionPattern = '(?m)^[ \t]*version[ \t]*=[ \t]*"([^"\r\n]+)"[ \t]*(?:#.*)?\r?$'
+$cargoVersion = [regex]::Match($packageSection, $versionPattern).Groups[1].Value
+$lockedVersions = [regex]::Matches($lockedApp[0].Value, $versionPattern)
+if (!$package.version -or $package.version -cne $tauri.version -or $package.version -cne $cargoVersion -or
+    $lockedVersions.Count -ne 1 -or $package.version -cne $lockedVersions[0].Groups[1].Value) {
+    throw 'package.json、tauri.conf.json、Cargo.toml 与 Cargo.lock 的应用版本必须一致。'
 }
 
 # 源码检出不带发布附件。明确提示两个文件的来源，避免将缺失的本地交付目录误判为损坏。
 if (!(Test-Path -LiteralPath (Join-Path $Directory 'CodeNest.exe') -PathType Leaf) -or
     !(Test-Path -LiteralPath (Join-Path $Directory 'SHA256.txt') -PathType Leaf)) {
-    throw "目录 $Directory 缺少 CodeNest.exe 或 SHA256.txt。请先准备本地构建，或从 GitHub Releases 下载 v$($package.version) 的两个附件并用 -Directory 指定目录。"
+    throw ("目录 $Directory 缺少 CodeNest.exe 或 SHA256.txt。请从源码生成这两个文件，" +
+        "或先确认 GitHub Releases 已发布同版本 v$($package.version)，再下载两个附件并用 -Directory 指定目录。" +
+        "核对其他已发布版本时，请先检出对应标签。")
 }
 
 # 先检查正式标识、文件的 Windows 版本资源以及内嵌标识，防止把同名隔离验收程序交给用户。
@@ -60,7 +76,7 @@ if ($tauri.identifier -cne 'local.codenest.desktop' -or $info.ProductName -cne '
     throw '程序的产品名、文件版本、产品版本或应用标识与交付配置不一致。'
 }
 $embedded = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($file.FullName))
-if (!$embedded.Contains($tauri.identifier) -or $embedded -match 'local\.codenest\.(branch|sync)-qa-') {
+if (!$embedded.Contains($tauri.identifier) -or $embedded -match 'local\.codenest\.(branch|sync|dev)-qa-') {
     throw '未核对到正式应用标识，或检测到隔离验收标识。'
 }
 
