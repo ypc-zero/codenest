@@ -1,6 +1,6 @@
 # Git 工作台测试样本
 
-在项目根目录用 PowerShell 7 运行下面的脚本。每次都会建立一对新的本地仓库，输出目录位于系统临时目录。可以在 Fast Project 中分别添加 A、B，也可以把 `Root` 加为深度 1 的项目来源，一次扫描出两个项目。[样本脚本](../scripts/New-GitWorkbenchSamples.ps1)
+在项目根目录用 PowerShell 7 运行下面的脚本。每次都会建立一对新的本地仓库，输出目录位于系统临时目录。可以在 CodeNest 中分别添加 A、B，也可以把 `Root` 加为深度 1 的项目来源，一次扫描出两个项目。[样本脚本](../scripts/New-GitWorkbenchSamples.ps1)
 
 ```powershell
 $ErrorActionPreference = 'Stop'

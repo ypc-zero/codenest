@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fast Project · 桌面布局线框</title>
+<title>CodeNest · 桌面布局线框</title>
 <style>
 /* 对照板使用等宽列呈现两个断点，实际画布始终使用标注的逻辑像素。 */
 :root{font-family:"Segoe UI","Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:#252c2d;background:#f5f5f1;font-synthesis:none}
@@ -118,8 +118,8 @@ function projectWireFinish(control, save) {
 }
 /** 评审用项目清单，依次为名称、所在目录、别名、分组、说明、收藏和上次打开的示例时间。零表示还没有打开记录。 */
 const projectSamples = [
-    ['fast-project', 'E:\\Code\\Personal', '项目工作台', '个人项目', '本地项目管理与快捷打开', true, 1700232000000],
-    ['fast-project', 'D:\\Archive\\Desktop', '旧版工作台', '个人项目', '桌面工作台的归档版本', false, 0],
+    ['codenest', 'E:\\Code\\Personal', '项目工作台', '个人项目', '本地项目管理与快捷打开', true, 1700232000000],
+    ['codenest', 'D:\\Archive\\Desktop', '旧版工作台', '个人项目', '桌面工作台的归档版本', false, 0],
     ['order-service', 'E:\\Code\\Work', '订单服务', '工作项目', '订单接口与业务处理', true, 1700224000000],
     ['admin-console', 'E:\\Code\\Work', '管理后台', '工作项目', '内部管理系统', true, 0],
     ['design-kit', 'E:\\Code\\OpenSource', '组件库', '开源项目', '通用界面组件与设计规范', false, 1700128000000],
@@ -382,7 +382,7 @@ function gitView(compact,state,fixture=null){
   function overlay(){
     let title='',content='',right=true;
     if(panel==='repo'){
-      title='当前仓库';right=false;content='<strong>fast-project</strong><p class="gw-codepath">E:\\Code\\Personal\\fast-project</p><button type="button" class="cmd" data-goto="project">返回项目列表选择项目</button>';
+      title='当前仓库';right=false;content='<strong>codenest</strong><p class="gw-codepath">E:\\Code\\Personal\\codenest</p><button type="button" class="cmd" data-goto="project">返回项目列表选择项目</button>';
     }else if(panel==='graph'){
       title='提交历史';content='<p class="gw-note"><kbd class="kbd">↑</kbd> <kbd class="kbd">↓</kbd> 切换提交</p>'+visibleCommits.map(i=>{
         const c=commits[i];
@@ -403,7 +403,7 @@ function gitView(compact,state,fixture=null){
   const groups=history?[['所选提交',historyFiles]]:[['已暂存',ids.filter(staged)],['未暂存',[0,1,2,3].filter(i=>!staged(i))],['未跟踪',[4].filter(i=>!staged(i))]];
   const scopeName={HEAD:'当前检出',all:'全部分支',main:'main',feature:'feature/search',origin:'origin/main'}[scope];
   return `<section class="gw-root ${compact?'gw-narrow':''}">
-    <div class="gw-top"><button type="button" class="gw-back" data-goto="project">← 返回项目</button>${btn('<small>仓库</small> fast-project <small>⌄</small>',to({panel:'repo'}),'gw-repo')}<span class="gw-branch"><small>当前检出</small> <b class="mono">main</b></span><div class="gw-tools">${compact?'':'<span class="gw-path mono">E:\\Code\\Personal\\fast-project</span>'}${btn('刷新',to({panel:'refreshed'}))}</div></div>
+    <div class="gw-top"><button type="button" class="gw-back" data-goto="project">← 返回项目</button>${btn('<small>仓库</small> codenest <small>⌄</small>',to({panel:'repo'}),'gw-repo')}<span class="gw-branch"><small>当前检出</small> <b class="mono">main</b></span><div class="gw-tools">${compact?'':'<span class="gw-path mono">E:\\Code\\Personal\\codenest</span>'}${btn('刷新',to({panel:'refreshed'}))}</div></div>
     <div class="gw-nav"><div class="gw-tabs">${btn('改动',to({view:'main',file:1}),'gw-tab',`aria-pressed="${!history}"`)}${btn('历史',to({view:'history',file:historyFiles[0]}),'gw-tab',`aria-pressed="${history}"`)}</div>${history?`<div class="gw-navtools">${btn(`历史范围 · ${scopeName} ⌄`,to({panel:'scope'}))}${btn('提交图 ⌄',to({panel:'graph'}))}</div>`:''}</div>
     ${panel==='refreshed'?'<div class="gw-flash" role="status">当前视图已刷新（示意）</div>':''}
     <div class="gw-panes"><aside class="gw-side"><div class="gw-filehead"><strong>${history?'提交文件':'改动文件'}</strong><span>${history?historyFiles.length:ids.length} 个文件</span></div>
@@ -621,7 +621,7 @@ function settingsView(compact, state) {
   }
   /** 通用设置按选项和独立动作排列，主题和启动行为均立即保存。 */
   function generalPage() {
-    return '<div class="st-subsections"><section class="st-section"><h2>外观与启动</h2><div class="st-settingline"><div class="st-pair"><h3>外观主题</h3><span class="st-note">选择后立即生效</span></div><div class="st-checkline">' + ['浅色','深色','跟随系统'].map(theme => '<label><input name="theme-' + (compact ? 'small' : 'large') + '" type="radio"' + (theme === '跟随系统' ? ' checked' : '') + '>' + theme + '</label>').join('') + '</div></div><div class="st-settingline"><div class="st-pair"><h3>启动时后台刷新</h3><span class="st-note">先展示已保存的项目，再扫描已启用的来源。</span></div>' + toggle('启动时后台刷新',false) + '</div></section><section class="st-section"><h2>本地数据</h2><div class="st-settingline"><div class="st-pair"><h3>数据目录</h3><span class="st-note">%APPDATA%\\…　·　8 个项目 / 3 个分组 / 3 个工具</span></div>' + button('打开数据目录') + '</div><div class="st-settingline"><div class="st-pair"><h3>配置导入与导出</h3><span class="st-note">导入前查看数量，确认后备份并替换当前配置。</span></div><div class="st-commandset">' + button('导入配置') + button('导出配置') + '</div></div></section><p class="st-note">Fast Project　0.1.0</p></div>';
+    return '<div class="st-subsections"><section class="st-section"><h2>外观与启动</h2><div class="st-settingline"><div class="st-pair"><h3>外观主题</h3><span class="st-note">选择后立即生效</span></div><div class="st-checkline">' + ['浅色','深色','跟随系统'].map(theme => '<label><input name="theme-' + (compact ? 'small' : 'large') + '" type="radio"' + (theme === '跟随系统' ? ' checked' : '') + '>' + theme + '</label>').join('') + '</div></div><div class="st-settingline"><div class="st-pair"><h3>启动时后台刷新</h3><span class="st-note">先展示已保存的项目，再扫描已启用的来源。</span></div>' + toggle('启动时后台刷新',false) + '</div></section><section class="st-section"><h2>本地数据</h2><div class="st-settingline"><div class="st-pair"><h3>数据目录</h3><span class="st-note">%APPDATA%\\…　·　8 个项目 / 3 个分组 / 3 个工具</span></div>' + button('打开数据目录') + '</div><div class="st-settingline"><div class="st-pair"><h3>配置导入与导出</h3><span class="st-note">导入前查看数量，确认后备份并替换当前配置。</span></div><div class="st-commandset">' + button('导入配置') + button('导出配置') + '</div></div></section><p class="st-note">CodeNest　0.1.0</p></div>';
   }
   /** 每个分类的内容和窄窗口返回路径。 */
   const surface = section === 'main' ? toolsPage() : section === 'sources' ? sourcesPage() : generalPage();
@@ -771,7 +771,7 @@ function renderTabShell({size,page,tabs,active,treeOpen,expanded,records,body}){
   /** 全部标签菜单提供横向溢出时的快速切换入口。 */
   const menu='<details class="tw-tabmenu"><summary title="已打开的标签" aria-label="已打开的标签">'+twIcon('options')+'</summary><div class="tw-popup"><button data-home>'+twIcon('library')+'项目库</button>'+tabs.map(index=>'<button data-tab-select="'+index+'"'+(page==='git'&&active===index?' aria-current="page"':'')+'>'+twIcon('repo')+twSafe(twTabLabel(index,records,tabs))+'</button>').join('')+'</div></details>';
   const tree='<aside class="tw-tree"><h2 class="tw-tree-title">'+twIcon('library')+'项目分组'+(small?'<button class="tw-hide" data-tree-toggle title="收起项目分组" aria-label="收起项目分组">×</button>':'')+'</h2><nav class="tw-tree-scroll" data-tree-scroll aria-label="按分组打开项目"><ul class="tw-tree-list">'+twBuildTree(records).map(groupRow).join('')+'</ul></nav></aside>';
-  return '<header class="tw-chrome'+(small?' is-small':'')+'"><div class="tw-identity"><span class="tw-brand">Fast Project</span><button class="tw-tree-toggle" data-tree-toggle aria-expanded="'+treeStatus+'" title="'+(treeOpen?'收起':'展开')+'项目分组">'+twIcon('tree')+'项目分组</button></div><nav class="tw-strip" data-tabs-scroll aria-label="工作台标签页">'+home+projectTabs+'</nav><div class="tw-chrome-tools">'+menu+'<button class="tw-settings" data-settings'+(page==='settings'?' aria-current="page"':'')+'>'+twIcon('settings')+'设置</button></div></header><div class="tw-window'+(small?' is-small':'')+'">'+(small&&treeOpen?'<button class="tw-scrim" aria-label="收起项目分组" data-tree-toggle></button>':'')+(treeOpen?tree:'')+'<div class="tw-work">'+body+'</div></div>';
+  return '<header class="tw-chrome'+(small?' is-small':'')+'"><div class="tw-identity"><span class="tw-brand">CodeNest</span><button class="tw-tree-toggle" data-tree-toggle aria-expanded="'+treeStatus+'" title="'+(treeOpen?'收起':'展开')+'项目分组">'+twIcon('tree')+'项目分组</button></div><nav class="tw-strip" data-tabs-scroll aria-label="工作台标签页">'+home+projectTabs+'</nav><div class="tw-chrome-tools">'+menu+'<button class="tw-settings" data-settings'+(page==='settings'?' aria-current="page"':'')+'>'+twIcon('settings')+'设置</button></div></header><div class="tw-window'+(small?' is-small':'')+'">'+(small&&treeOpen?'<button class="tw-scrim" aria-label="收起项目分组" data-tree-toggle></button>':'')+(treeOpen?tree:'')+'<div class="tw-work">'+body+'</div></div>';
 }
 </script>
 
@@ -857,7 +857,7 @@ function gitTabElements(compact,state,fixture){
  * @returns {string} 已排版的仓库工作台，不含标签条与目录树。
  */
 function projectGitView(compact,state,record,id){
-  const fixture=record.name==='order-service'?orderGitFixture:record.name==='fast-project'?null:docsGitFixture(record);
+  const fixture=record.name==='order-service'?orderGitFixture:record.name==='codenest'?null:docsGitFixture(record);
   const root=gitTabElements(compact,state,fixture);
   root.classList.add('gt-work');
   root.dataset.projectId=String(id);
@@ -923,7 +923,7 @@ function projectGitView(compact,state,record,id){
 </head>
 <body>
 <main class="board">
-  <header class="mast"><span class="mark" aria-hidden="true"></span><span class="wordmark">Fast Project</span><span class="sep">/</span><h1>桌面布局线框</h1><button class="meta keybtn" data-workbench>试用多项目标签 ↗</button></header>
+  <header class="mast"><span class="mark" aria-hidden="true"></span><span class="wordmark">CodeNest</span><span class="sep">/</span><h1>桌面布局线框</h1><button class="meta keybtn" data-workbench>试用多项目标签 ↗</button></header>
   <div class="grid-scroll"><div class="grid" id="sheets"></div></div>
   <footer class="endnote"><span>窗口按标注尺寸排版，项目、文件与配置均为示例。</span><span>展开分组，点项目打开标签，点 × 关闭。</span></footer>
 </main>
