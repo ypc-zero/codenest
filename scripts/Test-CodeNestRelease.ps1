@@ -3,7 +3,7 @@
 .SYNOPSIS
 核对 CodeNest Windows x64 独立交付程序、源码配置和同目录校验清单。
 .DESCRIPTION
-只读检查文件，不启动桌面程序。默认核对仓库内交付物。校验值可检测文件不一致，不能替代发布者签名。
+只读检查文件，不启动桌面程序。默认核对本机构建目录，也可核对下载的同版本发布包。校验值不能替代发布者签名。
 .PARAMETER Directory
 待检查的目录。目录内须同时包含 CodeNest.exe 与 SHA256.txt，默认指向本仓库 output/codenest。
 .OUTPUTS
@@ -43,6 +43,12 @@ $packageSection = [regex]::Match($cargo, '(?ms)^\[package\]\s*(.*?)(?=^\[|\z)').
 $cargoVersion = [regex]::Match($packageSection, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 if (!$package.version -or $package.version -cne $tauri.version -or $package.version -cne $cargoVersion) {
     throw 'package.json、tauri.conf.json 与 Cargo.toml 的应用版本必须一致。'
+}
+
+# 源码检出不带发布附件。明确提示两个文件的来源，避免将缺失的本地交付目录误判为损坏。
+if (!(Test-Path -LiteralPath (Join-Path $Directory 'CodeNest.exe') -PathType Leaf) -or
+    !(Test-Path -LiteralPath (Join-Path $Directory 'SHA256.txt') -PathType Leaf)) {
+    throw "目录 $Directory 缺少 CodeNest.exe 或 SHA256.txt。请先准备本地构建，或从 GitHub Releases 下载 v$($package.version) 的两个附件并用 -Directory 指定目录。"
 }
 
 # 先检查正式标识、文件的 Windows 版本资源以及内嵌标识，防止把同名隔离验收程序交给用户。

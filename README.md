@@ -4,7 +4,7 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ## 下载与使用
 
-**[下载 CodeNest 0.1.1（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/SHA256.txt) · [版本与验收记录](docs/releases/0.1.1.md) · [从源码构建](docs/开发与构建.md)
+**[下载 CodeNest 0.1.1（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/SHA256.txt) · [版本与验收记录](docs/releases/0.1.1.md) · [所有版本](https://github.com/ypc-zero/codenest/releases) · [从源码构建](docs/开发与构建.md)
 
 运行需要 Microsoft Edge WebView2 Runtime。CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛选，按 `Ctrl+K` 搜索项目或输入 `>` 运行命令，按 `Ctrl+,` 打开设置。
 
@@ -39,10 +39,10 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 上一版 [CodeNest 0.1.0 及 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 可从正式发布页下载。切换版本前建议导出配置并退出正在运行的实例。
 
-以下程序保留 Fast Project 发布时的界面和文件名，二者共用旧版项目清单。
+以下两个 Fast Project 版本共用旧版项目清单，可按文件名核对[历史版本的 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/SHA256.txt)。
 
-- [0.1.0 修复版](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/FastProject-0.1.0-windows-x64.exe) · [SHA-256](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/SHA256.txt)
-- [Git 试用版](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/FastProject-Git-preview-windows-x64.exe) · [SHA-256](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/SHA256.txt)
+- [Fast Project 0.1.0 修复版](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/FastProject-0.1.0-windows-x64.exe)
+- [Fast Project Git 试用版](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/FastProject-Git-preview-windows-x64.exe)
 
 ## 项目文档
 
