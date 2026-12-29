@@ -1,4 +1,4 @@
-//! 暂存、提交和分支切换共用进程内写入互斥。只有索引事务自行持有 Git 的索引锁。
+//! 暂存、提交、分支切换与身份保存共用进程内写入互斥。索引锁和配置锁仍由各自事务管理。
 
 use super::{
     bounded, git_command, is_link, repository, run, validate_path, GitChange, GitLayer,
@@ -17,10 +17,29 @@ use std::{
 /// 需要独占的 Git 写入目标。工作树各有索引，指向同一仓库的关联工作树则共享分支。
 #[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 enum WriteTarget {
-    /// 真实 Git 管理目录，主工作树和各关联工作树互不混淆。
-    Worktree(PathBuf),
+    /// 索引按工作树独占，提交身份则由同仓库所有工作树共享。
+    Worktree {
+        /// 当前工作树自己的真实 Git 管理目录。
+        directory: PathBuf,
+        /// 仓库配置所在的公共管理目录，用于与保存身份互斥。
+        common: PathBuf,
+    },
     /// 公共管理目录及目标短名，防止两棵工作树同时抢先检出同一空闲分支。
     Branch(PathBuf, String),
+    /// 写入仓库级身份时，同一仓库的其他工作树也不能正在提交或运行写操作的钩子。
+    Identity(PathBuf),
+}
+
+impl WriteTarget {
+    /// 身份写入与同仓库的工作树互斥；不同工作树的普通写入仍能并行。
+    fn conflicts(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Identity(path), Self::Worktree { common, .. })
+            | (Self::Worktree { common, .. }, Self::Identity(path)) => path == common,
+            (Self::Worktree { directory: a, .. }, Self::Worktree { directory: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
 }
 
 /// 仅在登记、释放写入目标时短暂加锁；运行 Git 或用户钩子时其他仓库仍可写入。
@@ -35,7 +54,30 @@ impl WriteGuard {
         let path = git_dir
             .canonicalize()
             .map_err(|e| format!("无法定位工作树管理目录：{e}"))?;
-        Self::acquire(WriteTarget::Worktree(path))
+        // 普通工作树无需多启动 Git；只有关联工作树需要按 commondir 解析公共目录。
+        let common = if git_dir
+            .join("commondir")
+            .try_exists()
+            .map_err(|e| format!("无法检查工作树公共目录：{e}"))?
+        {
+            git_directory(git_dir, "--git-common-dir")?
+                .canonicalize()
+                .map_err(|e| format!("无法定位 Git 公共目录：{e}"))?
+        } else {
+            path.clone()
+        };
+        Self::acquire(WriteTarget::Worktree {
+            directory: path,
+            common,
+        })
+    }
+
+    /// 从任一工作树保存身份都要登记同一个公共目录，直到保存结果复核结束。
+    pub(super) fn identity(common: &Path) -> Result<Self, String> {
+        let path = common
+            .canonicalize()
+            .map_err(|e| format!("无法定位 Git 公共目录：{e}"))?;
+        Self::acquire(WriteTarget::Identity(path))
     }
 
     /// 所有工作树以相同的公共目录识别分支。Windows 下也防止大小写变体绕过占用检查。
@@ -54,9 +96,10 @@ impl WriteGuard {
     /// 并发请求直接提示刷新，不让已经过期的用户意图在前一次操作完成后排队执行。
     fn acquire(target: WriteTarget) -> Result<Self, String> {
         let mut active = ACTIVE_WRITES.lock().map_err(|_| "Git 写入锁异常。")?;
-        if !active.insert(target.clone()) {
+        if active.iter().any(|entry| entry.conflicts(&target)) {
             return Err("此工作树或目标分支正在执行其他 Git 写入，请稍后刷新再试。".into());
         }
+        active.insert(target.clone());
         Ok(Self(target))
     }
 }

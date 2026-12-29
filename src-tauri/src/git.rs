@@ -15,6 +15,8 @@ use std::{
 pub mod branches;
 #[path = "git_history.rs"]
 pub mod history;
+#[path = "git_identity.rs"]
+pub mod identity;
 #[path = "git_ignore.rs"]
 pub mod ignore;
 #[path = "git_write.rs"]
