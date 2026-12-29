@@ -29,6 +29,8 @@ mod clone_source;
 mod clone_stage;
 #[path = "git_config.rs"]
 mod config;
+#[path = "git_conflict.rs"]
+pub mod conflict;
 #[path = "git_fetch.rs"]
 pub mod fetch;
 #[path = "git_fetch_process.rs"]
@@ -105,7 +107,7 @@ pub struct GitRepository {
     pub branch: String,
     /// branch 表示普通分支，unborn 表示尚无提交，detached 表示分离 HEAD。
     pub head_state: &'static str,
-    /// 与写入令牌同次读取的完整 HEAD 标识，仅供后端固定新分支的起点，尚未提交时为空。
+    /// 与写入令牌同次读取的完整 HEAD 标识，供新分支和冲突历史核对使用，尚未提交时为空。
     #[serde(skip)]
     head_oid: Option<String>,
     /// 绑定工作树、分支、HEAD 和各暂存文件内容，读取暂存补丁后及写入前核对。
@@ -425,6 +427,11 @@ pub fn repository(project_path: &Path) -> Result<GitRepository, String> {
 
 /// 复用已定位的工作树与过滤器配置，暂存补丁复核只需一次额外的只读状态查询。
 fn read_status(tree: &Worktree) -> Result<GitRepository, String> {
+    parse_status(&tree.root, &status_bytes(tree)?)
+}
+
+/// 状态列表和单个冲突共用同一组参数，确保令牌与索引各阶段来自同一份有界输出。
+fn status_bytes(tree: &Worktree) -> Result<Vec<u8>, String> {
     let cmd = tree.command(&[
         "status",
         "--porcelain=v2",
@@ -439,11 +446,21 @@ fn read_status(tree: &Worktree) -> Result<GitRepository, String> {
     if output.stdout.len() > STATUS_LIMIT {
         return Err("仓库改动清单超过 32 MiB，请减少工作区改动后再试。".into());
     }
-    parse_status(&tree.root, &output.checked()?)
+    output.checked()
 }
 
-/// 按 porcelain v2 的固定字段数量切分，路径本身可以包含空格、制表和换行。
+/// 普通仓库快照只保留冲突路径，不加载各阶段的正文。
 fn parse_status(root: &Path, bytes: &[u8]) -> Result<GitRepository, String> {
+    parse_status_with(root, bytes, |_, _| {})
+}
+
+/// 按 porcelain v2 的固定字段切分，路径可含空格、制表和换行。仅在真正的 u 记录上
+/// 通知调用方，避免将 2 记录之后单独占用一个 NUL 字段的改名前路径误当作冲突。
+fn parse_status_with<'a>(
+    root: &Path,
+    bytes: &'a [u8],
+    mut unmerged: impl FnMut(&'a str, &'a str),
+) -> Result<GitRepository, String> {
     let data = std::str::from_utf8(bytes).map_err(|_| "Git 状态含无法识别编码的路径")?;
     let mut records = data.split_terminator('\0');
     let (mut head, mut oid) = (None, None);
@@ -479,6 +496,7 @@ fn parse_status(root: &Path, bytes: &[u8]) -> Result<GitRepository, String> {
             let path = parts.nth(fields - 3).ok_or("Git 状态记录缺少路径")?;
             if kind == Some("u") {
                 record.hash(&mut version);
+                unmerged(path, record);
                 changes.push(GitChange {
                     path: path.into(),
                     original_path: None,

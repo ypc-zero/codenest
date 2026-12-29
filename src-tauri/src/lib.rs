@@ -447,6 +447,20 @@ async fn git_repository(
     run_project_git(&state, &project_id, |dir| git::repository(&dir)).await
 }
 
+/// 只读检查当前列表中的未解决路径。对象和合并两端均从本机 Git 状态取得。
+#[tauri::command]
+async fn git_conflict_detail(
+    state: State<'_, AppState>,
+    project_id: String,
+    path: String,
+    expected: String,
+) -> Result<git::conflict::GitConflictDetail, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::conflict::detail(&dir, &path, &expected)
+    })
+    .await
+}
+
 /// 使用用户选中的改动层与仓库相对路径读取差异，重命名项同时传入旧路径。
 #[tauri::command]
 async fn git_file_diff(
@@ -950,6 +964,7 @@ pub fn run() {
             git_initialize,
             git_identity,
             git_save_identity,
+            git_conflict_detail,
             git_file_diff,
             git_open_file,
             git_set_staged,

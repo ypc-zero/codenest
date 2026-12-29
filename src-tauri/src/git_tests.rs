@@ -6,6 +6,8 @@ use super::*;
 mod advance_tests;
 #[path = "git_clone_tests.rs"]
 mod clone_tests;
+#[path = "git_conflict_tests.rs"]
+mod conflict_tests;
 #[path = "git_fetch_tests.rs"]
 mod fetch_tests;
 #[path = "git_link_upstream_tests.rs"]
@@ -33,10 +35,9 @@ impl Fixture {
     }
 
     /// 所有提交均显式提供测试身份，不读取用户的签名、钩子和换行偏好。
-    fn git(&self, args: &[&str]) -> String {
+    fn git_command(&self) -> Command {
         let mut cmd = git_command(&self.0);
-        let output = cmd
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env(
                 "GIT_CONFIG_GLOBAL",
                 if cfg!(windows) { "NUL" } else { "/dev/null" },
@@ -50,10 +51,13 @@ impl Fixture {
                 "core.autocrlf=false",
                 "-c",
                 "commit.gpgSign=false",
-            ])
-            .args(args)
-            .output()
-            .unwrap();
+            ]);
+        cmd
+    }
+
+    /// 运行预期成功的样本命令，需核对非零退出码时直接使用同一隔离环境。
+    fn git(&self, args: &[&str]) -> String {
+        let output = self.git_command().args(args).output().unwrap();
         assert!(
             output.status.success(),
             "样本 Git 命令失败 {args:?}：{}",
