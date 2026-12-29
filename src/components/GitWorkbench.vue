@@ -187,7 +187,7 @@ onUnmounted(() => {
         <button type="button" class="btn ghost xs" @click="emit('back')"><ArrowLeft class="ic ic-sm" />返回</button>
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
-          :active="active" :disabled="updating" :switch-branch="switchBranch" />
+          :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">

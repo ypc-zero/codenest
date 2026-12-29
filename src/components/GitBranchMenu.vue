@@ -55,10 +55,12 @@ function navigate(event: KeyboardEvent) {
   next?.scrollIntoView({ block: 'nearest' })
 }
 
-/** 重试按钮会随请求移除，将焦点移回一直保留的搜索框。 */
-function retry() {
-  void load()
-  focusPanel()
+/** 工作树已被外部工具改动时，旧令牌不能重用。收起菜单并请求当前工作台刷新快照。 */
+const emit = defineEmits<{ refresh: [] }>()
+/** 刷新后用户需要重新选择目标，旧列表中的确认不能跨快照生效。 */
+function refreshRepository() {
+  close()
+  emit('refresh')
 }
 
 watch([query, visible], () => {
@@ -113,7 +115,7 @@ onBeforeUnmount(close)
             <p v-if="loading" role="status" class="message">正在读取本地分支…</p>
             <div v-else-if="error" role="alert" class="message error">
               <p>{{ error }}</p>
-              <button type="button" class="btn xs" @click="retry">重新读取</button>
+              <button type="button" class="btn xs" @click="refreshRepository">刷新仓库</button>
             </div>
             <p v-else-if="!rows.length" class="message" role="status">
               {{ query.trim() ? '没有匹配的本地分支。' : '暂无本地分支。' }}
@@ -128,7 +130,9 @@ onBeforeUnmount(close)
                 <GitBranch v-else class="ic ic-xs" />
                 <span class="branch-data">
                   <bdi class="mono">{{ item.name }}</bdi>
-                  <small v-if="!isCurrent(item) && item.worktreePath !== null">{{ item.worktreePath }}</small>
+                  <small v-if="!isCurrent(item) && item.worktreePath !== null" class="worktree-tail">
+                    <bdi dir="ltr">{{ item.worktreePath }}</bdi>
+                  </small>
                 </span>
                 <span class="mono oid">{{ item.oid.slice(0, 8) }}</span>
                 <span v-if="isCurrent(item)" class="tag current">当前</span>
@@ -143,6 +147,8 @@ onBeforeUnmount(close)
 
           <template v-else>
             <div class="confirmation">
+              <p>操作范围为整个工作树</p>
+              <p class="mono worktree-root" dir="ltr">{{ repository.root }}</p>
               <template v-if="choice === 'create'">
                 <label :for="'new-local-branch-' + projectId">新分支名称</label>
                 <input :id="'new-local-branch-' + projectId" ref="nameInput" v-model="newName" class="f-input mono"
@@ -157,7 +163,7 @@ onBeforeUnmount(close)
                 <p class="mono oid" :title="choice.oid">{{ choice.oid }}</p>
               </template>
               <p v-if="repository.changes.length" class="warning">
-                未提交的改动会一并保留。若切换会覆盖改动，Git 将拒绝操作。
+                将尝试保留本地改动。若切换会覆盖改动，Git 将拒绝操作。
               </p>
               <p v-if="previewGit">演示模式下无法写入仓库。</p>
             </div>
@@ -196,6 +202,10 @@ onBeforeUnmount(close)
 .branch-info p:first-child { line-height: 16px; max-height: 48px; overflow: auto; }
 .branch-info, .message, .confirmation, .oid, .branch-data small { color: var(--ink-2); }
 .branch-panel bdi { color: var(--ink); }
+/* 目录通常共享很长的前缀。只在左侧省略，保留末尾的工作树名，行标题仍提供完整路径。 */
+.worktree-tail { direction: rtl; text-align: left; }
+.worktree-tail bdi { color: inherit; }
+.worktree-root { max-height: 4.5em; overflow: auto; color: var(--ink); }
 .branch-info p + p { margin-top: 3px; }
 .branch-tools .search-box { min-width: 0; flex: 1; }
 .message { padding: 9px 10px; }

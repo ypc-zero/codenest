@@ -88,7 +88,7 @@ defineExpose({ reload, synchronize, busy: loading })
     <section class="hist-list" aria-label="提交列表">
       <div class="hist-filt">
         <label>历史范围
-          <select :value="scope" :disabled="!snapshot" aria-label="历史分支" @change="applyFilter(($event.target as HTMLSelectElement).value, remotes)">
+          <select :value="scope" :disabled="!snapshot" aria-label="历史范围" @change="applyFilter(($event.target as HTMLSelectElement).value, remotes)">
             <option value="current">当前检出（HEAD）</option>
             <option value="all">全部分支</option>
             <optgroup v-if="localBranches.length" label="本地分支"><option v-for="item in localBranches" :key="item.name" :value="item.name">{{ item.label }}</option></optgroup>
