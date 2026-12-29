@@ -59,6 +59,63 @@ fn plain(path: &Path) -> InitPreview {
     view
 }
 
+/// 走桌面命令共用的完整路径。无效模板不得留下 .git，合法模板只初始化，
+/// 后续由用户选择暂存、配置本仓库身份、提交，并从唯一的根提交新建分支。
+#[test]
+fn initialize_stage_set_identity_commit_and_branch() {
+    use crate::git::{identity, repository, write, GitLayer};
+
+    let fixture = Fixture::new();
+    let project = &fixture.0;
+    fs::write(project.join("说明.md"), "本地项目\n").unwrap();
+    fs::write(project.join(".env"), "IGNORE=1\n").unwrap();
+    let token = plain(project).token;
+    assert!(initialize_project(project, &token, "main", Some("unknown")).is_err());
+    assert!(!project.join(".git").exists());
+    assert_eq!(
+        initialize_project(project, &token, "起始", Some("node")).unwrap(),
+        None
+    );
+    assert!(initialize_project(project, &token, "再次", None).is_err());
+    // 只配置一次性样本，隔离用户的提交签名和钩子。
+    fixture.git(&["config", "--local", "commit.gpgSign", "false"]);
+    fixture.git(&["config", "--local", "core.hooksPath", ".git/no-hooks"]);
+    let repo = repository(project).unwrap();
+    assert_eq!(repo.head_state, "unborn");
+    assert_eq!(repo.branch, "起始");
+    assert_eq!(repo.changes.len(), 2);
+    assert!(repo.changes.iter().all(|c| c.layer == GitLayer::Untracked));
+    assert!(repo.changes.iter().any(|c| c.path == ".gitignore"));
+    let change = repo.changes.iter().find(|c| c.path == "说明.md").unwrap();
+    write::set_staged(project, change, &repo.write_token).unwrap();
+    let staged = repository(project).unwrap();
+    let original = identity::read(project).unwrap();
+    identity::save(
+        project,
+        &original.token,
+        "本地作者",
+        "local@example.invalid",
+    )
+    .unwrap();
+    assert_eq!(repository(project).unwrap().write_token, staged.write_token);
+    assert_eq!(
+        write::commit(project, &staged.write_token, "首次提交").unwrap(),
+        None
+    );
+    assert_eq!(fixture.git(&["rev-list", "--all", "--count"]).trim(), "1");
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%an <%ae>"]).trim(),
+        "本地作者 <local@example.invalid>"
+    );
+    let committed = repository(project).unwrap();
+    assert_eq!(committed.changes.len(), 1);
+    assert_eq!(committed.changes[0].path, ".gitignore");
+    branches::switch(project, &committed.write_token, "功能/入口", true, None).unwrap();
+    let switched = repository(project).unwrap();
+    assert_eq!(switched.branch, "功能/入口");
+    assert_eq!(switched.head_oid, committed.head_oid);
+}
+
 /// 拒绝路径不允许尝试写入可选模板。
 fn forbidden(_: &Path) -> Result<(), String> {
     panic!("不应调用忽略文件回调")

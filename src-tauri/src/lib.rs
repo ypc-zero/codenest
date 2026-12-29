@@ -75,6 +75,30 @@ async fn run_project_git<T: Send + 'static>(
         .map_err(|e| format!("后台 Git 操作失败：{e}"))?
 }
 
+/// 常规状态查询失败后区分普通目录、裸仓库、Git 缺失和不可访问路径。不写项目目录。
+#[tauri::command]
+async fn git_init_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::init::InitPreview, String> {
+    run_project_git(&state, &project_id, |dir| git::init::inspect(&dir)).await
+}
+
+/// 初始化只接受已保存项目、预览版本、初始分支及可选模板编号。成功后不暂存或提交。
+#[tauri::command]
+async fn git_initialize(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    branch: String,
+    template: Option<String>,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::init::initialize_project(&dir, &expected, &branch, template.as_deref())
+    })
+    .await
+}
+
 /// 按保存的项目定位工作树，读取实际姓名、邮箱及两项配置各自的来源。
 #[tauri::command]
 async fn git_identity(
@@ -539,6 +563,8 @@ pub fn run() {
             undo_removal,
             add_project,
             git_repository,
+            git_init_preview,
+            git_initialize,
             git_identity,
             git_save_identity,
             git_file_diff,

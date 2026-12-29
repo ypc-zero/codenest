@@ -272,9 +272,22 @@ fn verify(project: &Path, root: &Path, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 桌面命令入口。先校验内置模板编号，再在初始化写锁释放前创建可选文件。
+pub fn initialize_project(
+    project: &Path,
+    expected: &str,
+    branch: &str,
+    template: Option<&str>,
+) -> Result<Option<String>, String> {
+    super::ignore::validate(template)?;
+    initialize(project, expected, branch, |root| {
+        super::ignore::create(root, template)
+    })
+}
+
 /// 从用户确认过的普通目录开始，仅创建仓库。回调只在初始化已核实且 .gitignore
 /// 仍为空闲时执行。回调失败时保留仓库并返回警告，禁止为重试模板而再次初始化。
-pub fn initialize(
+fn initialize(
     project: &Path,
     expected: &str,
     branch: &str,
