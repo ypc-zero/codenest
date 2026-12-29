@@ -14,7 +14,7 @@ const pendingWrites = new Map<string, Promise<void | string | null>>()
 /** 根目录与其子项目共用一份索引。这里按 Git 给出的工作树根路径协调界面，后端仍需独立复核。 */
 const writingRoots = reactive(new Set<string>())
 /** 只记录最后一次完成的写入，不保留组件实例。不同工作树可能共享分支引用。 */
-const finishedWrite = shallowRef<{ owner: symbol; root: string; refsChanged: boolean }>()
+const finishedWrite = shallowRef<{ owner: symbol; root: string; kind: WriteKind; refsChanged: boolean }>()
 /** 写入完成时已离开项目的错误或恢复提示，交给下一次进入相同项目和路径的工作台显示一次。 */
 const unreadWriteErrors = new Map<string, string>()
 /** 每次原生查询发出时分配跨标签序号，避免旧读回改写同一工作树的新标签摘要。 */
@@ -22,6 +22,11 @@ let querySequence = 0
 
 /** 暂存与取消只改索引，提交与切换分支还会改变 HEAD 或共享引用。 */
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity'
+
+/** 只用于筛选 Windows 目录刷新通知。尾部分隔符保证“项目二”不会被当作“项目”的子目录。 */
+function directoryPrefix(path: string) {
+  return path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() + '/'
+}
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
 export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: GitTabStatus | null) => void) {
@@ -199,7 +204,10 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 切到同树子项目时可能正好等候提交钩子。写入结束后通知前台，隐藏标签留待激活。 */
   const stopUpdates = isVisible && watch(finishedWrite, event => {
     if (!event || event.owner === owner || !isVisible() || !projectId) return
-    if (repository.value?.root === event.root || (!repository.value && repositoryLoading.value)) {
+    // 父目录刚初始化时，已打开的子项目还没有仓库根。重新查询真实归属，不直接复用父标签的快照。
+    const newlyCovered = event.kind === 'initialize' && directory.value?.path
+      && directoryPrefix(directory.value.path).startsWith(directoryPrefix(event.root))
+    if (newlyCovered || repository.value?.root === event.root || (!repository.value && repositoryLoading.value)) {
       void synchronize()
     } else if (event.refsChanged) {
       // 关联工作树不共享索引和 HEAD，但已打开的历史需要检查新增或移动的引用。
@@ -239,7 +247,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     // 订阅者可能是刚关闭又打开的同一标签，必须先保存未读提示，再同步通知重读。
     if (version !== contextVersion && attention) unreadWriteErrors.set(key, result)
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || attention
-    finishedWrite.value = { owner, root, refsChanged }
+    finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
     feedback.value = { text: result, error: attention }
     if (refsChanged) historyRevision.value++

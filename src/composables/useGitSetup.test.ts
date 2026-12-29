@@ -96,6 +96,37 @@ describe('从普通目录进入本地 Git 工作台', () => {
     expect(setGitStaged).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['d:\\项目\\子项目\\', true, true],
+    ['D:/项目/', true, true],
+    ['D:/项目二', true, false],
+    ['D:/项目/后台', false, false],
+  ] as const)('父目录建仓完成后按目录边界和可见性核对 %s', async (path, visible, affected) => {
+    const init = deferred<string | null>()
+    vi.mocked(loadGitRepository).mockRejectedValueOnce('父目录').mockRejectedValueOnce('子项目').mockResolvedValue(repo)
+    vi.mocked(inspectGitDirectory).mockResolvedValueOnce(plain).mockResolvedValueOnce({ ...plain, path })
+    vi.mocked(initializeGit).mockReturnValueOnce(init.promise)
+    let parentVisible = true
+    const parent = useGitWorkbench(() => parentVisible)
+    const child = useGitWorkbench(() => visible)
+    try {
+      await parent.open('父目录')
+      const pending = parent.initialize(request)
+      parentVisible = false
+      await child.open('其他标签')
+      expect(child.directory.value?.kind).toBe('plain')
+      init.resolve(null)
+      await pending
+      expect(child.repository.value?.root).toBe(affected ? repo.root : undefined)
+      expect(child.directory.value?.kind).toBe(affected ? undefined : 'plain')
+      expect(vi.mocked(loadGitRepository).mock.calls.filter(([id]) => id === '其他标签')).toHaveLength(affected ? 2 : 1)
+      expect(initializeGit).toHaveBeenCalledExactlyOnceWith('父目录', request)
+    } finally {
+      parent.dispose()
+      child.dispose()
+    }
+  })
+
   it('外部建仓使旧预览过期时用真实状态替代确认页，不自动重试', async () => {
     vi.mocked(loadGitRepository).mockRejectedValueOnce('普通目录').mockResolvedValueOnce(repo)
     vi.mocked(inspectGitDirectory).mockResolvedValueOnce(plain)

@@ -33,12 +33,13 @@ const invalid = computed(() => branchNameError(branch.value))
 const pending = ref<InitRequest | null>(null)
 const cancel = ref<HTMLButtonElement>()
 const input = ref<HTMLInputElement>()
-/** 每次离开标签、切换目录或模板被外部文件占用时撤下旧确认。 */
-watch([() => props.directory.token, () => props.directory.path, () => props.directory.hasIgnore, () => props.active],
-  ([, path, occupied], [, oldPath]) => {
+/** 目录从不可用恢复为普通目录时重新采用默认分支。同一普通目录刷新则保留手动输入。 */
+watch([() => props.directory.token, () => props.directory.path, () => props.directory.kind, () => props.directory.hasIgnore, () => props.active],
+  ([, path, kind, occupied], [, oldPath, oldKind]) => {
     pending.value = null
-    if (path !== oldPath) branch.value = props.directory.defaultBranch
-    if (path !== oldPath || occupied) template.value = ''
+    const changed = path !== oldPath || kind !== oldKind
+    if (changed) branch.value = props.directory.defaultBranch
+    if (changed || occupied) template.value = ''
   })
 
 /** 第一阶段仅展示即将创建的文件，焦点落到返回按钮，防止连续回车直接建仓。 */
