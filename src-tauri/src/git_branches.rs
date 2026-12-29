@@ -33,17 +33,11 @@ pub struct LocalBranches {
     pub blocked_reason: Option<String>,
 }
 
-/// 分支切换专属的状态标记。Git 自己取得索引锁，应用只检查既有锁，绝不代为创建或移除。
-const SWITCH_BLOCKERS: &[(&str, &str)] = &[
-    (
-        "BISECT_START",
-        "正在进行二分查找，请先结束该操作再切换分支。",
-    ),
-    ("BISECT_LOG", "正在进行二分查找，请先结束该操作再切换分支。"),
-    (
-        "REBASE_HEAD",
-        "正在进行变基，请先完成或中止变基再切换分支。",
-    ),
+/// 切换分支和快进前额外检查的工作树标记。Git 自己取得索引锁，应用只检查既有锁，绝不代为创建或移除。
+const WORKTREE_BLOCKERS: &[(&str, &str)] = &[
+    ("BISECT_START", "正在进行二分查找，请先结束该操作。"),
+    ("BISECT_LOG", "正在进行二分查找，请先结束该操作。"),
+    ("REBASE_HEAD", "正在进行变基，请先完成或中止变基。"),
     ("index.lock", "Git 暂存区正被其他操作锁定，请稍后刷新再试。"),
     ("HEAD.lock", "Git 正在更新 HEAD，请稍后刷新再试。"),
 ];
@@ -61,24 +55,21 @@ const RESERVED_REFS: &[&str] = &[
     "AUTO_MERGE",
 ];
 
-/// 列表和写命令复用同一组判断，后者必须在本次写入互斥范围内重新计算。
-fn blocked_reason(git_dir: &Path, snapshot: &GitRepository) -> Result<Option<String>, String> {
+/// 分支列表、切换和快进共用操作状态判断。实际写入前必须在互斥范围内用最新快照重新计算。
+pub(super) fn blocked_reason(
+    git_dir: &Path,
+    snapshot: &GitRepository,
+) -> Result<Option<String>, String> {
     if snapshot.head_state == "unborn" {
-        return Ok(Some(
-            "当前分支尚无首次提交，请先创建首次提交再新建或切换分支。".into(),
-        ));
+        return Ok(Some("当前分支尚无首次提交，请先创建首次提交。".into()));
     }
     if snapshot.changes.iter().any(|item| item.status == 'U') {
-        return Ok(Some(
-            "暂存区有未解决的冲突，请先处理冲突再切换分支。".into(),
-        ));
+        return Ok(Some("暂存区有未解决的冲突，请先处理冲突。".into()));
     }
     if let Some(operation) = active_operation(git_dir)? {
-        return Ok(Some(format!(
-            "正在进行{operation}，请先完成或中止该操作再切换分支。"
-        )));
+        return Ok(Some(format!("正在进行{operation}，请先完成或中止该操作。")));
     }
-    for &(marker, reason) in SWITCH_BLOCKERS {
+    for &(marker, reason) in WORKTREE_BLOCKERS {
         if git_dir
             .join(marker)
             .try_exists()
@@ -235,9 +226,14 @@ fn verify_target(root: &Path, name: &str, target_oid: Option<&str>) -> Result<()
     Ok(())
 }
 
-/// 从子项目切分支时，Git 可能删除该项目的最后一个受跟踪文件并一同移除目录。
-/// 只拦截目标不再保留该目录、且本次检出确实涉及该路径的情况。纯本地空目录仍可正常切换。
-fn protect_project(project: &Path, root: &Path, head: &str, target: &str) -> Result<(), String> {
+/// 从子项目切换分支或快进时，Git 可能删除该项目的最后一个受跟踪文件并一同移除目录。
+/// 只拦截目标不再保留该目录、且本次检出确实涉及该路径的情况。纯本地空目录仍可保留。
+pub(super) fn protect_project(
+    project: &Path,
+    root: &Path,
+    head: &str,
+    target: &str,
+) -> Result<(), String> {
     if project == root || head == target {
         return Ok(());
     }
@@ -247,20 +243,21 @@ fn protect_project(project: &Path, root: &Path, head: &str, target: &str) -> Res
     let bytes = bounded(prefix, ERROR_LIMIT, "项目相对目录")?;
     let relative = std::str::from_utf8(&bytes)
         .map_err(|_| "无法识别项目相对目录的编码。")?
-        .trim_end_matches(['\n', '\r', '/']);
+        .trim_end_matches(['\n', '\r'])
+        .trim_end_matches('/');
     if relative.is_empty() {
         return Ok(());
     }
     let reason = || {
         format!(
-            "切换后项目子目录“{relative}”可能消失或变为文件。请先在工作台中打开仓库根目录再切换：{}",
+            "更新工作树后项目子目录“{relative}”可能消失或变为文件。请先在工作台中打开仓库根目录再操作：{}",
             root.display()
         )
     };
     // 文件树中仍有该目录时，通常只是内部文件增删；文件、符号链接或子模块不能作为原项目入口。
     let mut tree = git_command(root);
     tree.args(["ls-tree", "-z", "--full-tree", target, "--", relative]);
-    let entry = bounded(tree, ERROR_LIMIT, "目标分支项目目录")?;
+    let entry = bounded(tree, ERROR_LIMIT, "目标提交的项目目录")?;
     if entry.starts_with(b"040000 tree ") {
         return Ok(());
     }
@@ -268,7 +265,7 @@ fn protect_project(project: &Path, root: &Path, head: &str, target: &str) -> Res
         return Err(reason());
     }
     // 目标没有这个目录，检查是否会移除其内容，或将任意一级上级目录替换为文件。
-    // 比较两棵提交树，不因子目录里本次要保留的未跟踪或新增暂存文件而禁止无关切换。
+    // 比较两棵提交树，不因子目录里本次要保留的未跟踪或新增暂存文件而禁止无关操作。
     let mut diff = git_command(root);
     diff.args([
         "diff",
@@ -284,8 +281,8 @@ fn protect_project(project: &Path, root: &Path, head: &str, target: &str) -> Res
         target,
         "--",
     ]);
-    let bytes = bounded(diff, STATUS_LIMIT, "分支间的目录变化")?;
-    let paths = std::str::from_utf8(&bytes).map_err(|_| "无法识别目标分支的改动路径。")?;
+    let bytes = bounded(diff, STATUS_LIMIT, "提交间的目录变化")?;
+    let paths = std::str::from_utf8(&bytes).map_err(|_| "无法识别目标提交的改动路径。")?;
     if paths.split_terminator('\0').any(|path| {
         let path = Path::new(path);
         let subdir = Path::new(relative);
