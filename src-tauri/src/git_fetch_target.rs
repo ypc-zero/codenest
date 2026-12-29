@@ -47,6 +47,8 @@ pub(super) struct Target {
     pub common: PathBuf,
     /// 只为本次命令开放的单一 Git 协议。
     pub protocol: &'static str,
+    /// 仅保存本次传输需要的生效配置，含 Git 已完成地址重写的单一目标。不可序列化或写入磁盘。
+    pub connection: Vec<(String, String)>,
     /// 验证过源、目标和排除项的显式映射，传给 fetch 时关闭自动补充映射。
     pub specs: Vec<String>,
 }
@@ -190,6 +192,20 @@ fn validate_name(root: &Path, remote: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 其他远端即使名称无关，也可能把同一个跟踪引用当作自己的目标。
+/// 通配符之前的前缀不足以划清边界时先拒绝，由用户在终端核对实际映射。
+fn overlaps(remote: &str, rule: &str) -> bool {
+    let Some((_, destination)) = rule.split_once(':') else {
+        return false;
+    };
+    let selected = format!("refs/remotes/{remote}/").to_lowercase();
+    let destination = destination.to_lowercase();
+    match destination.split_once('*') {
+        Some((prefix, _)) => prefix.starts_with(&selected) || selected.starts_with(prefix),
+        None => destination.starts_with(&selected),
+    }
+}
+
 /// 只读取影响目标与获取范围的配置。NUL 是记录边界，嵌入的换行不能伪造下一项。
 fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> {
     let values = query(
@@ -212,6 +228,9 @@ fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> 
         if key == group {
             return Err("此名称也用于一组远端，无法单独获取。".into());
         }
+        if key.ends_with(".fetch") && key != format!("{prefix}fetch") && overlaps(remote, value) {
+            return Err("另一个远端使用了相同的跟踪引用，请先核对获取规则。".into());
+        }
         match key.strip_prefix(&prefix) {
             Some("url")
                 if original.is_none()
@@ -231,6 +250,59 @@ fn settings(root: &Path, remote: &str) -> Result<(String, Vec<String>), String> 
     Ok((original.ok_or(ADDRESS)?, specs))
 }
 
+/// 临时仓库不读取原配置文件，只复用已核对的 HTTP 和凭据参数。
+/// 不复制 url.*.insteadOf、其他远端、包含指令或钩子，防止启动时再次改写已确认的目标。
+fn connection(
+    root: &Path,
+    remote: &str,
+    protocol: &str,
+    address: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let values = query(root, &[
+        "config", "--null", "--get-regexp",
+        r"^(credential|http)\..+|^remote\..+\.(proxy|proxyauthmethod|promisor)$|^core\.sshcommand$|^ssh\.variant$|^protocol(\..+)?\.allow$",
+    ])?.unwrap_or_default();
+    let text = std::str::from_utf8(&values).map_err(|_| ADDRESS)?;
+    let mut options = Vec::new();
+    let mut fallback = None;
+    let mut allowed = None;
+    let policy = format!("protocol.{protocol}.allow");
+    let prefix = format!("remote.{remote}.");
+    for row in text.split_terminator('\0') {
+        let (key, value) = row.split_once('\n').unwrap_or((row, "true"));
+        if key == "protocol.allow" {
+            fallback = Some(value);
+        } else if key == policy {
+            allowed = Some(value);
+        } else if protocol == "ssh"
+            && ((key == "core.sshcommand" && !value.is_empty())
+                || (key == "ssh.variant" && !matches!(value, "ssh" | "auto")))
+        {
+            return Err(
+                "当前仓库使用自定义 SSH 命令或客户端，请在终端中获取以沿用密钥设置。".into(),
+            );
+        } else if key.strip_prefix(&prefix) == Some("promisor")
+            && !matches!(value, "false" | "no" | "0")
+        {
+            return Err("此远端用于部分克隆，请在终端获取以保留原有对象过滤规则。".into());
+        } else if matches!(protocol, "http" | "https")
+            && (key.starts_with("http.")
+                || key.starts_with("credential.")
+                || matches!(key.strip_prefix(&prefix), Some("proxy" | "proxyauthmethod")))
+        {
+            options.push((key.to_owned(), value.to_owned()));
+        }
+    }
+    if allowed
+        .or(fallback)
+        .is_some_and(|v| !v.eq_ignore_ascii_case("always") && !v.eq_ignore_ascii_case("user"))
+    {
+        return Err("本机 Git 配置不允许此传输协议，请在终端核对设置。".into());
+    }
+    options.push((format!("{prefix}url"), address.to_owned()));
+    Ok(options)
+}
+
 /// 预检和真正执行共用这条路径。地址经 Git 展开 insteadOf 后再判断协议，原值与有效值都参与版本核对。
 pub(super) fn inspect(project: &Path, remote: &str, expected: &str) -> Result<Target, String> {
     let (root, common) = locate(project)?;
@@ -244,7 +316,16 @@ pub(super) fn inspect(project: &Path, remote: &str, expected: &str) -> Result<Ta
         .ok_or(ADDRESS)?;
     let address = address.strip_suffix('\r').unwrap_or(address);
     let (protocol, endpoint) = endpoint(address)?;
-    let version = VERSIONS.hash_one((&root, &common, expected, remote, &original, address, &specs));
+    let connection = connection(&root, remote, protocol, address)?;
+    let version = VERSIONS.hash_one((
+        &root,
+        &common,
+        expected,
+        remote,
+        &original,
+        &connection,
+        &specs,
+    ));
     let view = FetchPreview {
         root: root.display().to_string(),
         remote: remote.to_owned(),
@@ -257,6 +338,7 @@ pub(super) fn inspect(project: &Path, remote: &str, expected: &str) -> Result<Ta
         root,
         common,
         protocol,
+        connection,
         specs,
     })
 }

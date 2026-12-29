@@ -29,6 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
+# 获取阶段只在一次性裸仓中写入引用，任务结束或被取消时自动清除该目录。
+tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 # 手动 Fetch 使用独立的作业对象管理进程树，并通过管道非阻塞读取诊断信息。

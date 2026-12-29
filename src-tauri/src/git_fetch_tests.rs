@@ -326,3 +326,115 @@ fn fetch_and_linked_worktree_writes_exclude_each_other() {
     drop(guard);
     confirm(&local, &expected, &view).unwrap();
 }
+
+/// 其他远端指向同一目的引用，或自定义协议/密钥配置无法在隔离环境忠实执行时，应在预检就说明。
+#[test]
+fn ambiguous_mapping_and_unusable_transport_are_reported_before_confirmation() {
+    let (local, _) = pair();
+    let expected = repository(&local.0).unwrap().write_token;
+    let reason = || fetch::preview(&local.0, "origin", &expected).unwrap_err();
+    for rule in [
+        "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/*:refs/remotes/origin/*",
+        "+refs/heads/*:refs/remotes/*",
+    ] {
+        local.git(&["config", "remote.backup.fetch", rule]);
+        assert!(reason().contains("另一个远端"));
+    }
+    local.git(&[
+        "config",
+        "remote.backup.fetch",
+        "+refs/heads/*:refs/remotes/backup/*",
+    ]);
+    local.git(&["config", "protocol.file.allow", "never"]);
+    assert!(reason().contains("协议"));
+    local.git(&["config", "remote.origin.url", "git@example.invalid:private"]);
+    local.git(&["config", "core.sshCommand", "ssh -i private-key"]);
+    let warning = reason();
+    assert!(warning.contains("自定义 SSH"));
+    assert!(!warning.contains("private"));
+    local.git(&["config", "--unset", "core.sshCommand"]);
+    local.git(&["config", "remote.origin.promisor", "true"]);
+    assert!(reason().contains("部分克隆"));
+}
+
+/// 别的 Git 占用一个目标时，整个事务必须失败，不能写入其余分支或擅自删除现有锁。
+#[test]
+fn reference_lock_does_not_leak_partial_updates_or_remove_a_foreign_lock() {
+    let (local, peer) = pair();
+    acquire(&local, "origin");
+    let previous = local.git(&["for-each-ref", "refs/remotes/"]);
+    peer.git(&["commit", "--allow-empty", "-m", "更新"]);
+    peer.git(&["branch", "new-topic"]);
+    let lock = local.0.join(".git/refs/remotes/origin/main.lock");
+    fs::write(&lock, "其他客户端的锁").unwrap();
+    let (expected, view) = preview(&local, "origin");
+    assert!(confirm(&local, &expected, &view)
+        .unwrap_err()
+        .contains("锁定"));
+    assert_eq!(fs::read_to_string(&lock).unwrap(), "其他客户端的锁");
+    assert_eq!(local.git(&["for-each-ref", "refs/remotes/"]), previous);
+    fs::remove_file(lock).unwrap();
+    acquire(&local, "origin");
+    assert_eq!(
+        local.git(&["rev-parse", "origin/new-topic"]),
+        peer.git(&["rev-parse", "HEAD"])
+    );
+}
+
+/// 正常默认分支别名保持原样，其他符号引用不能使获取间接指向本地分支或不相关的远端。
+#[test]
+fn legitimate_default_symbolic_reference_is_kept_and_foreign_aliases_are_rejected() {
+    let (local, peer) = pair();
+    acquire(&local, "origin");
+    local.git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+    ]);
+    peer.git(&["commit", "--allow-empty", "-m", "推进"]);
+    acquire(&local, "origin");
+    assert_eq!(
+        local
+            .git(&["symbolic-ref", "refs/remotes/origin/HEAD"])
+            .trim(),
+        "refs/remotes/origin/main"
+    );
+    assert_eq!(
+        local.git(&["rev-parse", "origin/HEAD"]),
+        peer.git(&["rev-parse", "HEAD"])
+    );
+    local.git(&[
+        "symbolic-ref",
+        "refs/remotes/backup/alias",
+        "refs/remotes/origin/main",
+    ]);
+    let (expected, view) = preview(&local, "origin");
+    assert!(confirm(&local, &expected, &view)
+        .unwrap_err()
+        .contains("符号引用"));
+}
+
+/// 通过关联工作树和相对路径获取，Git 必须以原工作树根为基准，不受临时裸仓所在位置影响。
+#[test]
+fn relative_file_url_works_from_a_linked_worktree() {
+    let (local, peer) = pair();
+    local.git(&["commit", "--allow-empty", "-m", "起点"]);
+    let linked = Fixture::new();
+    local.git(&[
+        "worktree",
+        "add",
+        "-b",
+        "linked",
+        linked.0.to_str().unwrap(),
+    ]);
+    let relative = format!("../{}", peer.0.file_name().unwrap().to_str().unwrap());
+    local.git(&["remote", "set-url", "origin", &relative]);
+    let head = linked.git(&["rev-parse", "HEAD"]);
+    acquire(&linked, "origin");
+    assert_eq!(
+        local.git(&["rev-parse", "origin/main"]),
+        peer.git(&["rev-parse", "HEAD"])
+    );
+    assert_eq!(linked.git(&["rev-parse", "HEAD"]), head);
+}
