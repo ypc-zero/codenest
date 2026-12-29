@@ -89,6 +89,18 @@ enum Phase {
     Saved,
 }
 
+/// 读取公共配置时的工作树定位方式。把位置和解析方式都计入确认版本，
+/// 另一个工作树在确认前搬家也会使之前的预览失效。
+#[derive(Hash)]
+enum Checkout {
+    /// 当前项目、普通主工作树或关联工作树反向指针已经指明检出目录。
+    Root(PathBuf),
+    /// Git 自己识别出裸仓或显式设置的 core.worktree，不覆盖其判断。
+    Native,
+    /// 从关联工作树只能看到分离的管理目录，不能反查主工作树位置。
+    Separate,
+}
+
 /// 沿用克隆目录对 Windows 设备名的检查。只放行确定的汉字和 ASCII 范围，
 /// 排除点号占位、路径层级、全角变体、不可见字符、选项和 Git 特殊引用。
 fn validate_name(name: &str) -> Result<(), String> {
@@ -183,16 +195,16 @@ impl Addition<'_> {
     /// 去掉仅本次允许新增的两项后，其他生效配置在预览、持锁复查和读回时必须完全一致。
     fn settings(
         &self,
-        default_root: Option<&Path>,
+        checkout: &Checkout,
         admin: &Path,
         source: &clone_source::Source,
         phase: Phase,
     ) -> Result<u64, String> {
         // Git for Windows 按 UTF-8 字节限制显式 GIT_DIR，中文路径可能提前超限。
-        // 在已核验的管理目录中使用相对路径，同时保留原命令对工作树根的默认选择。
+        // 在已核验的管理目录中使用相对路径，以该工作树的实际检出位置匹配条件配置。
         let mut command = git_command(admin);
         command.env("GIT_DIR", ".");
-        if let Some(root) = default_root {
+        if let Checkout::Root(root) = checkout {
             command.env("GIT_WORK_TREE", root);
         }
         command.args([
@@ -294,6 +306,14 @@ impl Addition<'_> {
             {
                 return Err(REWRITE.into());
             }
+            // 分离管理目录仍可在没有工作树位置条件时使用。无法确定是否会激活其他
+            // 配置时停止预览，不以当前工作树的位置代替不可知的主工作树。
+            if matches!(checkout, Checkout::Separate)
+                && (key.starts_with("includeif.worktree:")
+                    || key.starts_with("includeif.worktree/i:"))
+            {
+                return Err(CONFIG.into());
+            }
             conditional |= key.starts_with("includeif.hasconfig:remote.*.url:");
             (scope, origin, item).hash(&mut version);
         }
@@ -305,13 +325,41 @@ impl Addition<'_> {
         if conditional
             && phase == Phase::Original
             && self
-                .settings(default_root, admin, source, Phase::Simulated)
+                .settings(checkout, admin, source, Phase::Simulated)
                 .map_err(|_| REWRITE)?
                 != version
         {
             return Err(REWRITE.into());
         }
         Ok(version)
+    }
+
+    /// 为当前管理目录指定正确的检出位置。切换 GIT_DIR 并不会让 Git 自动识别
+    /// 关联工作树的检出目录，误用发起预览的工作树会漏掉另一棵树独有的同名配置。
+    fn checkout(location: &Location, admin: &Path) -> Result<Checkout, String> {
+        if admin == location.git_dir {
+            return Ok(Checkout::Root(location.root.clone()));
+        }
+        // 从管理目录运行时，只有默认将此目录当作工作树根才输出空行。
+        // 显式 core.worktree 和裸仓交给 Git 自行处理，不覆盖它们的设置。
+        let mut locate = git_command(admin);
+        locate
+            .env("GIT_DIR", ".")
+            .args(["rev-parse", "--show-cdup"]);
+        if read(locate)? != b"\n" {
+            return Ok(Checkout::Native);
+        }
+        if admin == location.common {
+            // 主工作树在普通 .git 的上一级。分离的管理目录没有可反推的默认根。
+            if !admin.ends_with(".git") {
+                return Ok(Checkout::Separate);
+            }
+            return Ok(Checkout::Root(admin.parent().ok_or(CONFIG)?.to_owned()));
+        }
+        location
+            .linked_checkout(admin)
+            .map(Checkout::Root)
+            .map_err(|_| CONFIG.into())
     }
 
     /// 关联工作树可有各自的配置或条件包含。只在公共 Git 管理目录内枚举其专属目录，
@@ -333,21 +381,10 @@ impl Addition<'_> {
             if !entry.is_dir() || is_link(&entry) {
                 return Err(CONFIG.into());
             }
-            // 原先从所选工作树运行，Git 仅在没有明确检出位置时才默认使用该目录。
-            // 在其他管理目录中，--show-cdup 只在当前目录就是工作树根时输出一个空行。
-            // 有独立 core.worktree 或属于裸仓时不覆盖 Git 的判断，以保留 includeIf.worktree。
-            let mut default_root = Some(location.root.as_path());
-            if admin != location.git_dir {
-                let mut locate = git_command(&admin);
-                locate
-                    .env("GIT_DIR", ".")
-                    .args(["rev-parse", "--show-cdup"]);
-                if read(locate)? != b"\n" {
-                    default_root = None;
-                }
-            }
+            let checkout = Self::checkout(location, &admin)?;
             admin.hash(version);
-            self.settings(default_root, &admin, source, phase)?
+            checkout.hash(version);
+            self.settings(&checkout, &admin, source, phase)?
                 .hash(version);
         }
         Ok(())

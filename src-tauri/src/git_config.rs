@@ -55,6 +55,42 @@ impl Location {
         })
     }
 
+    /// 从关联工作树自己的管理目录读取反向指针。只打开已核对的普通文件，既不切换到
+    /// 别的项目，也不从对方目录启动 Git。相对指针由 Git 按管理目录解析，保留中间的空格。
+    pub(super) fn linked_checkout(&self, admin: &Path) -> Result<PathBuf, String> {
+        if admin.parent() != Some(self.common.join("worktrees").as_path()) {
+            return Err(CHANGED.into());
+        }
+        let (file, _) = open_file(&admin.join("gitdir"), false).map_err(|_| CHANGED)?;
+        let mut pointer = String::new();
+        file.take(ERROR_LIMIT as u64 + 1)
+            .read_to_string(&mut pointer)
+            .map_err(|_| CHANGED)?;
+        if pointer.len() > ERROR_LIMIT || pointer.contains('\0') {
+            return Err(CHANGED.into());
+        }
+        let path = Path::new(pointer.trim_end_matches(['\r', '\n']));
+        if path.file_name().is_none_or(|name| name != ".git") {
+            return Err(CHANGED.into());
+        }
+        // 不允许管理文件把本机配置预检指向 UNC 路径、设备或依赖当前盘符的路径。
+        #[cfg(windows)]
+        match path.components().next() {
+            Some(std::path::Component::Prefix(prefix))
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) || !path.is_absolute() =>
+            {
+                return Err(CHANGED.into());
+            }
+            Some(std::path::Component::RootDir) => return Err(CHANGED.into()),
+            _ => {}
+        }
+        let root = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or(CHANGED)?;
+        Ok(admin.join(root))
+    }
+
     /// 目录身份和配置原文都参与版本比较。不能使用目录修改时间，创建锁和写引用也会改变它。
     pub(super) fn config(&self, version: &mut impl Hasher) -> Result<ConfigFile, String> {
         self.hash(version);

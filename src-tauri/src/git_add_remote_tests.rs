@@ -493,6 +493,157 @@ fn long_chinese_admin_paths_preserve_conditional_includes() {
     );
 }
 
+/// 没有显式 core.worktree 时，Git 依靠工作树实际检出位置匹配条件包含。
+/// 从任意一棵树新增公共远端，都必须发现只在另一棵树生效的同名记录和预览后变化。
+#[test]
+fn implicit_checkout_conditions_follow_each_worktree_in_both_directions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("主项目");
+    let peer = dir.path().join("子项目");
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--template=", "-b", "main"]);
+    git(&root, &["commit", "--allow-empty", "-m", "公共提交"]);
+    git(
+        &root,
+        &[
+            "-c",
+            "worktree.useRelativePaths=true",
+            "worktree",
+            "add",
+            "-b",
+            "other",
+            peer.to_str().unwrap(),
+        ],
+    );
+    for (pattern, name) in [("主项目", "home"), ("子项目", "peer")] {
+        let path = format!("{name}.inc");
+        git(
+            &root,
+            &[
+                "config",
+                &format!("includeIf.worktree:**/{pattern}.path"),
+                &path,
+            ],
+        );
+        fs::write(
+            root.join(".git").join(path),
+            format!("[remote \"{name}\"]\n proxy = reserved\n"),
+        )
+        .unwrap();
+    }
+    let prior = config(&root);
+    for (selected, other, name) in [(&root, &peer, "peer"), (&peer, &root, "home")] {
+        let key = format!("remote.{name}.proxy");
+        let listed = |root: &Path| {
+            git(root, &["config", "--includes", "--name-only", "--list"])
+                .lines()
+                .any(|entry| entry == key)
+        };
+        assert!(!listed(selected));
+        // 旧版 Git 不支持 worktree 条件，预览结果应随本机 Git 的实际解析而定。
+        let enabled = listed(other);
+        let stamp = expected(selected);
+        assert_eq!(
+            preview(selected, &stamp, name, URL).err().as_deref(),
+            enabled.then_some(CONFLICT)
+        );
+        if enabled {
+            let view = preview(selected, &stamp, "team", URL).unwrap();
+            fs::write(
+                root.join(".git").join(format!("{name}.inc")),
+                format!("[remote \"{name}\"]\n proxy = changed\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                apply(selected, &stamp, "team", URL, &view.token).unwrap_err(),
+                CHANGED
+            );
+            assert_eq!(config(&root), prior);
+            assert!(!root.join(".git/config.lock").exists());
+        }
+    }
+    add(&peer, "team", URL);
+}
+
+/// 独立管理目录没有可反查的主检出位置。仅当配置真的依赖该位置时才阻止从关联工作树添加。
+#[test]
+fn separate_admin_requires_main_checkout_only_for_worktree_conditions() {
+    let dir = tempfile::tempdir().unwrap();
+    let main = dir.path().join("主仓");
+    let admin = dir.path().join("独立仓库配置");
+    let peer = dir.path().join("副本");
+    fs::create_dir(&main).unwrap();
+    git(
+        &main,
+        &[
+            "init",
+            "--template=",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            admin.to_str().unwrap(),
+        ],
+    );
+    git(&main, &["commit", "--allow-empty", "-m", "公共提交"]);
+    git(
+        &main,
+        &["worktree", "add", "-b", "peer", peer.to_str().unwrap()],
+    );
+    add(&peer, "origin", URL);
+    git(
+        &main,
+        &["config", "includeIf.worktree/i:**/主仓.path", "main.inc"],
+    );
+    let before = fs::read(admin.join("config")).unwrap();
+    assert_eq!(
+        preview(&peer, &expected(&peer), "team", URL).unwrap_err(),
+        CONFIG
+    );
+    assert_eq!(fs::read(admin.join("config")).unwrap(), before);
+    add(&main, "team", URL);
+}
+
+/// 预览后移动另一棵树会改变条件配置的上下文。丢失或损坏的反向指针不能回退到本工作树。
+#[test]
+fn moved_or_malformed_peer_cannot_reuse_preview() {
+    let dir = sample();
+    let root = dir.path();
+    let peer = root.join("peer");
+    let next = root.join("移入");
+    git(root, &["commit", "--allow-empty", "-m", "公共提交"]);
+    git(
+        root,
+        &["worktree", "add", "-b", "other", peer.to_str().unwrap()],
+    );
+    let stamp = expected(root);
+    let view = preview(root, &stamp, "team", URL).unwrap();
+    let before = config(root);
+    git(
+        root,
+        &[
+            "worktree",
+            "move",
+            peer.to_str().unwrap(),
+            next.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        apply(root, &stamp, "team", URL, &view.token).unwrap_err(),
+        CHANGED
+    );
+    let pointer = Location::discover(&next).unwrap().git_dir.join("gitdir");
+    fs::write(&pointer, "缺失结束标记\n").unwrap();
+    assert_eq!(preview(root, &stamp, "team", URL).unwrap_err(), CONFIG);
+    fs::write(
+        &pointer,
+        "a".repeat(super::super::ERROR_LIMIT + 1) + "/.git\n",
+    )
+    .unwrap();
+    assert_eq!(preview(root, &stamp, "team", URL).unwrap_err(), CONFIG);
+    assert_eq!(config(root), before);
+    assert!(!root.join(".git/config.lock").exists());
+}
+
 /// 关联工作树必须使用自己的写入令牌。添加前检查两棵树各自生效的设置，
 /// 写入位置始终是公共配置，并且不得回指共享同一仓库的任一工作树。
 #[test]
