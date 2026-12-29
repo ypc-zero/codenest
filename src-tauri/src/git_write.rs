@@ -1,4 +1,4 @@
-//! 暂存、提交、分支切换、身份保存与远端获取共用进程内互斥。磁盘上的锁由各自事务管理。
+//! 暂存、提交、分支切换、身份保存、远端获取与快进共用进程内互斥。磁盘上的锁由各自事务管理。
 
 use super::{
     bounded, git_command, is_link, repository, run, validate_path, GitChange, GitLayer,
@@ -153,9 +153,9 @@ pub(super) fn active_operation(git_dir: &Path) -> Result<Option<&'static str>, S
 }
 
 /// 一个真实工作树的一次索引事务。占用 Git 本身识别的 index.lock，让其他 Git 写入者也能看见。
-struct IndexEdit {
-    /// 覆盖索引锁创建、安装及清理全过程，分支切换只能在事务完全结束后开始。
-    _guard: WriteGuard,
+pub(super) struct IndexEdit<'a> {
+    /// 借用工作树或整个仓库的写入登记。释放索引锁后，调用方仍可在仓库互斥范围内核对写入结果。
+    _guard: &'a WriteGuard,
     /// 当前关联工作树自己的 Git 管理目录。
     git_dir: PathBuf,
     /// 用户正在使用的实际索引。
@@ -168,11 +168,9 @@ struct IndexEdit {
     preserve_draft: bool,
 }
 
-impl IndexEdit {
-    /// Git 自己解析关联工作树目录，读不到原索引时仅允许尚未创建索引的正常场景。
-    fn begin(root: &Path) -> Result<Self, String> {
-        let git_dir = git_directory(root, "--absolute-git-dir")?;
-        let guard = WriteGuard::worktree(&git_dir)?;
+impl<'a> IndexEdit<'a> {
+    /// 调用方先通过 Git 解析工作树专属目录并取得互斥。原索引尚未创建时仍可进行首次暂存。
+    pub(super) fn lock(git_dir: PathBuf, guard: &'a WriteGuard) -> Result<Self, String> {
         let index = git_dir.join("index");
         let lock = git_dir.join("index.lock");
         fs::OpenOptions::new()
@@ -204,19 +202,19 @@ impl IndexEdit {
     }
 
     /// 自定义索引只在这个子进程及其钩子中生效。Git 会正常加锁、运行过滤器并处理稀疏索引。
-    fn command(&self, root: &Path, args: &[&str]) -> Command {
+    pub(super) fn command(&self, root: &Path, args: &[&str]) -> Command {
         let mut cmd = git_command(root);
         cmd.env("GIT_INDEX_FILE", &self.draft).args(args);
         cmd
     }
 
-    /// 同文件系统内原子替换索引。直到安装完毕，其他 Git 仍不能写入真实索引。
-    fn install(&mut self, committed: bool) -> Result<(), String> {
+    /// 同文件系统内原子替换索引。分支已经移动时必须保留恢复副本，并说明已完成的操作。
+    pub(super) fn install(&mut self, completed: Option<&str>) -> Result<(), String> {
         fs::rename(&self.draft, &self.index).map_err(|e| {
-            if committed {
+            if let Some(action) = completed {
                 self.preserve_draft = true;
                 format!(
-                    "提交已创建，但暂存区安装失败：{e}。请刷新历史核对后再操作，已保留恢复索引：{}",
+                    "{action}，但暂存区安装失败：{e}。请刷新历史核对后再操作，已保留恢复索引：{}",
                     self.draft.display()
                 )
             } else {
@@ -226,7 +224,7 @@ impl IndexEdit {
     }
 }
 
-impl Drop for IndexEdit {
+impl Drop for IndexEdit<'_> {
     /// 只清理本次创建的临时索引和锁，从不清理其他 Git 客户端的既有锁文件。
     fn drop(&mut self) {
         if !self.preserve_draft {
@@ -382,7 +380,9 @@ pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<
         validate_path(old)?;
     }
     let root = Worktree::find_root(project)?;
-    let mut edit = IndexEdit::begin(&root)?;
+    let git_dir = git_directory(&root, "--absolute-git-dir")?;
+    let guard = WriteGuard::worktree(&git_dir)?;
+    let mut edit = IndexEdit::lock(git_dir, &guard)?;
     let snapshot = checked_snapshot(&root, expected)?;
     if !snapshot.changes.contains(change) {
         return Err("该文件的改动层或路径已变化，请刷新后重试。".into());
@@ -419,7 +419,7 @@ pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<
             "此路径存在文件与目录冲突，会连带修改其他暂存项。原暂存区已保留，请在终端核对。".into(),
         );
     }
-    edit.install(false)
+    edit.install(None)
 }
 
 /// 使用当前索引提交，Git 执行签名、钩子与引用更新。提交已创建时成功返回，附带可选的索引恢复提示。
@@ -433,7 +433,9 @@ pub fn commit(
         return Err("请输入有效的提交说明。".into());
     }
     let root = Worktree::find_root(project)?;
-    let mut edit = IndexEdit::begin(&root)?;
+    let git_dir = git_directory(&root, "--absolute-git-dir")?;
+    let guard = WriteGuard::worktree(&git_dir)?;
+    let mut edit = IndexEdit::lock(git_dir, &guard)?;
     let snapshot = checked_snapshot(&root, expected)?;
     if let Some(operation) = active_operation(&edit.git_dir)? {
         return Err(format!(
@@ -453,5 +455,5 @@ pub fn commit(
     let mut cmd = edit.command(&root, &["commit", "--file=-"]);
     super::identity::bind_commit(project, identity_expected, &mut cmd)?;
     execute(cmd, Some(message))?;
-    Ok(edit.install(true).err())
+    Ok(edit.install(Some("提交已创建")).err())
 }
