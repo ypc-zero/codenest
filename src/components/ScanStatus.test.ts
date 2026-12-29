@@ -33,7 +33,9 @@ async function renderViews() {
 function progress(update: Partial<ScanProgress>) {
   /** 监听器由实际工作区初始化注册，使用与桌面一致的事件结构。 */
   const [[event, receive]] = vi.mocked(listen).mock.calls
-  receive({ event, id: 1, payload: { ...scan.value, ...update } })
+  const request = vi.mocked(invoke).mock.calls.filter(([name]) => name === 'start_scan').at(-1)!
+  const { operationId } = request[1] as { operationId: string }
+  receive({ event, id: 1, payload: { operationId, progress: { ...scan.value, ...update }, scope: '全部来源', cancelling: false } })
 }
 
 /** 提示消退后再检查界面，防止把短暂通知误当成可回顾的摘要。 */
@@ -52,7 +54,7 @@ describe('工作台与项目来源设置的扫描状态', () => {
     vi.resetAllMocks()
     notice.value = lastScan.value = null
     vi.mocked(listen).mockResolvedValue(vi.fn())
-    vi.mocked(invoke).mockResolvedValueOnce(previewData()).mockResolvedValueOnce('示例数据目录')
+    vi.mocked(invoke).mockResolvedValueOnce(null).mockResolvedValueOnce(previewData()).mockResolvedValueOnce('示例数据目录')
     unlisten = await initialize()
   })
 

@@ -13,8 +13,21 @@ export const native = isTauri()
 const previewKey = native ? '' : storageKey('preview-v1')
 /** 当前快照，仅在持久化成功后整体替换。 */
 export const data = ref<Snapshot>({ schemaVersion: 1, projects: [], sources: [], groups: [], tools: [], settings: { theme: 'system', editorId: null, terminalId: null, refreshOnStart: false } })
+/** 桌面端保留的最后一轮扫描，在页面重载后给出真实的范围、进度和取消状态。 */
+interface ScanStatus {
+  /** 同一编号随启动命令、进度和取消请求传递，上一轮迟到的事件不能影响下一轮。 */
+  operationId: string
+  /** 原生端启动时记录的范围，来源名称由已保存的规则决定。 */
+  scope: string
+  /** 原生端已经接到取消请求，但没有决定最终状态。 */
+  cancelling: boolean
+  /** 只包含已经提交的批次，重新载入时从该进度继续。 */
+  progress: ScanProgress
+}
 /** 一次启动独占的控制信息，用对象身份隔离迟到的启动和取消回执。 */
 interface ScanRequest {
+  /** 发起请求的唯一编号，跨页面重载仍能识别原任务。 */
+  operationId: string
   /** 全量刷新或本次指定的来源名称，多来源事件里的 source 只代表当前遍历的位置。 */
   scope: string
   /** 原生端确认启动后才可发送取消，否则启动时会清除过早写入的取消标志。 */
@@ -152,11 +165,36 @@ export async function initialize(): Promise<() => void> {
     catch { data.value = previewData() }
     return () => {}
   }
-  const unlisten = await listen<ScanProgress>('scan-progress', event => receiveScan(event.payload))
-  if (!await change(() => invoke<Snapshot>('get_snapshot'))) { unlisten(); throw new Error('本地数据库未能加载，请检查错误详情后重试') }
-  directory.value = await invoke<string>('data_directory')
-  if (data.value.settings.refreshOnStart && (data.value.projects.length || data.value.sources.some(s => s.enabled))) void startScan()
-  return unlisten
+  /** 先订阅再读状态，避免两步之间恰好结束时漏掉最后一批。只有启动查询期间暂存事件。 */
+  const startup: { waiting: boolean; latest: ScanStatus | null } = { waiting: true, latest: null }
+  const unlisten = await listen<ScanStatus>('scan-progress', event => {
+    if (startup.waiting) startup.latest = event.payload
+    else receiveScan(event.payload)
+  })
+  try {
+    /** 终态优先于较早的进行中事件，旧任务的迟到消息不参与恢复。 */
+    const saved = await invoke<ScanStatus | null>('scan_status')
+    const early = startup.latest
+    const resumed = !saved || (saved.progress.running && early?.operationId === saved.operationId) ? early : saved
+    startup.waiting = false
+    startup.latest = null
+    activeScan.value = resumed?.progress.running ? {
+      operationId: resumed.operationId, scope: resumed.scope, started: true, cancelling: resumed.cancelling || Boolean(saved?.cancelling),
+    } : null
+    scan.value = resumed?.progress ?? { ...emptyScan }
+    // 状态读取在首次快照之前。若此时扫描才结束，事件会在这次读取之后再排队同步。
+    if (!await change(() => invoke<Snapshot>('get_snapshot'))) throw new Error('本地数据库未能加载，请检查错误详情后重试')
+    directory.value = await invoke<string>('data_directory')
+    if (resumed && !resumed.progress.running) {
+      lastScan.value = { ...resumed.progress, scope: resumed.scope, syncError: '' }
+    }
+    // 只有本次应用启动后尚未扫描，才允许按偏好自动刷新，避免页面重载重新启动刚取消的任务。
+    if (!resumed && data.value.settings.refreshOnStart && (data.value.projects.length || data.value.sources.some(s => s.enabled))) void startScan()
+    return unlisten
+  } catch (error) {
+    unlisten()
+    throw error
+  }
 }
 
 /** 选择一个现有目录，调用方根据表单用途设置标题并自行处理选择器异常。 */
@@ -208,10 +246,10 @@ function notifyScan(text: string, error = false) {
 }
 
 /** 进度只更新计数。终态使本次请求失效，再按保存队列的顺序读取并展示实际结果。 */
-function receiveScan(progress: ScanProgress) {
+function receiveScan({ operationId, progress }: ScanStatus) {
   /** 终态后忽略重复事件，避免重复读取或把已结束的扫描切回运行中。 */
   const request = activeScan.value
-  if (!request) return
+  if (!request || request.operationId !== operationId) return
   if (progress.running) { scan.value = progress; return }
   activeScan.value = null
   scanSyncing.value = true
@@ -234,13 +272,14 @@ export async function startScan(sourceId: string | null = null) {
   if (!native) { notifyScan('浏览器为界面预览，请在桌面应用中扫描目录', true); return }
   if (scanBusy.value || importing.value || pending.value) return
   activeScan.value = {
+    operationId: crypto.randomUUID(),
     scope: sourceId === null ? '全部来源' : data.value.sources.find(source => source.id === sourceId)?.name || '指定来源',
     started: false, cancelling: false,
   }
   /** 从 ref 取回同一个响应式对象，保证跨越异步边界后仍能按身份核对。 */
   const request = activeScan.value
   scan.value = { ...emptyScan, running: true }
-  try { await invoke('start_scan', { sourceId }) }
+  try { await invoke('start_scan', { sourceId, operationId: request.operationId }) }
   catch (error) {
     if (activeScan.value !== request) return
     activeScan.value = null
@@ -254,9 +293,16 @@ export async function startScan(sourceId: string | null = null) {
   if (request.cancelling) void sendScanCancellation(request)
 }
 
-/** 命令成功仅表示已请求取消，是否真的取消以 scan-progress 终态为准。 */
+/** 取消指令只表示请求已送达。刚好在收尾时被拒绝，则回读同一轮状态，避免把正常完成说成取消。 */
 async function sendScanCancellation(request: ScanRequest) {
-  try { await invoke('cancel_scan') }
+  try {
+    const accepted = await invoke<boolean>('cancel_scan', { operationId: request.operationId })
+    if (accepted !== false || activeScan.value !== request) return
+    const latest = await invoke<ScanStatus | null>('scan_status')
+    if (activeScan.value !== request) return
+    if (latest?.operationId === request.operationId && !latest.progress.running) receiveScan(latest)
+    else throw new Error('取消请求未送达，请核对当前扫描状态。')
+  }
   catch (error) {
     if (activeScan.value !== request) return
     request.cancelling = false
@@ -315,7 +361,11 @@ export async function importConfig(snapshot: Snapshot) {
   if (native) {
     if (importing.value || scanBusy.value) return false
     importing.value = true
-    try { return await change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份') }
+    try {
+      const saved = await change(() => invoke<Snapshot>('import_config', { data: snapshot }), '配置已导入，原配置已备份')
+      if (saved) lastScan.value = null
+      return saved
+    }
     finally { importing.value = false }
   }
   return change(async () => {

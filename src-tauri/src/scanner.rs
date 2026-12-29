@@ -62,6 +62,75 @@ impl Progress {
     }
 }
 
+/// 同一份记录用于进度事件和 WebView 重载后的第一次读取。仅保留最后一轮，完全退出后失效。
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ScanStatus {
+    /// 由当前页面为每次启动创建，区分前后两轮的回执、进度与取消请求。
+    pub(crate) operation_id: String,
+    /// 启动时的扫描范围，多来源扫描不能只显示最后一个来源的名称。
+    pub(crate) scope: String,
+    /// 请求已送达但任务仍可能正常完成，不等同于最终的 progress.cancelled。
+    pub(crate) cancelling: bool,
+    /// 最近一次对界面公布的进度，计数仅包含已成功提交的批次。
+    pub(crate) progress: Progress,
+}
+
+impl AppState {
+    /// 这把锁只保护可重建的进程内记录。持锁期间不访问磁盘、不发送事件、不等待数据库锁。
+    pub(crate) fn scan_record(&self) -> std::sync::MutexGuard<'_, Option<ScanStatus>> {
+        self.scan
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 工作区守卫已保证只有一个扫描写入者。重置取消标记与切换当前任务必须在同一临界区。
+    pub(crate) fn begin_scan(&self, operation_id: String, scope: String) -> Result<(), String> {
+        uuid::Uuid::parse_str(&operation_id).map_err(|_| "扫描任务标识无效，请重新发起扫描")?;
+        let mut latest = self.scan_record();
+        if latest
+            .as_ref()
+            .is_some_and(|last| last.progress.running || last.operation_id == operation_id)
+        {
+            return Err("请等待当前扫描结束，再重新发起扫描".into());
+        }
+        self.cancel.store(false, Ordering::SeqCst);
+        *latest = Some(ScanStatus {
+            operation_id,
+            scope,
+            cancelling: false,
+            progress: Progress {
+                running: true,
+                ..Default::default()
+            },
+        });
+        Ok(())
+    }
+
+    /// 在锁内同时核对任务标识与运行状态，释放后由目录遍历在边界检查原子标记。
+    pub(crate) fn request_scan_cancel(&self, operation_id: &str) -> bool {
+        let mut latest = self.scan_record();
+        let Some(status) = latest.as_mut() else {
+            return false;
+        };
+        if status.operation_id != operation_id || !status.progress.running {
+            return false;
+        }
+        status.cancelling = true;
+        self.cancel.store(true, Ordering::SeqCst);
+        true
+    }
+
+    /// 只由持有工作区守卫的扫描调用。终态先写入内存，之后再释放守卫和发送事件。
+    pub(crate) fn record_scan_progress(&self, progress: &Progress) -> ScanStatus {
+        let mut latest = self.scan_record();
+        let status = latest.as_mut().expect("扫描线程应已登记本轮任务");
+        status.progress.clone_from(progress);
+        status.cancelling &= progress.running;
+        status.clone()
+    }
+}
+
 /// Windows 的隐藏和重解析点属性分别用于过滤与防止目录联接循环。
 fn attributes(metadata: &fs::Metadata) -> (bool, bool) {
     #[cfg(windows)]
@@ -387,9 +456,13 @@ pub(crate) fn run(
     };
     // 没有启用来源负责的记录（包括纯手动项目）也能通过工作台“刷新”恢复状态。
     let enabled_ids: HashSet<_> = sources.iter().map(|s| s.id.clone()).collect();
+    // 按批保存同一份进度后再广播，页面暂时不存在时也能恢复。
+    let report = |value: &Progress| {
+        let _ = app.emit("scan-progress", state.record_scan_progress(value));
+    };
     if refresh_all {
         progress.source = "项目目录状态".into();
-        let _ = app.emit("scan-progress", &progress);
+        report(&progress);
         if let Err(error) = refresh_availability(
             &state,
             |p| !p.source_ids.iter().any(|id| enabled_ids.contains(id)),
@@ -397,6 +470,7 @@ pub(crate) fn run(
         ) {
             progress.fail(error);
         }
+        progress.cancelled |= state.cancel.load(Ordering::Relaxed);
     }
     for source in sources {
         if state.cancel.load(Ordering::Relaxed) {
@@ -404,19 +478,12 @@ pub(crate) fn run(
             break;
         }
         progress.source = source.name.clone();
-        let _ = app.emit("scan-progress", &progress);
-        scan_source(
-            &state,
-            &source,
-            &mut progress,
-            |event| {
-                let _ = app.emit("scan-progress", event);
-            },
-            Path::is_dir,
-        );
+        report(&progress);
+        scan_source(&state, &source, &mut progress, report, Path::is_dir);
     }
+    // 最后一个来源已确认完成后才送达的取消不能把已完成的扫描改成已取消。
     progress.running = false;
-    progress.cancelled |= state.cancel.load(Ordering::Relaxed);
+    let finished = state.record_scan_progress(&progress);
     drop(operation);
-    let _ = app.emit("scan-progress", &progress);
+    let _ = app.emit("scan-progress", finished);
 }

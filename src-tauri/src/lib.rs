@@ -24,6 +24,8 @@ pub struct AppState {
     operation_busy: Arc<AtomicBool>,
     /// 用户取消请求，后台遍历在每个目录边界读取。
     cancel: AtomicBool,
+    /// 只在当前进程保留一次扫描，供重新挂载的工作台恢复；不写入数据库或导出文件。
+    scan: Mutex<Option<scanner::ScanStatus>>,
 }
 
 /// 操作开始前占用标记；所有退出路径（包括扫描线程提前退出）都会释放。
@@ -728,6 +730,7 @@ async fn start_scan(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
     source_id: Option<String>,
+    operation_id: String,
 ) -> Result<(), String> {
     let operation = WorkspaceOperation::begin(&state.operation_busy)?;
     let refresh_all = source_id.is_none();
@@ -745,17 +748,33 @@ async fn start_scan(
         }
         sources
     };
-    state.cancel.store(false, Ordering::SeqCst);
+    // 启动回执与首批事件可交错。先注册前端生成的唯一标识，重载时也能找回这一轮。
+    let scope = if refresh_all {
+        "全部来源".to_string()
+    } else {
+        sources
+            .first()
+            .ok_or("选定的扫描来源已不可用")?
+            .name
+            .clone()
+    };
+    state.begin_scan(operation_id, scope)?;
     tauri::async_runtime::spawn_blocking(move || {
         scanner::run(app, sources, refresh_all, operation)
     });
     Ok(())
 }
 
-/// 请求取消，不删除已导入的数据。
+/// 仅返回当前应用进程内的扫描状态，不会启动任务或读取项目目录。
 #[tauri::command]
-fn cancel_scan(state: State<'_, AppState>) {
-    state.cancel.store(true, Ordering::SeqCst);
+fn scan_status(state: State<'_, AppState>) -> Option<scanner::ScanStatus> {
+    state.scan_record().clone()
+}
+
+/// 只接受本轮扫描的取消请求，上一轮迟到的命令不能中断新扫描。
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>, operation_id: String) -> bool {
+    state.request_scan_cancel(&operation_id)
 }
 
 /// 只允许启动数据库中已保存的工具与项目组合。
@@ -877,6 +896,8 @@ async fn import_config(state: State<'_, AppState>, data: Snapshot) -> Result<Sna
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
     store.backup()?;
     store.commit(data)?;
+    // 已经替换了清单，上一份配置中的来源与统计不再属于当前会话。
+    *state.scan_record() = None;
     Ok(store.data.clone())
 }
 
@@ -902,6 +923,7 @@ pub fn run() {
                 store: Mutex::new(store),
                 operation_busy: Arc::new(AtomicBool::new(false)),
                 cancel: AtomicBool::new(false),
+                scan: Mutex::default(),
             });
             // Windows 的 localStorage 属于 WebView2 配置目录。已有用户沿用原配置，
             // 避免直接拷贝可能被占用的浏览器数据库。全新安装使用新版默认路径。
@@ -958,6 +980,7 @@ pub fn run() {
             git_commit_detail,
             git_commit_diff,
             start_scan,
+            scan_status,
             cancel_scan,
             open_project,
             data_directory,

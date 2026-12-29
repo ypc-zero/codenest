@@ -255,6 +255,86 @@ fn scan_state(fixture: &Fixture, sources: Vec<Source>) -> crate::AppState {
         store: std::sync::Mutex::new(store),
         operation_busy: Default::default(),
         cancel: Default::default(),
+        scan: Default::default(),
+    }
+}
+
+/// 在同一个进程中模拟重载与迟到取消，验证事件和当前记录一致，旧任务不会取消下一轮。
+#[test]
+fn scan_session_scopes_cancellation_and_restores_progress() {
+    let fixture = Fixture::new();
+    let state = scan_state(&fixture, vec![]);
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    assert!(state.scan_record().is_none());
+    assert!(!state.request_scan_cancel(&first));
+    assert!(state.begin_scan(String::new(), "无效".into()).is_err());
+    state.begin_scan(first.clone(), "单项来源".into()).unwrap();
+    assert!(!state.request_scan_cancel(&second));
+    assert!(!state.cancel.load(Ordering::SeqCst));
+    assert!(state.request_scan_cancel(&first));
+    assert!(state.cancel.load(Ordering::SeqCst));
+    let mut progress = Progress {
+        running: true,
+        processed: 16,
+        added: 15,
+        skipped: 1,
+        ..Default::default()
+    };
+    let event = state.record_scan_progress(&progress);
+    let current = state.scan_record().clone().unwrap();
+    assert_eq!(current.operation_id, first);
+    assert_eq!(current.scope, "单项来源");
+    assert!(current.cancelling);
+    assert!(!current.progress.cancelled);
+    assert_eq!(current.progress.added, 15);
+    let serialized = serde_json::to_value(event).unwrap();
+    assert_eq!(serde_json::to_value(current).unwrap(), serialized);
+    assert_eq!(serialized["operationId"], first);
+    assert_eq!(serialized["progress"]["processed"], 16);
+    progress.running = false;
+    progress.cancelled = true;
+    let done = state.record_scan_progress(&progress);
+    assert!(!done.cancelling && done.progress.cancelled);
+    assert!(!state.request_scan_cancel(&first));
+    assert!(state.begin_scan(first.clone(), "不可复用".into()).is_err());
+    state.begin_scan(second.clone(), "全部来源".into()).unwrap();
+    assert!(!state.request_scan_cancel(&first));
+    assert!(!state.cancel.load(Ordering::SeqCst));
+    let next = state.scan_record().clone().unwrap();
+    assert_eq!(next.operation_id, second);
+    assert_eq!(next.progress.processed, 0);
+    assert!(next.progress.running && !next.cancelling);
+}
+
+/// 扫描记录只在进程内恢复，工作区快照、SQLite 和重新打开的 Store 都不含任务编号。
+#[test]
+fn scan_session_never_persists_operation_id_or_transient_scope() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    let operation = uuid::Uuid::new_v4().to_string();
+    let scope = "当前扫描专属范围";
+    state.begin_scan(operation.clone(), scope.into()).unwrap();
+    let mut progress = Progress {
+        running: true,
+        ..Default::default()
+    };
+    scan_source(&state, &rule, &mut progress, |_| {}, Path::is_dir);
+    progress.running = false;
+    state.record_scan_progress(&progress);
+    assert_eq!(scan_writes(&db), 1);
+    let loaded = Store::open(fixture.root.join("db"), None).unwrap();
+    for snapshot in [
+        saved_scan_snapshot(&db),
+        state.store.lock().unwrap().data.clone(),
+        loaded.data,
+    ] {
+        let value = serde_json::to_string(&snapshot).unwrap();
+        assert!(!value.contains(&operation));
+        assert!(!value.contains(scope));
+        assert!(snapshot.sources[0].last_scan > 0);
     }
 }
 
@@ -1140,6 +1220,7 @@ fn missing_manual_project_recovers_on_refresh() {
         store: std::sync::Mutex::new(store),
         operation_busy: Default::default(),
         cancel: Default::default(),
+        scan: Default::default(),
     };
     fs::remove_dir(&path).unwrap();
     assert!(crate::open_stored_project(&state, &id, &tool_id)

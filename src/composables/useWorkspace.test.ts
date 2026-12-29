@@ -122,17 +122,23 @@ function delayed<T>() {
   return { promise, finish, fail }
 }
 
+/** 读取最近一次真实启动命令生成的编号，避免测试为不同扫描复用常量。 */
+function latestScanId(): string {
+  const call = vi.mocked(invoke).mock.calls.filter(([name]) => name === 'start_scan').at(-1)
+  return (call?.[1] as { operationId: string }).operationId
+}
+
 /** 经真实初始化注册的监听器分发扫描事件，默认模拟一次包含不同计数的正常完成。 */
-function emitScan(update: Partial<ScanProgress> = {}) {
+function emitScan(update: Partial<ScanProgress> = {}, operationId = latestScanId()) {
   /** 全量扫描可以停在最后一个来源，不能据此推断扫描范围。 */
   const payload: ScanProgress = {
     running: false, source: '最后一个来源', processed: 16, added: 2, existing: 9,
     skipped: 4, failed: 1, cancelled: false, error: '', ...update,
   }
   /** 使用监听器收到的事件名和回调，避免绕过桌面订阅逻辑。 */
-  const [[event, receive]] = vi.mocked(listen).mock.calls
+  const [event, receive] = vi.mocked(listen).mock.calls.at(-1)!
   expect(event).toBe('scan-progress')
-  receive({ event, id: 1, payload })
+  receive({ event, id: 1, payload: { operationId, progress: payload, scope: '全部来源', cancelling: false } })
 }
 
 /** 发出终态后通过工作区的读接口等待清单队列排空。 */
@@ -151,7 +157,7 @@ describe('扫描启动、取消与清单同步', () => {
     vi.resetAllMocks()
     notice.value = lastScan.value = null
     vi.mocked(listen).mockResolvedValue(vi.fn())
-    vi.mocked(invoke).mockResolvedValueOnce(previewData()).mockResolvedValueOnce('示例数据目录')
+    vi.mocked(invoke).mockResolvedValueOnce(null).mockResolvedValueOnce(previewData()).mockResolvedValueOnce('示例数据目录')
     unlisten = await initialize()
     vi.mocked(invoke).mockClear()
   })
@@ -176,7 +182,9 @@ describe('扫描启动、取消与清单同步', () => {
     expect(scanCancelling.value).toBe(true)
     emitScan({ running: true, processed: 3 })
     await Promise.all([cancelScan(), startScan()])
-    expect(invoke).toHaveBeenCalledExactlyOnceWith('start_scan', { sourceId: 'demo-source' })
+    const operationId = latestScanId()
+    expect(operationId).toMatch(/^[\da-f-]{36}$/)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('start_scan', { sourceId: 'demo-source', operationId })
     expect(scan.value.processed).toBe(3)
     starting.finish()
     await started
@@ -186,7 +194,7 @@ describe('扫描启动、取消与清单同步', () => {
     expect(scan.value.cancelled).toBe(false)
     expect(cloneBlocked.value).toContain('扫描')
     expect(await importConfig(previewData())).toBe(false)
-    expect(vi.mocked(invoke).mock.calls).toEqual([['start_scan', { sourceId: 'demo-source' }], ['cancel_scan']])
+    expect(vi.mocked(invoke).mock.calls).toEqual([['start_scan', { sourceId: 'demo-source', operationId }], ['cancel_scan', { operationId }]])
     await finishScan({ cancelled: true })
     expect(notice.value?.text).toBe('扫描已取消，已导入项目保留')
     vi.advanceTimersByTime(5000)
@@ -211,7 +219,7 @@ describe('扫描启动、取消与清单同步', () => {
     await cancelScan()
     await startScan()
     expect(scan.value.running).toBe(true)
-    expect(invoke).not.toHaveBeenCalledWith('cancel_scan')
+    expect(invoke).not.toHaveBeenCalledWith('cancel_scan', expect.anything())
     await finishScan()
     expect(notice.value?.text).toBe('没有可刷新的项目')
   })
@@ -244,10 +252,115 @@ describe('扫描启动、取消与清单同步', () => {
     if (result === '成功') first.finish()
     else first.fail('过期启动错误')
     await previous
-    expect(invoke).not.toHaveBeenCalledWith('cancel_scan')
+    expect(invoke).not.toHaveBeenCalledWith('cancel_scan', expect.anything())
     expect(scan.value.running).toBe(true)
     expect(scanCancelling.value).toBe(false)
     expect(notice.value?.error).toBe(false)
+    await finishScan()
+  })
+
+  it('取消送达前已经完成则读取实际结果，随后收到同一终态也只同步一次', async () => {
+    await startScan()
+    const operationId = latestScanId()
+    const progress = { ...scan.value, running: false, added: 23 }
+    vi.mocked(invoke).mockResolvedValueOnce(false)
+      .mockResolvedValueOnce({ operationId, progress, scope: '全部来源', cancelling: false })
+      .mockResolvedValueOnce(previewData())
+    await cancelScan()
+    emitScan(progress)
+    await projectDraft('demo-0')
+    expect(lastScan.value).toMatchObject({ cancelled: false, added: 23 })
+    expect(notice.value?.text).toBe('扫描完成：新增 23 项')
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['start_scan', 'cancel_scan', 'scan_status', 'get_snapshot'])
+  })
+
+  it('上一轮迟到的进度与终态不能抢走本轮正在运行的状态', async () => {
+    await startScan()
+    const previous = latestScanId()
+    await finishScan()
+    await startScan()
+    expect(latestScanId()).not.toBe(previous)
+    emitScan({ running: true, processed: 1 })
+    emitScan({ running: true, processed: 999 }, previous)
+    emitScan({ cancelled: true }, previous)
+    expect(scan.value).toMatchObject({ running: true, processed: 1 })
+    expect(pending.value).toBe(0)
+    await finishScan()
+  })
+
+  it.each([true, false])('重载时恢复后台扫描，原生取消状态为 %s，不再触发启动刷新', async cancelling => {
+    unlisten()
+    const operationId = crypto.randomUUID()
+    const snapshot = previewData()
+    snapshot.settings.refreshOnStart = true
+    const progress = { ...scan.value, running: true, processed: 128 }
+    vi.mocked(invoke).mockResolvedValueOnce({ operationId, progress, scope: '重载前的来源', cancelling })
+      .mockResolvedValueOnce(snapshot).mockResolvedValueOnce('重载数据目录')
+    unlisten = await initialize()
+    expect(scan.value.processed).toBe(128)
+    expect(scanCancelling.value).toBe(cancelling)
+    expect(cloneBlocked.value).toContain('正在扫描')
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['scan_status', 'get_snapshot', 'data_directory'])
+    await cancelScan()
+    if (cancelling) expect(invoke).not.toHaveBeenCalledWith('cancel_scan', expect.anything())
+    else expect(invoke).toHaveBeenLastCalledWith('cancel_scan', { operationId })
+    const final = previewData()
+    final.projects[0].alias = '重载后已读回'
+    vi.mocked(invoke).mockResolvedValueOnce(final)
+    emitScan({ cancelled: true, processed: 130 }, operationId)
+    await projectDraft('demo-0')
+    expect(data.value).toEqual(final)
+    expect(lastScan.value).toMatchObject({ scope: '重载前的来源', cancelled: true, processed: 130 })
+  })
+
+  it('监听已注册但状态尚未返回时收到终态，旧进行中回执不会让页面卡在取消入口', async () => {
+    unlisten()
+    const operationId = crypto.randomUUID()
+    const snapshot = previewData()
+    snapshot.settings.refreshOnStart = true
+    const reading = delayed<unknown>()
+    vi.mocked(invoke).mockReturnValueOnce(reading.promise).mockResolvedValueOnce(snapshot).mockResolvedValueOnce('重载数据目录')
+    const reloading = initialize()
+    await Promise.resolve()
+    emitScan({ cancelled: true, processed: 30 }, operationId)
+    reading.finish({ operationId, progress: { ...scan.value, running: true, processed: 16 }, scope: '全部来源', cancelling: false })
+    unlisten = await reloading
+    expect(lastScan.value).toMatchObject({ cancelled: true, processed: 30 })
+    expect(vi.mocked(invoke).mock.calls.map(([name]) => name)).toEqual(['scan_status', 'get_snapshot', 'data_directory'])
+  })
+
+  it('重载读到已完成记录只恢复摘要，成功替换配置后清除旧摘要', async () => {
+    unlisten()
+    const operationId = crypto.randomUUID()
+    const snapshot = previewData()
+    snapshot.settings.refreshOnStart = true
+    const progress = { ...scan.value, running: false, processed: 100 }
+    vi.mocked(invoke).mockResolvedValueOnce({ operationId, progress, scope: '已完成来源', cancelling: false })
+      .mockResolvedValueOnce(snapshot).mockResolvedValueOnce('示例目录')
+    unlisten = await initialize()
+    expect(lastScan.value).toMatchObject({ scope: '已完成来源', processed: 100 })
+    expect(notice.value).toBeNull()
+    expect(vi.mocked(invoke).mock.calls).toHaveLength(3)
+    vi.mocked(invoke).mockRejectedValueOnce('未能备份')
+    expect(await importConfig(previewData())).toBe(false)
+    expect(lastScan.value?.scope).toBe('已完成来源')
+    vi.mocked(invoke).mockResolvedValueOnce(previewData())
+    expect(await importConfig(previewData())).toBe(true)
+    expect(lastScan.value).toBeNull()
+  })
+
+  it('首次启动按设置自动刷新，初始化异常释放已注册的监听器', async () => {
+    unlisten()
+    const releaseListener = vi.fn()
+    vi.mocked(listen).mockResolvedValueOnce(releaseListener)
+    vi.mocked(invoke).mockRejectedValueOnce('状态读取失败')
+    await expect(initialize()).rejects.toThrow('状态读取失败')
+    expect(releaseListener).toHaveBeenCalledTimes(1)
+    const snapshot = previewData()
+    snapshot.settings.refreshOnStart = true
+    vi.mocked(invoke).mockResolvedValueOnce(null).mockResolvedValueOnce(snapshot).mockResolvedValueOnce('示例目录')
+    unlisten = await initialize()
+    expect(invoke).toHaveBeenLastCalledWith('start_scan', { operationId: expect.any(String), sourceId: null })
     await finishScan()
   })
 
