@@ -183,13 +183,19 @@ impl Addition<'_> {
     /// 去掉仅本次允许新增的两项后，其他生效配置在预览、持锁复查和读回时必须完全一致。
     fn settings(
         &self,
-        location: &Location,
+        default_root: Option<&Path>,
         admin: &Path,
         source: &clone_source::Source,
         phase: Phase,
     ) -> Result<u64, String> {
-        let mut command = git_command(&location.root);
-        command.env("GIT_DIR", admin).args([
+        // Git for Windows 按 UTF-8 字节限制显式 GIT_DIR，中文路径可能提前超限。
+        // 在已核验的管理目录中使用相对路径，同时保留原命令对工作树根的默认选择。
+        let mut command = git_command(admin);
+        command.env("GIT_DIR", ".");
+        if let Some(root) = default_root {
+            command.env("GIT_WORK_TREE", root);
+        }
+        command.args([
             "config",
             "--null",
             "--includes",
@@ -299,7 +305,7 @@ impl Addition<'_> {
         if conditional
             && phase == Phase::Original
             && self
-                .settings(location, admin, source, Phase::Simulated)
+                .settings(default_root, admin, source, Phase::Simulated)
                 .map_err(|_| REWRITE)?
                 != version
         {
@@ -327,8 +333,21 @@ impl Addition<'_> {
             if !entry.is_dir() || is_link(&entry) {
                 return Err(CONFIG.into());
             }
+            // 原先从所选工作树运行，Git 仅在没有明确检出位置时才默认使用该目录。
+            // 在其他管理目录中，--show-cdup 只在当前目录就是工作树根时输出一个空行。
+            // 有独立 core.worktree 或属于裸仓时不覆盖 Git 的判断，以保留 includeIf.worktree。
+            let mut default_root = Some(location.root.as_path());
+            if admin != location.git_dir {
+                let mut locate = git_command(&admin);
+                locate
+                    .env("GIT_DIR", ".")
+                    .args(["rev-parse", "--show-cdup"]);
+                if read(locate)? != b"\n" {
+                    default_root = None;
+                }
+            }
             admin.hash(version);
-            self.settings(location, &admin, source, phase)?
+            self.settings(default_root, &admin, source, phase)?
                 .hash(version);
         }
         Ok(())

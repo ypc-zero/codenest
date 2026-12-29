@@ -428,6 +428,71 @@ fn rejects_rewrites_and_newly_activated_conditional_settings() {
     assert_eq!(git(root, &["config", "remote.origin.url"]), other);
 }
 
+/// Git for Windows 2.56.1 会拒绝 229 个 UTF-8 字节的绝对 GIT_DIR，即使它远未达到
+/// Windows 路径长度限制。普通仓库和关联工作树都要从预览走到持锁安装和读回。
+#[test]
+fn long_chinese_admin_paths_preserve_conditional_includes() {
+    let dir = tempfile::tempdir().unwrap();
+    // 每个汉字占三个 UTF-8 字节。按临时目录长度补齐，给 Windows 上的对象文件名留出空间。
+    let base = dir.path().join(".git").as_os_str().len();
+    let root = dir
+        .path()
+        .join("仓".repeat(229usize.saturating_sub(base) / 3 + 1));
+    fs::create_dir(&root).unwrap();
+    git(&root, &["init", "--template=", "-b", "main"]);
+    let admin = root.join(".git");
+    assert!(admin.as_os_str().len() >= 229);
+    fs::write(
+        admin.join("reserved.inc"),
+        "[remote \"origin\"]\n proxy = reserved\n",
+    )
+    .unwrap();
+    // 支持 worktree 条件的 Git 若把管理目录误当成工作树，就会意外启用同名配置。
+    git(
+        &root,
+        &["config", "includeIf.worktree:**/.git.path", "reserved.inc"],
+    );
+    add(&root, "origin", URL);
+
+    // 将检出目录放在同级，避免 Git 自身在 worktree add 时向子进程传递过长的路径。
+    // 关联工作树的管理目录仍在长路径下，主工作树预览必须核对仅对关联工作树生效的配置。
+    git(&root, &["commit", "--allow-empty", "-m", "公共提交"]);
+    let linked = dir.path().join("linked");
+    git(
+        &root,
+        &["worktree", "add", "-b", "other", linked.to_str().unwrap()],
+    );
+    git(
+        &root,
+        &[
+            "config",
+            "includeIf.gitdir:./worktrees/linked.path",
+            "linked.inc",
+        ],
+    );
+    let included = admin.join("linked.inc");
+    fs::write(&included, "[remote \"backup\"]\n proxy = reserved\n").unwrap();
+    let stamp = expected(&root);
+    let original = config(&root);
+    assert_eq!(preview(&root, &stamp, "backup", URL).unwrap_err(), CONFLICT);
+    let view = preview(&root, &stamp, "team", URL).unwrap();
+    fs::write(&included, "[remote \"backup\"]\n proxy = changed\n").unwrap();
+    assert_eq!(
+        apply(&root, &stamp, "team", URL, &view.token).unwrap_err(),
+        CHANGED
+    );
+    assert_eq!(config(&root), original);
+    assert!(!admin.join("config.lock").exists());
+    add(&linked, "team", URL);
+    assert_eq!(
+        git(
+            &root,
+            &["config", "--local", "--get-all", "remote.team.url"]
+        ),
+        URL
+    );
+}
+
 /// 关联工作树必须使用自己的写入令牌。添加前检查两棵树各自生效的设置，
 /// 写入位置始终是公共配置，并且不得回指共享同一仓库的任一工作树。
 #[test]
@@ -449,6 +514,27 @@ fn linked_worktree_checks_both_scopes_and_writes_only_the_shared_config() {
         &linked,
         &["config", "--worktree", "remote.Local.pushurl", "private"],
     );
+    // 显式指定关联工作树的检出位置。即使从主工作树发起预检，也不能用主目录覆盖它。
+    let checkout = git(&linked, &["rev-parse", "--show-toplevel"]);
+    git(
+        &linked,
+        &["config", "--worktree", "core.worktree", &checkout],
+    );
+    git(
+        root,
+        &[
+            "config",
+            "includeIf.worktree:**/关联树.path",
+            "checkout.inc",
+        ],
+    );
+    fs::write(
+        root.join(".git/checkout.inc"),
+        "[remote \"guarded\"]\n proxy = reserved\n",
+    )
+    .unwrap();
+    // 旧版 Git 不认识 worktree 条件，按本机 Git 在关联工作树实际启用的键核对。
+    let keys = git(&linked, &["config", "--includes", "--name-only", "--list"]);
     let primary = expected(root);
     let other = expected(&linked);
     let admin = Location::discover(&linked).unwrap().git_dir;
@@ -464,6 +550,12 @@ fn linked_worktree_checks_both_scopes_and_writes_only_the_shared_config() {
         CONFLICT
     );
     assert_eq!(preview(root, &primary, "local", URL).unwrap_err(), CONFLICT);
+    assert_eq!(
+        preview(root, &primary, "guarded", URL).err().as_deref(),
+        keys.lines()
+            .any(|key| key == "remote.guarded.proxy")
+            .then_some(CONFLICT)
+    );
     assert_eq!(
         preview(&linked, &other, "origin", root.to_str().unwrap()).unwrap_err(),
         LOCAL
