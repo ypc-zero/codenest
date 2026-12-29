@@ -1,0 +1,210 @@
+import { nextTick, ref } from 'vue'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import type { GitRepository } from '@/lib/git'
+import { cancelGitFetch, loadGitTracking, previewGitFetch, type FetchPreview, type GitTracking } from '@/lib/gitRemote'
+import { trackingSummary, useGitRemote } from './useGitRemote'
+
+/** 每个桌面调用都有独立的结果，测试不连接任何真实远端。 */
+vi.mock('@/lib/gitRemote', () => ({ loadGitTracking: vi.fn(), previewGitFetch: vi.fn(), cancelGitFetch: vi.fn() }))
+
+/** 两个远端中，当前上游指向第二个，验证不能直接选择第一个。 */
+const local: GitTracking = {
+  root: 'D:/工作树', branch: 'main', headState: 'branch', remotes: ['backup', 'origin'],
+  upstream: 'origin/main', upstreamRemote: 'origin', state: 'tracking', ahead: 2, behind: 3,
+}
+/** 初始工作树没有改动，不以存在待提交文件作为读取上游的条件。 */
+const snapshot: GitRepository = {
+  root: local.root, branch: 'main', headState: 'branch', changes: [], writeToken: '工作树版本',
+}
+/** 指向已核对远端的预览，无敏感路径和完整地址。 */
+const target: FetchPreview = {
+  root: local.root, remote: 'origin', endpoint: 'HTTPS · git.example', scope: '所有分支', token: '配置版本',
+}
+
+/** 手动决定异步命令的完成顺序，便于复现过期响应。 */
+function deferred<T>() {
+  let finish!: (value: T) => void
+  const promise = new Promise<T>(resolve => { finish = resolve })
+  return { promise, finish }
+}
+
+/** 用普通响应式引用模拟工作台的项目切换、仓库重读和版本变化。 */
+function mount(activeInitially = true) {
+  const project = ref({ id: '甲', path: local.root })
+  const active = ref(activeInitially)
+  const repository = ref<GitRepository | null>(snapshot)
+  const revision = ref(0)
+  const updating = ref(false)
+  const fetchRemote = vi.fn().mockResolvedValue(undefined)
+  const menu = useGitRemote({ project: () => project.value, active: () => active.value,
+    repository, updating, revision, fetchRemote })
+  return { project, repository, active, updating, revision, fetchRemote, menu }
+}
+
+/** 依次排空本地查询、预览和 Vue 监听，不用睡眠推断事件先后。 */
+async function settle() {
+  for (let index = 0; index < 5; index++) await nextTick()
+}
+
+describe('工作台上游与远端获取', () => {
+  beforeEach(() => {
+    vi.resetAllMocks()
+    vi.mocked(loadGitTracking).mockResolvedValue(local)
+    vi.mocked(previewGitFetch).mockImplementation(async (_, remote) => ({ ...target, remote }))
+    vi.mocked(cancelGitFetch).mockResolvedValue(true)
+  })
+
+  it.each([
+    [2, 3, '双方已分叉'], [0, 3, '落后 3'], [2, 0, '领先 2'], [0, 0, '本地记录的上游一致'],
+    [null, 1, '无法确定'], [null, null, '无法确定'],
+  ] as const)('本地独有 %s、上游独有 %s 时准确描述差异', (ahead, behind, expected) => {
+    expect(trackingSummary({ ...local, ahead, behind })).toContain(expected)
+  })
+
+  it.each([
+    ['unborn', '首次提交'], ['detached', '分离 HEAD'], ['gone', '本机找不到'], ['none', '未设置上游'], ['unknown', '无法确定'],
+  ] as const)('状态 %s 不会被当作已经同步', (state, expected) => {
+    expect(trackingSummary({ ...local, state })).toContain(expected)
+  })
+
+  it('后台不查询，前台激活和引用更新只读本地，单纯暂存不会重算提交图', async () => {
+    const { menu, active, repository, revision, fetchRemote } = mount(false)
+    expect(loadGitTracking).not.toHaveBeenCalled()
+    active.value = true
+    await settle()
+    expect(menu.label.value).toBe('↑2 ↓3')
+    repository.value = { ...snapshot, writeToken: '新索引' }
+    await settle()
+    expect(loadGitTracking).toHaveBeenCalledTimes(1)
+    revision.value++
+    await settle()
+    expect(loadGitTracking).toHaveBeenCalledTimes(2)
+    expect(previewGitFetch).not.toHaveBeenCalled()
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it('先核对当前上游远端，切换目标会作废旧预览，迟到的结果不能覆盖新选择', async () => {
+    const stale = deferred<FetchPreview>()
+    vi.mocked(previewGitFetch).mockReturnValueOnce(stale.promise)
+    const { menu, fetchRemote } = mount()
+    menu.open()
+    await settle()
+    expect(previewGitFetch).toHaveBeenCalledWith('甲', 'origin', '工作树版本')
+    await menu.confirm()
+    expect(fetchRemote).not.toHaveBeenCalled()
+    await menu.choose('backup')
+    stale.finish(target)
+    await settle()
+    expect(menu.preview.value?.remote).toBe('backup')
+    expect(menu.canConfirm.value).toBe(true)
+    menu.close()
+    await menu.confirm()
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it.each([[], ['one', 'two']] as string[][])('多个远端无上游或没有远端时不猜测获取目标 %s', async (...names) => {
+    vi.mocked(loadGitTracking).mockResolvedValue({ ...local, state: 'none', remotes: names, upstream: null, upstreamRemote: null })
+    const { menu } = mount()
+    menu.open()
+    await settle()
+    expect(menu.selected.value).toBe('')
+    expect(menu.canConfirm.value).toBe(false)
+    expect(previewGitFetch).not.toHaveBeenCalled()
+    if (!names.length) expect(menu.summary.value).toContain('未配置远端')
+  })
+
+  it('连续点击只获取一次，隐藏后可返回原任务取消，等待命令结束才恢复确认入口', async () => {
+    const task = deferred<void>()
+    const { menu, fetchRemote, active } = mount()
+    fetchRemote.mockReturnValueOnce(task.promise)
+    menu.open()
+    await settle()
+    const pending = menu.confirm()
+    await menu.confirm()
+    expect(fetchRemote).toHaveBeenCalledTimes(1)
+    const request = fetchRemote.mock.calls[0][0]
+    expect(request).toEqual({ expected: '工作树版本', token: '配置版本', remote: 'origin', operationId: expect.any(String) })
+    active.value = false
+    await settle()
+    expect(menu.opened.value).toBe(false)
+    active.value = true
+    menu.open()
+    await Promise.all([menu.cancel(), menu.cancel()])
+    expect(cancelGitFetch).toHaveBeenCalledExactlyOnceWith('甲', request.operationId)
+    expect(menu.cancelling.value).toBe(true)
+    expect(menu.fetching.value).toBe(true)
+    task.finish()
+    await pending
+    await settle()
+    expect(menu.fetching.value).toBe(false)
+    expect(menu.opened.value).toBe(false)
+    expect(loadGitTracking).toHaveBeenCalledTimes(2)
+  })
+
+  it('失败后必须手动重做预检，绝不自动再次获取', async () => {
+    const { menu, fetchRemote } = mount()
+    fetchRemote.mockRejectedValueOnce('网络不可用')
+    menu.open()
+    await settle()
+    await menu.confirm()
+    await settle()
+    expect(menu.problem.value).toBe('网络不可用')
+    expect(menu.canConfirm.value).toBe(false)
+    expect(previewGitFetch).toHaveBeenCalledTimes(1)
+    menu.retry()
+    await settle()
+    expect(menu.canConfirm.value).toBe(true)
+    expect(previewGitFetch).toHaveBeenCalledTimes(2)
+    expect(fetchRemote).toHaveBeenCalledTimes(1)
+  })
+
+  it('当前仓库发生变化时，拒绝旧工作树及旧版本的确认', async () => {
+    const { menu, fetchRemote, repository } = mount()
+    menu.open()
+    await settle()
+    expect(menu.canConfirm.value).toBe(true)
+    repository.value = { ...snapshot, writeToken: '新版本' }
+    await menu.confirm()
+    expect(fetchRemote).not.toHaveBeenCalled()
+    await settle()
+    expect(menu.preview.value?.expected).toBe('新版本')
+    repository.value = null
+    await settle()
+    expect(menu.opened.value).toBe(false)
+    expect(menu.tracking.value).toBeNull()
+  })
+
+  it('工作树标识不符和预览指向错误远端时均不能获取', async () => {
+    vi.mocked(loadGitTracking).mockResolvedValueOnce({ ...local, root: '其他目录' })
+    const { menu, fetchRemote } = mount()
+    menu.open()
+    await settle()
+    expect(menu.error.value).toContain('检出状态')
+    vi.mocked(previewGitFetch).mockResolvedValueOnce({ ...target, remote: '错误' })
+    menu.retry()
+    await settle()
+    expect(menu.problem.value).toContain('已变化')
+    await menu.confirm()
+    expect(fetchRemote).not.toHaveBeenCalled()
+  })
+
+  it('修正项目路径时只取消旧任务，迟到的结果不改变新项目', async () => {
+    const task = deferred<void>()
+    const { menu, fetchRemote, project, repository } = mount()
+    fetchRemote.mockReturnValueOnce(task.promise)
+    menu.open()
+    await settle()
+    const pending = menu.confirm()
+    vi.mocked(loadGitTracking).mockResolvedValue({ ...local, root: '新根', ahead: 4 })
+    project.value = { id: '乙', path: '新根' }
+    repository.value = { ...snapshot, root: '新根' }
+    await settle()
+    expect(cancelGitFetch).toHaveBeenCalledExactlyOnceWith('甲', fetchRemote.mock.calls[0][0].operationId)
+    task.finish()
+    await pending
+    await settle()
+    expect(menu.tracking.value?.root).toBe('新根')
+    expect(menu.label.value).toBe('↑4 ↓3')
+    expect(menu.opened.value).toBe(false)
+  })
+})
