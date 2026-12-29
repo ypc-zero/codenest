@@ -293,23 +293,38 @@ pub(super) fn apply(
         plan.verify_branch().map_err(|_| INTERRUPTED)?;
         Ok(!diagnostic.is_empty())
     });
-    let reached = super::at_target(plan)?;
-    if let Err(reason) = checked_out {
-        if reached {
-            // 外部操作或 Git 在回应前已推进了分支。不能擅自覆盖现在的索引，也不能再次执行钩子。
-            return Ok(Some("分支已到达目标，但无法确认快进过程完整。请核对工作区和暂存区，不要直接提交或重复快进。".into()));
+    let reached = super::at_target(plan);
+    let warning = match checked_out {
+        Ok(warning)
+            if matches!(reached, Ok(true)) && same_index(git_command(root), &plan.pair.head) =>
+        {
+            warning
         }
-        if !same_index(git_command(root), &plan.pair.head) {
-            return Err(
-                "分支未快进，但暂存区已变化。请核对工作区和暂存内容，不要直接提交或重试。".into(),
-            );
+        Ok(_) => {
+            // committed 钩子执行时引用已经解锁。旧索引尚未安装，不能在 HEAD 已变化时继续覆盖。
+            return Err(format!(
+                "快进已更新引用，但分支、HEAD 或原索引随后发生变化。请先核对工作区和分支，不要直接提交或重试。已保留恢复索引：{}",
+                edit.preserve().display()
+            ));
         }
-        return Err(reason);
-    }
-    if !reached {
-        return Err(INTERRUPTED.into());
-    }
-    let warning = checked_out?;
+        Err(reason) => {
+            if reached? {
+                // 外部操作或 Git 在回应前已推进了分支。不能擅自覆盖现在的索引，也不能再次执行钩子。
+                let mut warning = "分支已到达目标，但无法确认快进过程完整。请核对工作区和暂存区，不要直接提交或重复快进。".to_string();
+                if same_index(edit.command(root, &[]), &plan.pair.target) {
+                    warning.push_str(&format!("已保留恢复索引：{}", edit.preserve().display()));
+                }
+                return Ok(Some(warning));
+            }
+            if !same_index(git_command(root), &plan.pair.head) {
+                return Err(
+                    "分支未快进，但暂存区已变化。请核对工作区和暂存内容，不要直接提交或重试。"
+                        .into(),
+                );
+            }
+            return Err(reason);
+        }
+    };
     let installed = edit.install(Some("分支已快进"));
     // 真正的 post-merge 只运行一次，运行时能看到新分支及真实索引。钩子需要正常使用自己的索引锁。
     drop(edit);

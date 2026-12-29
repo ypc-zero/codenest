@@ -514,6 +514,48 @@ fn post_merge_branch_change_is_reported_without_rollback() {
     );
 }
 
+/// 引用更新完成、真实索引尚未安装时若外部已切换 HEAD，保留与目标树一致的索引供用户核对。
+#[test]
+fn keeps_recovery_index_if_committed_hook_redirects_head() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["branch", "sibling"]);
+    let (expected, view) = inspect(root);
+    let before = fs::read(root.join(".git/index")).unwrap();
+    install_hook(
+        root,
+        "reference-transaction",
+        r#"cat >/dev/null
+if test "$1" = committed; then
+  git -c core.hooksPath=.git/no-hooks symbolic-ref HEAD refs/heads/sibling
+fi"#,
+    );
+    let reason = advance::apply(root, &expected, &view.token.unwrap()).unwrap_err();
+    assert_eq!(
+        fixture.git(&["rev-parse", "main"]).trim(),
+        view.comparison.target
+    );
+    assert_eq!(
+        fixture.git(&["symbolic-ref", "HEAD"]).trim(),
+        "refs/heads/sibling"
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), before);
+    assert_eq!(head(&fixture), view.comparison.head);
+    assert!(
+        reason.contains("恢复索引") && reason.contains("不要直接提交"),
+        "{reason}"
+    );
+    let path = reason.split_once("恢复索引：").unwrap().1;
+    assert!(Path::new(path).is_file());
+    let output = git_command(root)
+        .env("GIT_INDEX_FILE", path)
+        .args(["show", ":tracked"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"incoming\n");
+}
+
 /// 后置钩子报错时按真实落点给出警告，不回显钩子内容。
 #[test]
 fn post_merge_diagnostics_report_real_success_without_leaking_output() {

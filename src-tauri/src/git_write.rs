@@ -208,14 +208,19 @@ impl<'a> IndexEdit<'a> {
         cmd
     }
 
+    /// 用户确认的目标已检出，真实分支的最终状态却无法复核。保留这份索引，不向新的分支安装。
+    pub(super) fn preserve(&mut self) -> &Path {
+        self.preserve_draft = true;
+        &self.draft
+    }
+
     /// 同文件系统内原子替换索引。分支已经移动时必须保留恢复副本，并说明已完成的操作。
     pub(super) fn install(&mut self, completed: Option<&str>) -> Result<(), String> {
         fs::rename(&self.draft, &self.index).map_err(|e| {
             if let Some(action) = completed {
-                self.preserve_draft = true;
                 format!(
                     "{action}，但暂存区安装失败：{e}。请刷新历史核对后再操作，已保留恢复索引：{}",
-                    self.draft.display()
+                    self.preserve().display()
                 )
             } else {
                 format!("暂存区保存失败，原暂存区已保留：{e}")
