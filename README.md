@@ -4,9 +4,11 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ## 下载与使用
 
-**[下载 CodeNest 0.1.1（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.1/SHA256.txt) · [版本与验收记录](docs/releases/0.1.1.md) · [所有版本](https://github.com/ypc-zero/codenest/releases) · [从源码构建](docs/开发与构建.md)
+**[下载 CodeNest 0.1.2（Windows x64）](https://github.com/ypc-zero/codenest/releases/download/v0.1.2/CodeNest.exe)** · [SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/v0.1.2/SHA256.txt) · [版本与验收记录](docs/releases/0.1.2.md) · [所有版本](https://github.com/ypc-zero/codenest/releases) · [从源码构建](docs/开发与构建.md)
 
-运行需要 Microsoft Edge WebView2 Runtime。CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛选，按 `Ctrl+K` 搜索项目或输入 `>` 运行命令，按 `Ctrl+,` 打开设置。
+独立程序未签名，运行需要 Microsoft Edge WebView2 Runtime。更新前建议在“设置 → 通用与外观”导出配置，退出旧版后再运行新程序。下载后可用 PowerShell 执行 `Get-FileHash -Algorithm SHA256 -LiteralPath .\CodeNest.exe`，将结果与清单核对。
+
+CodeNest 使用[浮岛双栏 v5](docs/UI设计说明.md)，可在列表上方筛选，按 `Ctrl+K` 搜索项目或输入 `>` 运行命令，按 `Ctrl+,` 打开设置。
 
 **从 Fast Project 升级**时先退出旧版。CodeNest 在新库没有已保存配置时，自动读取并校验旧版项目、分组、来源和工具设置。迁移完成后两个版本分别保存更改。旧数据库和备份仍在 `%LOCALAPPDATA%\local.fast-project.desktop`。已有用户的外观和 Git 面板宽度仍使用该目录中的 WebView2 数据，请保留旧目录。
 
@@ -16,7 +18,13 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ### 试用 Git 工作台
 
-安装 Git for Windows 后，在 CodeNest 中点击项目行的 **Git** 按钮可以查看当前分支和改动文件。在“已暂存”或“未暂存”下点开同一文件，可以分别查看两次比较的结果。未跟踪的文本文件可直接预览。从编辑器或终端返回、重新选中仓库标签时，工作台自动核对当前状态。也可以点击“刷新”手动重读。
+安装 Git for Windows 并确认终端能运行 `git`，再点击项目行的 **Git** 按钮。
+
+**从普通目录建仓。** 核对目标路径和初始分支，按需选择 Node.js、Python、Rust 或 Java 的 `.gitignore` 模板。可先预览规则，再确认初始化。默认不生成忽略文件，已有文件或链接会保留。若项目位于已有仓库内，工作台直接打开所属工作树。初始化后请自行选择要暂存的文件，尤其要检查本地配置与凭据。
+
+**查看改动。** 在“已暂存”或“未暂存”下点开同一文件，可以分别查看两次比较的结果。未跟踪的文本文件可直接预览。标签显示最近读取的分支和改动文件数，同一路径只计一次，黄点表示有提交草稿。从编辑器或终端返回、重新选中仓库标签时，工作台自动核对当前状态。也可以点击“刷新”手动重读。
+
+**核对提交身份。** 在顶栏点击“配置提交身份”，查看姓名、邮箱和各自的来源。保存仅修改当前仓库的配置，关联工作树共享该配置，全局设置保持不变。如果存在工作树或角色专属配置，请按提示核对实际作者和提交者。保存后仍需手动提交。
 
 **创建或切换本地分支。** 点击仓库顶栏的分支名，选择已有分支，或点“新建分支”从当前提交创建。确认前核对工作树路径和改动概况。即使从子目录打开，切换也作用于整棵工作树。其他工作树占用的分支会显示路径。尚未产生首次提交、存在未解决的冲突或正在合并、变基时，请先处理对应状态。
 
@@ -24,7 +32,7 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 **创建本地提交。** 在“改动”页点击文件旁的“暂存”，把这个文件当前的完整版本加入暂存区。点击“取消暂存”会保留磁盘上的修改。如果同一文件已出现在两个分组，而你想提交先前暂存的版本，直接核对“已暂存”分组、填写说明并提交即可。成功后可在“历史”中查看新提交。
 
-提交沿用本机 Git 的配置、钩子和签名设置。工作台会清除从启动终端继承的 `GIT_*` 环境变量，包括临时指定的作者和提交者身份。需要为某个仓库指定身份时，可在该项目的终端用 `git config --local user.name "你的名字"` 和 `git config --local user.email "你的邮箱"` 设置，再回到工作台使用保留的草稿提交。
+提交沿用本机 Git 的钩子和签名设置。工作台会清除从启动终端继承的 `GIT_*` 环境变量，并为本次提交使用已核对的作者和提交者。若暂存区或署名配置在提交前被外部工具修改，工作台会保留草稿，等你重新核对后再提交。
 
 点击 **历史** 查看分支和合并线。“历史范围”可选择当前检出、全部分支或指定分支，筛选不会切换工作树。“显示远端跟踪分支”读取上次获取后保存在本机的引用。选中一次合并，在右侧切换“比较父提交”，再点文件即可看到这次合并相对该父提交引入了哪些改动。
 
@@ -37,7 +45,7 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 
 ## 历史版本
 
-上一版 [CodeNest 0.1.0 及 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 可从正式发布页下载。切换版本前建议导出配置并退出正在运行的实例。
+此前的 [CodeNest 0.1.1](https://github.com/ypc-zero/codenest/releases/tag/v0.1.1) 和 [CodeNest 0.1.0](https://github.com/ypc-zero/codenest/releases/tag/v0.1.0) 均提供独立程序和对应的 SHA-256 清单。切换版本前建议导出配置并退出正在运行的实例。
 
 以下两个 Fast Project 版本共用旧版项目清单，可按文件名核对[历史版本的 SHA-256 清单](https://github.com/ypc-zero/codenest/releases/download/fast-project-archive/SHA256.txt)。
 
@@ -50,7 +58,8 @@ CodeNest（原 Fast Project）是 Windows 上的本地项目与 Git 工作台。
 |---|---|
 | 下一轮先做什么、如何分工和验收 | [下一轮需求清单与执行计划](docs/下一轮需求与执行计划.md) |
 | 从源码启动、运行测试或构建 Windows 程序 | [开发与构建](docs/开发与构建.md) |
-| 查看当前修复版的 10 项修复、复测结果及验证范围 | [功能逻辑审核与修复记录（2026-12-10）](docs/功能逻辑审核-2026-12-10.md) |
+| 复现初始化、首次提交与分支场景，查看千目录扫描对照 | [Git 工作台样本与验收](docs/Git工作台样本与验收.md) |
+| 查看 0.1.0 修复版的 10 项修复、复测结果及验证范围 | [功能逻辑审核与修复记录（2026-12-10）](docs/功能逻辑审核-2026-12-10.md) |
 | 执行发布验收，查看还需实机验证的场景 | [测试与验收计划](docs/测试计划.md) |
 | 查阅项目、扫描、分组与工具的业务规则 | [需求规格说明书](docs/需求规格说明书.md) |
 | 查看主要页面的布局、交互和四张概念图 | [UI 设计说明](docs/UI设计说明.md) |
