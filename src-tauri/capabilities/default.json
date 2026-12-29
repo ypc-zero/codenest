@@ -3,5 +3,9 @@
   "identifier": "main-window",
   "description": "主窗口仅获得原生文件对话框与基础窗口权限，不暴露通用 shell 或文件系统接口。",
   "windows": ["main"],
-  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
+  "permissions": [
+    "core:default", "dialog:allow-open", "dialog:allow-save",
+    "core:window:allow-start-dragging", "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize", "core:window:allow-close"
+  ]
 }
