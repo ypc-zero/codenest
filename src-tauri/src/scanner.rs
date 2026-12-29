@@ -50,6 +50,14 @@ pub struct Progress {
     pub error: String,
 }
 
+impl Progress {
+    /// 记录一次实际失败。各来源共用累计计数，来源自己的诊断只取本轮新增错误。
+    fn fail(&mut self, error: String) {
+        self.failed += 1;
+        self.error = error;
+    }
+}
+
 /// Windows 的隐藏和重解析点属性分别用于过滤与防止目录联接循环。
 fn attributes(metadata: &fs::Metadata) -> (bool, bool) {
     #[cfg(windows)]
@@ -229,22 +237,74 @@ pub(crate) fn scan_entries(
     )
 }
 
-/// 向工作台转发扫描进度，仅在遍历正常结束后复查本来源的项目目录。
-fn scan_source(app: &AppHandle, source: &Source, progress: &mut Progress) -> Result<(), String> {
-    let state = app.state::<AppState>();
-    scan_entries(&state, source, progress, |progress| {
-        let _ = app.emit("scan-progress", progress);
-    })?;
-    if !progress.cancelled {
-        refresh_availability(&state, |p| p.source_ids.contains(&source.id))?;
+/// 处理一个来源的遍历、复查和状态保存。进度发送与目录探测均在数据锁外执行。
+/// 即使遍历因写盘失败中断，也应尝试保存诊断，方便下次扫描定位故障。
+pub(crate) fn scan_source(
+    state: &AppState,
+    source: &Source,
+    progress: &mut Progress,
+    report: impl FnMut(&Progress),
+    is_dir: impl Fn(&Path) -> bool,
+) {
+    let previous_failures = progress.failed;
+    let result = scan_entries(state, source, progress, report).and_then(|()| {
+        if progress.cancelled || state.cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        refresh_availability(state, |p| p.source_ids.contains(&source.id), is_dir)
+    });
+    if let Err(error) = result {
+        progress.fail(error);
     }
-    Ok(())
+    if let Err(error) = finish_source(state, source, progress, previous_failures) {
+        progress.fail(error);
+    }
 }
 
-/// 在锁外探测目录，只向当前仍指向同一路径的记录写回差异，保留并发编辑和路径修正。
+/// 只有完整成功才推进最近完成时间。失败保留旧时间并记录本来源的错误；
+/// 取消（包括复查期间取消）保留原时间和诊断，不额外提交快照。
+fn finish_source(
+    state: &AppState,
+    source: &Source,
+    progress: &mut Progress,
+    previous_failures: usize,
+) -> Result<(), String> {
+    progress.cancelled |= state.cancel.load(Ordering::Relaxed);
+    if progress.cancelled {
+        return Ok(());
+    }
+    let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
+    let index = store
+        .data
+        .sources
+        .iter()
+        .position(|s| s.id == source.id)
+        .ok_or("来源不存在")?;
+    let failed = progress.failed > previous_failures;
+    if failed && store.data.sources[index].error == progress.error {
+        return Ok(());
+    }
+    let mut next = store.data.clone();
+    let current = &mut next.sources[index];
+    if failed {
+        current.error.clone_from(&progress.error);
+    } else {
+        current.last_scan = now();
+        current.error.clear();
+    }
+    // 等待其他编辑释放数据锁、复制大快照期间也可能收到取消，提交前再确认一次。
+    if state.cancel.load(Ordering::Relaxed) {
+        progress.cancelled = true;
+        return Ok(());
+    }
+    store.commit(next)
+}
+
+/// 在锁外逐项探测目录，只向当前仍指向同一路径的记录写回差异，保留并发编辑和路径修正。
 pub(crate) fn refresh_availability(
     state: &AppState,
     include: impl Fn(&Project) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
 ) -> Result<(), String> {
     let paths: Vec<_> = state
         .store
@@ -253,32 +313,35 @@ pub(crate) fn refresh_availability(
         .data
         .projects
         .iter()
+        .take_while(|_| !state.cancel.load(Ordering::Relaxed))
         .filter(|p| include(p))
-        .map(|p| (p.id.clone(), p.path.clone()))
+        .map(|p| (p.id.clone(), p.path.clone(), p.available))
         .collect();
     let mut results = HashMap::new();
-    for (id, path) in paths {
+    for (id, path, previous) in paths {
         if state.cancel.load(Ordering::Relaxed) {
             break;
         }
-        let available = Path::new(&path).is_dir();
-        results.insert(id, (path, available));
+        let available = is_dir(Path::new(&path));
+        // 没有变化时不覆盖探测期间其他操作写入的状态，也不为全量重扫复制快照。
+        if available != previous {
+            results.insert(id, (path, available));
+        }
     }
     if results.is_empty() {
         return Ok(());
     }
     let mut store = state.store.lock().map_err(|_| "数据锁异常")?;
-    let mut next = store.data.clone();
-    let mut changed = false;
-    for project in &mut next.projects {
+    let mut next = None;
+    for (index, project) in store.data.projects.iter().enumerate() {
         if let Some((path, available)) = results.get(&project.id) {
             if &project.path == path && project.available != *available {
-                project.available = *available;
-                changed = true;
+                let snapshot = next.get_or_insert_with(|| store.data.clone());
+                snapshot.projects[index].available = *available;
             }
         }
     }
-    if changed {
+    if let Some(next) = next {
         store.commit(next)?;
     }
     Ok(())
@@ -301,11 +364,12 @@ pub(crate) fn run(
     if refresh_all {
         progress.source = "项目目录状态".into();
         let _ = app.emit("scan-progress", &progress);
-        if let Err(error) = refresh_availability(&state, |p| {
-            !p.source_ids.iter().any(|id| enabled_ids.contains(id))
-        }) {
-            progress.failed += 1;
-            progress.error = error;
+        if let Err(error) = refresh_availability(
+            &state,
+            |p| !p.source_ids.iter().any(|id| enabled_ids.contains(id)),
+            Path::is_dir,
+        ) {
+            progress.fail(error);
         }
     }
     for source in sources {
@@ -315,32 +379,15 @@ pub(crate) fn run(
         }
         progress.source = source.name.clone();
         let _ = app.emit("scan-progress", &progress);
-        let previous_failures = progress.failed;
-        let result = scan_source(&app, &source, &mut progress);
-        let source_error = result.as_ref().err().cloned().unwrap_or_else(|| {
-            if progress.failed > previous_failures {
-                progress.error.clone()
-            } else {
-                String::new()
-            }
-        });
-        if let Err(error) = result {
-            progress.failed += 1;
-            progress.error = error;
-        }
-        if let Ok(mut store) = state.store.lock() {
-            let mut next = store.data.clone();
-            if let Some(s) = next.sources.iter_mut().find(|s| s.id == source.id) {
-                if !progress.cancelled {
-                    s.last_scan = now();
-                }
-                s.error = source_error;
-            }
-            if let Err(error) = store.commit(next) {
-                progress.failed += 1;
-                progress.error = error;
-            }
-        }
+        scan_source(
+            &state,
+            &source,
+            &mut progress,
+            |event| {
+                let _ = app.emit("scan-progress", event);
+            },
+            Path::is_dir,
+        );
     }
     progress.running = false;
     progress.cancelled |= state.cancel.load(Ordering::Relaxed);

@@ -1,12 +1,12 @@
 use crate::{
     launcher,
     model::*,
-    scanner::{scan_entries, walk_source, BatchCounts, Progress, SCAN_BATCH_SIZE},
+    scanner::{scan_entries, scan_source, walk_source, BatchCounts, Progress, SCAN_BATCH_SIZE},
     store::{self, Action, Store},
 };
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
@@ -276,6 +276,18 @@ fn scan_writes(db: &rusqlite::Connection) -> usize {
         .unwrap()
 }
 
+/// 从独立连接读取提交后的原始快照，避免 Store::open 重新探测目录而掩盖可用性写入错误。
+fn saved_scan_snapshot(db: &rusqlite::Connection) -> Snapshot {
+    let json: String = db
+        .query_row(
+            "SELECT payload FROM application_state WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    serde_json::from_str(&json).unwrap()
+}
+
 /// 在来源收尾前统计真实快照写入，区分批量合并、可用性复查和来源状态保存。
 #[test]
 fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
@@ -311,17 +323,8 @@ fn scan_entries_writes_only_new_recovered_or_newly_linked_projects() {
     assert_eq!(scan(&outer), (0, 2));
     assert_eq!(writes(), before + 1);
     // 先单独确认恢复已落盘，防止补关联时顺带恢复可用性而误报通过。
-    // 直接读取快照，避免 Store::open 根据目录是否存在重算可用性。
     let saved_project = || {
-        let json: String = db
-            .query_row(
-                "SELECT payload FROM application_state WHERE id=1",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        let saved: Snapshot = serde_json::from_str(&json).unwrap();
-        saved
+        saved_scan_snapshot(&db)
             .projects
             .into_iter()
             .find(|p| p.path == shared)
@@ -357,8 +360,12 @@ fn scan_directory_benchmark() {
             let start = Instant::now();
             scan_entries(&state, &rule, &mut progress, |_| {}).unwrap();
             let walk = start.elapsed();
-            crate::scanner::refresh_availability(&state, |p| p.source_ids.contains(&rule.id))
-                .unwrap();
+            crate::scanner::refresh_availability(
+                &state,
+                |p| p.source_ids.contains(&rule.id),
+                Path::is_dir,
+            )
+            .unwrap();
             let elapsed = start.elapsed();
             let writes = scan_writes(&db) - before;
             eprintln!(
@@ -373,11 +380,163 @@ fn scan_directory_benchmark() {
     }
 }
 
+/// 第一个目录探测期间发出取消，第二个目录不得再访问，已提交的尾批和来源旧诊断都应保留。
+#[test]
+fn scan_cancel_during_refresh_preserves_source_status() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    rule.error = "保留上次诊断".into();
+    fixture.directory("来源/甲");
+    fixture.directory("来源/乙");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    let probes = AtomicUsize::new(0);
+    let mut progress = Progress::default();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |_| {},
+        |path| {
+            assert!(state.store.try_lock().is_ok(), "目录探测应在锁外进行");
+            probes.fetch_add(1, Ordering::Relaxed);
+            state.cancel.store(true, Ordering::Relaxed);
+            path.is_dir()
+        },
+    );
+    assert_eq!(probes.load(Ordering::Relaxed), 1);
+    assert!(progress.cancelled);
+    assert_eq!((progress.added, progress.failed), (2, 0));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), 2);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, rule.error);
+    assert_eq!(scan_writes(&db), 1);
+}
+
+/// 离线来源只更新诊断，保留既有项目可用性。恢复后即使累计进度已有错误，也能正常完成。
+#[test]
+fn scan_failure_preserves_completion_time_and_success_clears_error() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    let project = fixture.directory("来源/项目");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+    let db = count_scan_writes(&fixture);
+    fs::remove_dir(&project).unwrap();
+    fs::remove_dir(&rule.path).unwrap();
+
+    let mut progress = Progress::default();
+    scan_source(&state, &rule, &mut progress, |_| {}, Path::is_dir);
+    assert_eq!(progress.failed, 1);
+    assert!(progress.error.contains("来源不可用"));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, progress.error);
+    assert!(saved.projects[0].available);
+
+    fixture.directory("来源/项目");
+    scan_source(&state, &rule, &mut progress, |_| {}, Path::is_dir);
+    assert_eq!((progress.failed, progress.existing), (1, 1));
+    let saved = saved_scan_snapshot(&db);
+    assert!(saved.sources[0].last_scan > rule.last_scan);
+    assert!(saved.sources[0].error.is_empty());
+    assert_eq!(scan_writes(&db), 2);
+}
+
+/// 复查期间修复路径时，旧路径的失效结果不能覆盖当前记录，也不能引起一次无效提交。
+#[test]
+fn scan_refresh_respects_concurrent_path_repair() {
+    let fixture = Fixture::new();
+    let rule = source(fixture.directory("来源"));
+    let old = fixture.directory("来源/旧目录");
+    let repaired = fixture.directory("修复目录");
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    scan_entries(&state, &rule, &mut Progress::default(), |_| {}).unwrap();
+    let db = count_scan_writes(&fixture);
+    fs::remove_dir(&old).unwrap();
+    crate::scanner::refresh_availability(
+        &state,
+        |_| true,
+        |path| {
+            let mut store = state.store.try_lock().unwrap();
+            let id = store.data.projects[0].id.clone();
+            store
+                .commit_action(Action::RepairProject {
+                    id,
+                    path: repaired.clone(),
+                })
+                .unwrap();
+            path.is_dir()
+        },
+    )
+    .unwrap();
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects[0].path, repaired);
+    assert!(saved.projects[0].available);
+    assert_eq!(scan_writes(&db), 1);
+}
+
+/// 首批成功后让尾批事务回滚，来源诊断单独落盘，重扫只补未提交的目录。
+#[test]
+fn scan_failed_tail_reports_only_committed_projects_and_can_resume() {
+    let fixture = Fixture::new();
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    let total = SCAN_BATCH_SIZE + 1;
+    for i in 0..total {
+        fixture.directory(&format!("来源/项目{i}"));
+    }
+    let state = scan_state(&fixture, vec![rule.clone()]);
+    let db = count_scan_writes(&fixture);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER fail_tail BEFORE UPDATE ON application_state
+         WHEN json_array_length(NEW.payload, '$.projects') > {SCAN_BATCH_SIZE} BEGIN
+             SELECT RAISE(ABORT, '尾批写入失败');
+         END;"
+    ))
+    .unwrap();
+    let mut progress = Progress::default();
+    let mut reports = Vec::new();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |event| reports.push(event.added),
+        Path::is_dir,
+    );
+    assert_eq!(reports, [SCAN_BATCH_SIZE]);
+    assert_eq!((progress.added, progress.failed), (SCAN_BATCH_SIZE, 1));
+    assert!(progress.error.contains("尾批写入失败"));
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), SCAN_BATCH_SIZE);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, progress.error);
+    assert_eq!(scan_writes(&db), 2);
+
+    db.execute_batch("DROP TRIGGER fail_tail").unwrap();
+    let mut resumed = Progress::default();
+    scan_source(&state, &rule, &mut resumed, |_| {}, Path::is_dir);
+    assert_eq!(
+        (resumed.added, resumed.existing, resumed.failed),
+        (1, SCAN_BATCH_SIZE, 0)
+    );
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.projects.len(), total);
+    assert!(saved.sources[0].last_scan > rule.last_scan);
+    assert!(saved.sources[0].error.is_empty());
+    assert_eq!(scan_writes(&db), 4);
+}
+
 /// 真实分批导入时，取消须保留已报告的批次。继续扫描时保留期间的用户编辑并导入尾批。
 #[test]
 fn scan_batches_resume_after_cancel_and_preserve_edits() {
     let fixture = Fixture::new();
-    let rule = source(fixture.directory("来源"));
+    let mut rule = source(fixture.directory("来源"));
+    rule.last_scan = 123;
+    rule.error = "保留旧诊断".into();
     let total = SCAN_BATCH_SIZE * 2 + 3;
     for i in 0..total {
         fixture.directory(&format!("来源/项目{i}"));
@@ -392,14 +551,22 @@ fn scan_batches_resume_after_cancel_and_preserve_edits() {
     )
     .unwrap();
     let mut progress = Progress::default();
-    scan_entries(&state, &rule, &mut progress, |event| {
-        let store = state.store.try_lock().expect("报告进度时不应占用写锁");
-        assert_eq!(event.added, store.data.projects.len());
-        state.cancel.store(true, Ordering::Relaxed);
-    })
-    .unwrap();
+    scan_source(
+        &state,
+        &rule,
+        &mut progress,
+        |event| {
+            let store = state.store.try_lock().expect("报告进度时不应占用写锁");
+            assert_eq!(event.added, store.data.projects.len());
+            state.cancel.store(true, Ordering::Relaxed);
+        },
+        |_| panic!("取消后不应复查目录"),
+    );
     assert!(progress.cancelled);
     assert_eq!(progress.added, SCAN_BATCH_SIZE);
+    let saved = saved_scan_snapshot(&db);
+    assert_eq!(saved.sources[0].last_scan, rule.last_scan);
+    assert_eq!(saved.sources[0].error, rule.error);
     {
         let mut store = state.store.lock().unwrap();
         let mut next = store.data.clone();
@@ -772,7 +939,8 @@ fn missing_manual_project_recovers_on_refresh() {
         .contains("目录不可用"));
     assert!(!state.store.lock().unwrap().data.projects[0].available);
     fixture.directory("manual");
-    crate::scanner::refresh_availability(&state, |p| p.source_ids.is_empty()).unwrap();
+    crate::scanner::refresh_availability(&state, |p| p.source_ids.is_empty(), Path::is_dir)
+        .unwrap();
     let store = state.store.lock().unwrap();
     let project = &store.data.projects[0];
     assert!(project.available);
