@@ -11,6 +11,8 @@ use std::{
     thread,
 };
 
+#[path = "git_advance_guard.rs"]
+pub mod advance_guard;
 #[path = "git_branches.rs"]
 pub mod branches;
 #[path = "git_fetch.rs"]
