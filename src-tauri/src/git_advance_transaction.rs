@@ -168,8 +168,14 @@ fn checkout_command(
     let hooks = scratch.join("empty-hooks");
     fs::create_dir(&hooks).map_err(|_| SCRATCH_ERROR)?;
     let mut command = edit.command(root, &[]);
+    // Git for Windows 按 UTF-8 字节限制显式 GIT_DIR，中文路径未达 Windows 长度上限也会被拒绝。
+    // 仅让检出子进程从独立 HEAD 所在目录启动，避免假设关联工作树的 .git 是目录。
+    // 公共目录、真实工作树和索引副本仍使用已核对的绝对路径，不随启动目录变化。
+    #[cfg(windows)]
+    command.current_dir(scratch).env("GIT_DIR", ".");
+    #[cfg(not(windows))]
+    command.env("GIT_DIR", scratch);
     command
-        .env("GIT_DIR", scratch)
         .env("GIT_COMMON_DIR", common)
         .env("GIT_WORK_TREE", root)
         .env("GIT_LFS_SKIP_SMUDGE", "1")
