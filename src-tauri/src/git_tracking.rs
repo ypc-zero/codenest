@@ -81,6 +81,27 @@ pub(super) fn line(root: &Path, args: &[&str]) -> Result<Option<String>, String>
     Ok(Some(text.to_owned()))
 }
 
+/// 查询两个固定提交的唯一最佳共同祖先。多行结果、无关联历史和本地对象不足均返回空值，
+/// 让分叉比较保留逐提交入口，并让冲突检查只显示能够核实的索引阶段。
+pub(super) fn unique_merge_base(root: &Path, head: &str, target: &str) -> Option<String> {
+    validate_oid(head).ok()?;
+    validate_oid(target).ok()?;
+    let base = line(
+        root,
+        &[
+            "-c",
+            "core.warnAmbiguousRefs=false",
+            "merge-base",
+            "--all",
+            head,
+            target,
+        ],
+    )
+    .ok()??;
+    validate_oid(&base).ok()?;
+    (base.len() == head.len() && base.len() == target.len()).then_some(base)
+}
+
 /// 排除非引用名称，尤其是 URL、SSH 地址、绝对路径、选项和控制字符。
 /// 保留合法的点号、中文与层级分隔符，远端本身也可以包含斜线。
 pub(super) fn displayable(name: &str) -> bool {

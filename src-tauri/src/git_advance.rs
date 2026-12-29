@@ -219,20 +219,7 @@ fn comparison_base(
     if behind == 0 {
         return Some(target.to_owned());
     }
-    let base = tracking::line(
-        root,
-        &[
-            "-c",
-            "core.warnAmbiguousRefs=false",
-            "merge-base",
-            "--all",
-            head,
-            target,
-        ],
-    )
-    .ok()??;
-    validate_oid(&base).ok()?;
-    Some(base)
+    tracking::unique_merge_base(root, head, target)
 }
 
 /// 同一次比较的原生状态。只有预览成功、用户确认、写入锁内复查也成功后才使用其中的目标。

@@ -178,6 +178,46 @@ fn stale_or_unlisted_conflicts_are_rejected() {
     assert!(conflict::detail(root, "同时新增", &refreshed.write_token).is_ok());
 }
 
+/// 工作区可能在不改索引的情况下变大、切换编码或与一侧完全相同。
+/// 外部差异工具、内容过滤器和文本转换器都不应参与只读检查。
+#[test]
+fn changing_working_copy_does_not_hide_stages_or_run_external_filters() {
+    let repo = diverged();
+    merge_conflict(&repo);
+    let root = &repo.0;
+    let file = root.join(CONTENT);
+    let token = repository(root).unwrap().write_token;
+    let read = || {
+        let item = conflict::detail(root, CONTENT, &token).unwrap();
+        assert_eq!(item.stages[1].preview.content, "main 版本\n");
+        assert_eq!(item.stages[2].preview.content, "other 版本\n");
+        item.working
+    };
+    fs::write(&file, vec![b'x'; PREVIEW_LIMIT + 1]).unwrap();
+    assert_eq!(read().kind, "large");
+    fs::write(&file, b"changed\0binary").unwrap();
+    assert_eq!(read().kind, "binary");
+    fs::write(&file, "main 版本\n").unwrap();
+    assert_eq!(read().kind, "notice");
+    fs::write(&file, "未完成编辑\n").unwrap();
+    for key in [
+        "diff.sentinel.command",
+        "diff.sentinel.textconv",
+        "filter.sentinel.clean",
+    ] {
+        repo.git(&["config", key, "echo ran > unexpected-program"]);
+    }
+    fs::write(
+        root.join(".gitattributes"),
+        "*.txt filter=sentinel diff=sentinel\n",
+    )
+    .unwrap();
+    let before = snapshot(root);
+    let _ = read();
+    assert!(!root.join("unexpected-program").exists());
+    assert_eq!(before, snapshot(root));
+}
+
 /// 关联工作树必须使用自己的合并头。多头、其他操作标记或没有标记时只返回可证实的阶段。
 #[test]
 fn linked_tree_and_ambiguous_merge_heads_keep_actual_index_stages() {
@@ -295,7 +335,7 @@ fn independent_blob_limits_binary_attributes_and_non_file_modes() {
 fn original_path_cannot_forge_an_unmerged_record() {
     let oid = "a".repeat(40);
     let fake = format!("u UU N... 100644 100644 100644 100644 {oid} {oid} {oid} 伪造");
-    let raw = format!("# branch.head main\0# branch.oid {oid}\02 R. N... 100644 100644 100644 {oid} {oid} R100 新名\0{fake}\0");
+    let raw = format!("# branch.head main\0# branch.oid {oid}\x002 R. N... 100644 100644 100644 {oid} {oid} R100 新名\0{fake}\0");
     let result = parse_status_with(Path::new("."), raw.as_bytes(), |_, _| {
         panic!("误认重命名前的路径")
     });

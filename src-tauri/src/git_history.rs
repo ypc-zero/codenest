@@ -366,7 +366,7 @@ pub(super) fn comparison_files(
 
 /// 遍历整棵树的变更，保持 Git 的全局重命名配对。按 NUL 拆分记录，路径中的空格和换行均按原样保留。
 /// 两种输出仅首字段不同。需要对象对时首字段还含两端模式、完整对象标识和相似度，供选中后原样传回 Git。
-fn visit_changes(
+pub(super) fn visit_changes(
     root: &Path,
     base: Option<&str>,
     target: &str,

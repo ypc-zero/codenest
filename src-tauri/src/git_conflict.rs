@@ -210,12 +210,13 @@ fn working_diff(
             "工作区中没有此文件，索引仍有未解决记录。",
         ));
     }
-    if !matches!(mode, "100644" | "100755") || ordinary_file(&tree.root, path)?.is_none() {
+    let file = ordinary_file(&tree.root, path)?;
+    let Some(file) = file.filter(|_| matches!(mode, "100644" | "100755")) else {
         return Ok(GitDiff::new(
             "notice",
             "工作区路径不是普通文件，不读取内容。",
         ));
-    }
+    };
     let sides: Vec<_> = stages.iter().filter(|item| item.stage != 1).collect();
     if sides.len() != 2 {
         return Ok(GitDiff::new(
@@ -229,7 +230,10 @@ fn working_diff(
             "二进制或非 UTF-8 内容不显示组合差异。",
         ));
     }
-    if sides.iter().any(|side| side.preview.kind == "large") {
+    // 外部编辑器可能刚刚生成大文件。即便索引版本很小，也先检查工作区大小再交给 Git。
+    if sides.iter().any(|side| side.preview.kind == "large")
+        || fs::symlink_metadata(file).map_err(|_| STALE)?.len() > PREVIEW_LIMIT as u64
+    {
         return Ok(GitDiff::large());
     }
     if sides.iter().any(|side| side.preview.kind != "text") {
@@ -301,30 +305,25 @@ fn related_renames(
     other: &str,
 ) -> Result<Vec<ConflictRename>, String> {
     history::incoming::validate_commits(root, &[head, other])?;
-    let base = tracking::line(
-        root,
-        &[
-            "-c",
-            "core.warnAmbiguousRefs=false",
-            "merge-base",
-            "--all",
-            head,
-            other,
-        ],
-    )?
-    .ok_or(NO_HISTORY)?;
-    validate_oid(&base)?;
+    let base = tracking::unique_merge_base(root, head, other).ok_or(NO_HISTORY)?;
     let mut pairs = Vec::new();
+    // 大范围分叉可能包含大量普通变更。沿用历史模块的 NUL 解析器，只为改名分配路径。
     for (stage, target) in [(2, head), (3, other)] {
-        for change in history::comparison_files(root, Some(&base), target)? {
-            if change.status == 'R' {
-                pairs.push(ConflictRename {
-                    stage,
-                    from: change.original_path.ok_or(NO_HISTORY)?,
-                    to: change.path,
-                });
-            }
-        }
+        history::visit_changes(
+            root,
+            Some(&base),
+            target,
+            false,
+            |_, status, to, original| {
+                if let ('R', Some(from)) = (status, original) {
+                    pairs.push(ConflictRename {
+                        stage,
+                        from: from.to_owned(),
+                        to: to.to_owned(),
+                    });
+                }
+            },
+        )?;
     }
     let sources: Vec<_> = pairs
         .iter()
