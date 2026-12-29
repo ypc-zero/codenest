@@ -162,6 +162,22 @@ describe('本地分支列表和确认', () => {
     expect(menu.newName.value).toBe('')
   })
 
+  it('输入阶段拒绝桌面版保留名、完整引用、对象标识和 Windows 大小写重名', async () => {
+    const { menu, write } = setup()
+    await menu.load()
+    menu.choose('create')
+    for (const name of ['@', '(detached)', 'Head', 'ORIG_HEAD', 'fetch_head', 'AUTO_MERGE', 'rebase_head',
+      'refs/heads/qa', 'REFS/tags/v1', 'f'.repeat(40), 'A'.repeat(64), 'Main', 'FEAT/中文', '　中文']) {
+      menu.newName.value = name
+      expect(menu.invalidName.value, name).not.toBe('')
+      expect(menu.canConfirm.value, name).toBe(false)
+      menu.confirm()
+    }
+    expect(write).not.toHaveBeenCalled()
+    menu.newName.value = 'feat/HEAD'
+    expect(menu.canConfirm.value).toBe(true)
+  })
+
   it.each(['未首次提交', '冲突', '操作进行中'])('%s 时保留本地分支列表和禁止操作的具体原因', async scenario => {
     const { menu, props, write } = setup()
     const snapshot = branches()

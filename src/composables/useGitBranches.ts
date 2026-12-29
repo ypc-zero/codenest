@@ -11,17 +11,28 @@ export interface BranchMenuProps {
   /** 用户明确确认后交给工作台执行，返回是否接受或完成此次写入。 */ switchBranch: (request: BranchRequest) => Promise<boolean>
 }
 
+/** Git 的特殊引用会在操作期间出现或消失。与桌面端 RESERVED_REFS 保持一致，避免同名时误解用户意图。 */
+const reservedRefs = new Set([
+  'HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'MERGE_HEAD', 'REBASE_HEAD', 'REVERT_HEAD', 'CHERRY_PICK_HEAD',
+  'BISECT_HEAD', 'AUTO_MERGE',
+])
+
 /** 即时指出常见的 Git 引用名错误。保留原文，最终合法性和磁盘冲突仍由桌面端核验。 */
 function nameError(name: string, branches: LocalBranch[]) {
   if (!name) return '请输入新分支名称。'
-  if (name === 'HEAD') return 'HEAD 是保留名称，请换一个分支名。'
+  if (name.trim() !== name) return '请移除分支名首尾的空白字符。'
+  if (reservedRefs.has(name.toUpperCase()) || name === '@' || name === '(detached)') return '这是 Git 保留名称，请换一个分支名。'
+  if (/^refs\//i.test(name)) return '请输入本地分支短名，例如 feature/menu。'
+  if (/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(name)) return '分支名与完整的 Git 对象标识难以区分，请换一个名称。'
   if (name.startsWith('-')) return '分支名不能以短横线开头。'
   if (/[\x00-\x20\x7f~^:?*\[\\]/.test(name)) return '分支名不能包含空格、控制字符或 ~ ^ : ? * [ \\。'
   if (name.includes('..') || name.includes('@{') || name.endsWith('.')) return '分支名不能包含 .. 或 @{，也不能以点结尾。'
   if (name.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock'))) {
     return '用斜杠分隔的名称段不能为空、以点开头或以 .lock 结尾。'
   }
-  if (branches.some(branch => branch.name === name)) return '该本地分支已存在，请返回列表选择或换一个名称。'
+  // Windows 版与桌面端一起拒绝仅大小写不同的同名分支。实际交给 Git 的名称不做转换。
+  const folded = name.toLowerCase()
+  if (branches.some(branch => branch.name.toLowerCase() === folded)) return '该本地分支已存在，请返回列表选择或换一个名称。'
   if (branches.some(branch => branch.name.startsWith(name + '/') || name.startsWith(branch.name + '/'))) {
     return '该名称与已有本地分支的路径冲突，请换一个名称。'
   }
