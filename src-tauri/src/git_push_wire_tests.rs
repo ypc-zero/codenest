@@ -6,7 +6,7 @@ use crate::git::{
 };
 
 /// 即使同时创建多个工作树样本，各场景也只有自己的一个可写裸仓。
-fn fixture() -> (Fixture, Fixture, String, String) {
+pub(super) fn fixture() -> (Fixture, Fixture, String, String) {
     let local = writable_fixture();
     let bare = Fixture::new();
     bare.git(&["init", "--bare", "--template=", "-b", "main"]);

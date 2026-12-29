@@ -174,7 +174,7 @@ async fn git_advance_preview(
     .await
 }
 
-/// 查询预览中仅上游可达的提交页。翻页不会访问远端或移动分支。
+/// 查询本次预览目标侧独有的提交页。翻页不会访问远端或移动分支。
 #[tauri::command]
 async fn git_incoming_page(
     state: State<'_, AppState>,
@@ -189,7 +189,7 @@ async fn git_incoming_page(
     .await
 }
 
-/// 比较预览基点与上游提交的文件树，不叠加用户工作区或暂存区的改动。
+/// 比较预览基点与目标提交的文件树，不叠加用户工作区或暂存区的改动。
 #[tauri::command]
 async fn git_incoming_files(
     state: State<'_, AppState>,
@@ -226,6 +226,41 @@ async fn git_fast_forward(
         git::advance::apply(&dir, &expected, &token)
     })
     .await
+}
+
+/// 仅使用本地历史和已有的上游，返回推送范围、脱敏目标及是否允许写入。
+#[tauri::command]
+async fn git_push_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::push::PushPreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::push::preview(&dir, &expected)
+    })
+    .await
+}
+
+/// 只有确认后才连接已核对的单一远端。服务端成功而跟踪状态有变时返回提示。
+#[tauri::command]
+async fn git_push_current(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    token: String,
+    operation_id: String,
+) -> Result<Option<String>, String> {
+    let job = git::push::Job::register(&project_id, &operation_id)?;
+    run_project_git(&state, &project_id, move |dir| {
+        job.push(&dir, &expected, &token)
+    })
+    .await
+}
+
+/// 申请取消指定推送。连接断开不能证明服务端没有收到更新。
+#[tauri::command]
+fn git_cancel_push(project_id: String, operation_id: String) -> Result<bool, String> {
+    git::push::cancel(&project_id, &operation_id)
 }
 
 /// 在本机检查已保存项目的远端配置，传给前端的说明不含地址、用户和认证信息。
@@ -691,6 +726,9 @@ pub fn run() {
             git_incoming_files,
             git_incoming_diff,
             git_fast_forward,
+            git_push_preview,
+            git_push_current,
+            git_cancel_push,
             git_fetch_preview,
             git_fetch_remote,
             git_cancel_fetch,

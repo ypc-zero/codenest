@@ -10,6 +10,8 @@ mod fetch_tests;
 mod local_branch_tests;
 #[path = "git_write_tests.rs"]
 mod local_write_tests;
+#[path = "git_push_tests.rs"]
+mod push_tests;
 #[path = "git_push_wire_tests.rs"]
 mod push_wire_tests;
 
