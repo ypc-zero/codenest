@@ -1,0 +1,654 @@
+//! 离线添加一个全新的 Git 远端。只向工作树共享的 config 追加地址和获取规则，
+//! 不运行传输命令、不创建跟踪引用，也不替已有分支补全上游。
+
+use super::{
+    clone_source, clone_stage,
+    config::{quote, ConfigFile, ConfigLock, Location, LOCKED},
+    git_command, is_link, run, tracking,
+    write::{checked_snapshot, WriteGuard},
+    METADATA_LIMIT,
+};
+use serde::Serialize;
+use std::{
+    collections::BTreeSet,
+    fs,
+    hash::{BuildHasher, Hash, Hasher, RandomState},
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::LazyLock,
+};
+
+/// 版本只在当前应用进程有效，地址、配置来源和内容都不以可跨进程比对的摘要暴露。
+static VERSIONS: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+/// 只开放可直接用于配置节名、引用路径和命令参数的单级名称。
+const NAME: &str =
+    "请输入单级远端名称，使用中文、英文字母或数字开头，可包含短横线和下划线，请避开保留名。";
+/// 地址检查不向调用方透传用户名、路径、凭据或解析器诊断。
+const ADDRESS: &str = "请使用不含凭据的 HTTP、HTTPS、SSH 地址或其他本机仓库的绝对路径。";
+/// 已有配置会改变实际连接目标，不能让预览和将来的获取、推送指向不同仓库。
+const REWRITE: &str = "Git 配置会重写此地址或启用其他配置，请核对后改用最终地址。";
+/// 残缺配置、跟踪引用和远端组同样占用名称，不能只看可用远端列表。
+const CONFLICT: &str = "名称与已有远端、远端组、跟踪引用或分支设置冲突，请核对配置或更换名称。";
+/// 原工作树、提交、索引、引用或配置发生变化时，必须重新确认。
+const CHANGED: &str = "工作树、引用或 Git 配置已变化，请刷新后重新预览添加远端。";
+/// Git 读取失败时的固定提示，不输出配置值、目录或子进程错误。
+const CONFIG: &str = "无法安全核对 Git 仓库和远端配置，请检查后重试。";
+/// 只有原子替换成功、重新核对失败时才返回此警告，不能误导用户重复提交。
+const WARNING: &str = "远端配置已写入，但无法确认实际生效结果，请刷新并核对配置，勿重复添加。";
+
+/// 发送给工作台的全部确认信息。真实地址仅由调用方在确认时再次提供。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preview {
+    /// 当前工作树的真实根目录，项目可以是其下的某个子目录。
+    pub root: String,
+    /// 已排除名称、配置和跟踪引用冲突的单级远端名。
+    pub remote: String,
+    /// 由克隆来源解析器生成的协议和主机摘要，本机目录完全隐藏。
+    pub endpoint: String,
+    /// 仅把远端分支映射到该名称下的同名跟踪引用。
+    pub fetch_spec: String,
+    /// 绑定原始输入、工作树、仓库配置和引用的进程内确认版本。
+    pub token: String,
+}
+
+/// 单次调用借用的表单输入，不实现调试输出或序列化，也不随确认快照留存。
+struct Addition<'a> {
+    /// 工作台当前选择的项目，用于每次复查原来的仓库归属。
+    project: &'a Path,
+    /// 由工作台状态查询生成的写入版本，兼容未诞生分支和分离 HEAD。
+    expected: &'a str,
+    /// 用户确认的远端短名，不做裁剪、大小写转换或自动改名。
+    remote: &'a str,
+    /// 用户提供的原始地址，仅供本机复核和写入公共配置。
+    address: &'a str,
+}
+
+/// 只在配置事务中保留原文件及其版本，和写入后仍应保持不变的其余状态。
+struct Snapshot {
+    /// 用于原子安装时逐字比对的旧配置和文件身份。
+    config: ConfigFile,
+    /// 排除本次新增两项后的生效配置、引用和工作树版本，供读回时核对。
+    context: u64,
+    /// 只含脱敏信息的工作台预览。
+    view: Preview,
+}
+
+/// Git 的条件包含可按远端地址触发。模拟时仅给只读配置进程提供临时地址，
+/// 安装后则要求新增的两条记录都来自本机仓库配置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// 尚未创建远端，任何同名记录都应当拒绝。
+    Original,
+    /// 只为检测地址触发的条件包含，允许一条临时命令级地址。
+    Simulated,
+    /// 文件已经安装，必须精确读回一条本地地址和一条本地获取规则。
+    Saved,
+}
+
+/// 沿用克隆目录对 Windows 设备名的检查。只放行确定的汉字和 ASCII 范围，
+/// 排除点号占位、路径层级、全角变体、不可见字符、选项和 Git 特殊引用。
+fn validate_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 255 {
+        return Err(NAME.into());
+    }
+    let upper = name.to_ascii_uppercase();
+    if clone_source::validate_folder(name).is_err()
+        || name.starts_with(['-', '_'])
+        || contains_credential(name)
+        || !name.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}')
+        })
+        || matches!(
+            upper.as_str(),
+            "HEAD"
+                | "REFS"
+                | "HEADS"
+                | "TAGS"
+                | "REMOTES"
+                | "PUSHDEFAULT"
+                | "DEFAULT"
+                | "AUTO_MERGE"
+                | "MERGE_AUTOSTASH"
+        )
+        || upper.ends_with("_HEAD")
+    {
+        return Err(NAME.into());
+    }
+    Ok(())
+}
+
+/// 克隆解析器已检查授权部分和转义语法。额外检查误贴在远端名或网络路径中的
+/// 常见令牌前缀及明文凭据字段，只为检查解码一次，保存时仍使用原始地址。
+fn contains_credential(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    let mut decoded = String::new();
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let mut digit = || bytes.next().and_then(|c| char::from(c).to_digit(16));
+            let (Some(high), Some(low)) = (digit(), digit()) else {
+                return true;
+            };
+            (high * 16 + low) as u8
+        } else {
+            byte
+        };
+        decoded.push(char::from(byte.to_ascii_lowercase()));
+    }
+    [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "glpat-",
+        "gldt-",
+        "glrt-",
+        "sk-proj-",
+        "xoxb-",
+        "xoxp-",
+        "token=",
+        "password=",
+        "passwd=",
+        "secret=",
+        "apikey=",
+        "api_key=",
+        "api-key=",
+        "bearer ",
+    ]
+    .iter()
+    .any(|marker| decoded.contains(marker))
+}
+
+/// 名称大小写不同或已有多级远端占用同一首段时，后续跟踪引用会共用目录。
+fn overlaps(name: &str, remote: &str) -> bool {
+    name.split(['/', '\\'])
+        .next()
+        .is_some_and(|first| first.eq_ignore_ascii_case(remote))
+}
+
+/// 正向获取规则可能占用整个父引用，或通过星号把其他远端写进新命名空间。
+/// 仅在固定前缀足以区分目标时放行通配映射，避免误把 team-2 当成 team。
+fn occupies(destination: &str, namespace: &str) -> bool {
+    let mut destination = destination.to_ascii_lowercase();
+    // 获取目标也可简写为 remotes/名称/分支，比较前统一成完整引用名。
+    if destination.starts_with("remotes/") {
+        destination.insert_str(0, "refs/");
+    }
+    if let Some((prefix, _)) = destination.split_once('*') {
+        return prefix.starts_with(namespace) || namespace.starts_with(prefix);
+    }
+    let path = format!("{destination}/");
+    path.starts_with(namespace) || namespace.starts_with(&path)
+}
+
+/// 目录不存在才表示没有残余记录，链接、权限错误和其他异常都不能当成空目录。
+fn children(directory: &Path) -> Result<Vec<PathBuf>, String> {
+    match fs::symlink_metadata(directory) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(metadata) if metadata.is_dir() && !is_link(&metadata) => {}
+        _ => return Err(CONFIG.into()),
+    }
+    let mut paths = fs::read_dir(directory)
+        .map_err(|_| CONFIG)?
+        .map(|entry| entry.map(|item| item.path()))
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| CONFIG)?;
+    paths.sort();
+    Ok(paths)
+}
+
+/// Git 解析配置的输出可能含凭据。只交给本模块在内存中核对，错误分支不使用原始诊断。
+fn read(command: Command) -> Result<Vec<u8>, String> {
+    let result = run(command, METADATA_LIMIT).map_err(|_| CONFIG)?;
+    if !result.status.success() || !result.stderr.is_empty() || result.stdout.len() > METADATA_LIMIT
+    {
+        return Err(CONFIG.into());
+    }
+    Ok(result.stdout)
+}
+
+impl Addition<'_> {
+    /// 目标总是所选远端下的全部同名分支，不接受来自界面的自定义引用或规则。
+    fn fetch_spec(&self) -> String {
+        format!("+refs/heads/*:refs/remotes/{}/*", self.remote)
+    }
+
+    /// 使用 Git 的包含、条件包含和工作树作用域解析，保留配置来源、顺序、重复项和嵌入换行。
+    /// 去掉仅本次允许新增的两项后，其他生效配置在预览、持锁复查和读回时必须完全一致。
+    fn settings(
+        &self,
+        location: &Location,
+        admin: &Path,
+        source: &clone_source::Source,
+        phase: Phase,
+    ) -> Result<u64, String> {
+        let mut command = git_command(&location.root);
+        command.env("GIT_DIR", admin).args([
+            "config",
+            "--null",
+            "--includes",
+            "--show-scope",
+            "--show-origin",
+            "--list",
+        ]);
+        let rule = self.fetch_spec();
+        if phase == Phase::Simulated {
+            // 临时参数只传给这个离线子进程，不写文件，也不把地址放在命令行上。
+            command
+                .env("GIT_CONFIG_COUNT", "2")
+                .env("GIT_CONFIG_KEY_0", format!("remote.{}.url", self.remote))
+                .env("GIT_CONFIG_VALUE_0", self.address)
+                .env("GIT_CONFIG_KEY_1", format!("remote.{}.fetch", self.remote))
+                .env("GIT_CONFIG_VALUE_1", &rule);
+        }
+        let bytes = read(command)?;
+        let mut fields = bytes.strip_suffix(&[0]).ok_or(CONFIG)?.split(|b| *b == 0);
+        let mut version = VERSIONS.build_hasher();
+        let namespace = format!("refs/remotes/{}/", self.remote.to_ascii_lowercase());
+        let local = source
+            .local
+            .as_ref()
+            .map(|_| source.address.replace('\\', "/"));
+        let mut declared = BTreeSet::new();
+        let mut merges = BTreeSet::new();
+        let (mut url, mut fetch, mut conditional) = (false, false, false);
+        while let Some(scope) = fields.next() {
+            let origin = fields.next().ok_or(CONFIG)?;
+            let item = fields.next().ok_or(CONFIG)?;
+            let row = std::str::from_utf8(item).map_err(|_| CONFIG)?;
+            let (key, value) = row.split_once('\n').unwrap_or((row, ""));
+            if let Some(rest) = key.strip_prefix("remote.") {
+                if let Some((name, field)) = rest.rsplit_once('.') {
+                    if overlaps(name, self.remote) {
+                        let allowed = match phase {
+                            Phase::Original => false,
+                            Phase::Simulated => scope == b"command",
+                            Phase::Saved => scope == b"local",
+                        };
+                        if !allowed || name != self.remote {
+                            return Err(CONFLICT.into());
+                        }
+                        match field {
+                            "url" if !url && value == self.address => url = true,
+                            "fetch" if !fetch && value == rule => fetch = true,
+                            _ => return Err(CONFLICT.into()),
+                        }
+                        continue;
+                    }
+                    if field == "fetch"
+                        && value
+                            .split_once(':')
+                            .is_some_and(|(_, to)| !to.is_empty() && occupies(to, &namespace))
+                    {
+                        return Err(CONFLICT.into());
+                    }
+                } else if rest == "pushdefault" && overlaps(value, self.remote) {
+                    return Err(CONFLICT.into());
+                }
+            } else if let Some(group) = key.strip_prefix("remotes.") {
+                if overlaps(group, self.remote)
+                    || value
+                        .split_whitespace()
+                        .any(|name| overlaps(name, self.remote))
+                {
+                    return Err(CONFLICT.into());
+                }
+            } else if let Some((branch, field)) =
+                key.strip_prefix("branch.").and_then(|s| s.rsplit_once('.'))
+            {
+                if matches!(field, "remote" | "pushremote") && overlaps(value, self.remote) {
+                    return Err(CONFLICT.into());
+                }
+                if field == "remote" {
+                    // 后一条空定义不能借用更早的非空值，避免放过残缺的分支绑定。
+                    if value.is_empty() {
+                        declared.remove(branch);
+                    } else {
+                        declared.insert(branch);
+                    }
+                } else if field == "merge" {
+                    if occupies(value, &namespace) {
+                        return Err(CONFLICT.into());
+                    }
+                    merges.insert(branch);
+                }
+            } else if key == "extensions.partialclone" && overlaps(value, self.remote) {
+                return Err(CONFLICT.into());
+            } else if key.starts_with("url.")
+                && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
+                && (self.address.starts_with(value)
+                    || source.address.starts_with(value)
+                    || local.as_ref().is_some_and(|path| path.starts_with(value)))
+            {
+                return Err(REWRITE.into());
+            }
+            conditional |= key.starts_with("includeif.hasconfig:remote.*.url:");
+            (scope, origin, item).hash(&mut version);
+        }
+        // 仅有 merge 的旧分支会回退到默认远端。无论分支是否已删除，都不能借新映射补全它。
+        if !merges.is_subset(&declared) || (phase != Phase::Original && !(url && fetch)) {
+            return Err(CONFLICT.into());
+        }
+        let version = version.finish();
+        if conditional
+            && phase == Phase::Original
+            && self
+                .settings(location, admin, source, Phase::Simulated)
+                .map_err(|_| REWRITE)?
+                != version
+        {
+            return Err(REWRITE.into());
+        }
+        Ok(version)
+    }
+
+    /// 关联工作树可有各自的配置或条件包含。只在公共 Git 管理目录内枚举其专属目录，
+    /// 逐个核对生效设置，避免新增公共远端遮盖另一棵工作树中已有的同名远端。
+    fn check_settings(
+        &self,
+        location: &Location,
+        source: &clone_source::Source,
+        phase: Phase,
+        version: &mut impl Hasher,
+    ) -> Result<(), String> {
+        let mut admins = children(&location.common.join("worktrees"))?;
+        admins.push(location.common.clone());
+        if !admins.contains(&location.git_dir) {
+            return Err(CHANGED.into());
+        }
+        for admin in admins {
+            let entry = fs::symlink_metadata(&admin).map_err(|_| CONFIG)?;
+            if !entry.is_dir() || is_link(&entry) {
+                return Err(CONFIG.into());
+            }
+            admin.hash(version);
+            self.settings(location, &admin, source, phase)?
+                .hash(version);
+        }
+        Ok(())
+    }
+
+    /// 同时处理已打包的引用、符号别名及旧式远端文件。悬空的远端 HEAD 不会出现在
+    /// for-each-ref 中，因此还要检查磁盘上的首层目录项，不跟随链接或读取旧地址。
+    fn check_refs(&self, location: &Location, version: &mut impl Hasher) -> Result<(), String> {
+        for directory in ["refs/remotes", "remotes", "branches"] {
+            for path in children(&location.common.join(directory))? {
+                let name = path.file_name().and_then(|s| s.to_str()).ok_or(CONFIG)?;
+                if name.eq_ignore_ascii_case(self.remote)
+                    || name
+                        .strip_suffix(".lock")
+                        .is_some_and(|n| n.eq_ignore_ascii_case(self.remote))
+                {
+                    return Err(CONFLICT.into());
+                }
+            }
+        }
+        let refs = tracking::query(
+            &location.root,
+            &[
+                "for-each-ref",
+                "--sort=refname",
+                "--format=%(refname)%00%(objectname)%00%(symref)%00%(upstream)",
+            ],
+        )
+        .map_err(|_| CONFIG)?
+        .ok_or(CONFIG)?;
+        let namespace = format!("refs/remotes/{}/", self.remote.to_ascii_lowercase());
+        for row in std::str::from_utf8(&refs).map_err(|_| CONFIG)?.lines() {
+            let mut fields = row.split('\0');
+            let name = fields.next().ok_or(CONFIG)?;
+            let alias = fields.nth(1).ok_or(CONFIG)?;
+            let upstream = fields.next().ok_or(CONFIG)?;
+            if [name, alias, upstream]
+                .iter()
+                .any(|s| !s.is_empty() && occupies(s, &namespace))
+            {
+                return Err(CONFLICT.into());
+            }
+        }
+        refs.hash(version);
+        Ok(())
+    }
+
+    /// 本机目录身份也绑定在确认版本中。只查询当前仓库登记的各工作树，不在来源执行 Git。
+    /// Windows 上使用相同的斜杠和大小写比较，拒绝回指任一工作树或公共管理目录。
+    fn check_local(
+        &self,
+        location: &Location,
+        local: &Path,
+        version: &mut impl Hasher,
+    ) -> Result<(), String> {
+        clone_stage::identity(local)
+            .map_err(|_| ADDRESS)?
+            .hash(version);
+        let key = |path: &Path| {
+            if cfg!(windows) {
+                PathBuf::from(path.to_string_lossy().replace('/', "\\").to_lowercase())
+            } else {
+                path.to_owned()
+            }
+        };
+        let local = key(local);
+        let worktrees = tracking::query(&location.root, &["worktree", "list", "--porcelain", "-z"])
+            .map_err(|_| CONFIG)?
+            .ok_or(CONFIG)?;
+        if local == key(&location.root)
+            || local.starts_with(key(&location.common))
+            || std::str::from_utf8(&worktrees)
+                .map_err(|_| CONFIG)?
+                .split('\0')
+                .filter_map(|entry| entry.strip_prefix("worktree "))
+                .any(|root| local == key(Path::new(root)))
+        {
+            return Err(ADDRESS.into());
+        }
+        worktrees.hash(version);
+        Ok(())
+    }
+
+    /// 每次从原项目重新定位，拒绝工作树入口被换成链接或回退到父仓库的情况。
+    fn locate(&self) -> Result<Location, String> {
+        let location = Location::discover(self.project).map_err(|_| CHANGED)?;
+        if is_link(&fs::symlink_metadata(location.root.join(".git")).map_err(|_| CHANGED)?) {
+            return Err(CHANGED.into());
+        }
+        Ok(location)
+    }
+
+    /// 按公共目录取得应用级互斥，并尊重其他 Git 客户端已有的锁，包括悬空链接。
+    fn begin(&self) -> Result<(Location, WriteGuard), String> {
+        validate_name(self.remote)?;
+        let location = self.locate()?;
+        let guard = WriteGuard::repository(&location.common)
+            .map_err(|_| "此仓库正在执行其他 Git 写入或无法锁定，请稍后刷新再试。")?;
+        match fs::symlink_metadata(location.common.join("config.lock")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((location, guard)),
+            _ => Err(LOCKED.into()),
+        }
+    }
+
+    /// 两次提交前检查和安装后检查共用相同的状态范围。地址按原始字节参与版本，
+    /// 因此即使是同主机的另一条路径、或指向同一目录的不同写法，也必须再次预览。
+    fn context(&self, location: &Location, phase: Phase) -> Result<(u64, String), String> {
+        if self.address.len() > super::PREVIEW_LIMIT {
+            return Err(ADDRESS.into());
+        }
+        let source = clone_source::parse(self.address).map_err(|_| ADDRESS)?;
+        let mut version = VERSIONS.build_hasher();
+        (
+            self.project,
+            self.expected,
+            self.remote,
+            self.address,
+            location,
+        )
+            .hash(&mut version);
+        if let Some(local) = &source.local {
+            self.check_local(location, local, &mut version)?;
+        } else if contains_credential(self.address) {
+            return Err(ADDRESS.into());
+        }
+        self.check_settings(location, &source, phase, &mut version)?;
+        self.check_refs(location, &mut version)?;
+        let tree = checked_snapshot(self.project, self.expected).map_err(|_| CHANGED)?;
+        if Path::new(&tree.root) != location.root {
+            return Err(CHANGED.into());
+        }
+        Ok((version.finish(), source.endpoint))
+    }
+
+    /// 公共配置原文、文件身份和权限也参与确认，即便只是注释或同内容文件被替换都要刷新。
+    fn snapshot(&self, location: &Location) -> Result<Snapshot, String> {
+        let mut version = VERSIONS.build_hasher();
+        let config = location.config(&mut version)?;
+        config.writable()?;
+        let (context, endpoint) = self.context(location, Phase::Original)?;
+        context.hash(&mut version);
+        let view = Preview {
+            root: location.root.display().to_string(),
+            remote: self.remote.to_owned(),
+            endpoint,
+            fetch_spec: self.fetch_spec(),
+            token: format!("add-remote-{:016x}", version.finish()),
+        };
+        Ok(Snapshot {
+            config,
+            context,
+            view,
+        })
+    }
+
+    /// 先解析锁内的原件，再按字面值追加。核对所有直接定义，防止原文件末尾的
+    /// 续行吞掉新节，或引号、反斜线和注释符被 Git 解析成用户没有确认的内容。
+    fn prepare(
+        &self,
+        location: &Location,
+        snapshot: &Snapshot,
+    ) -> Result<(ConfigLock, Vec<u8>), String> {
+        let lock = ConfigLock::create(location, &snapshot.config)?;
+        let direct = || {
+            lock.verify_owner()?;
+            let mut command = git_command(&location.root);
+            command.args(["config", "--file"]).arg(&lock.path).args([
+                "--no-includes",
+                "--null",
+                "--list",
+            ]);
+            read(command)
+        };
+        let mut expected = direct()?;
+        let rule = &snapshot.view.fetch_spec;
+        let section = format!(
+            "[remote \"{}\"]\n\turl = \"{}\"\n\tfetch = \"{}\"\n",
+            quote(self.remote),
+            quote(self.address),
+            quote(rule)
+        );
+        let draft = lock.append(snapshot.config.bytes.clone(), &section)?;
+        let pair = format!(
+            "remote.{}.url\n{}\0remote.{}.fetch\n{rule}\0",
+            self.remote, self.address, self.remote
+        );
+        expected.extend_from_slice(pair.as_bytes());
+        if direct()? != expected {
+            return Err(CONFIG.into());
+        }
+        Ok((lock, draft))
+    }
+
+    /// 在仍持有公共配置锁时从原项目复查。最后的文件身份、权限及草稿字节由原子事务核对。
+    fn install(
+        &self,
+        location: &Location,
+        snapshot: &Snapshot,
+        lock: ConfigLock,
+        draft: &[u8],
+    ) -> Result<(), String> {
+        if self.locate()? != *location || self.snapshot(location)?.view.token != snapshot.view.token
+        {
+            return Err(CHANGED.into());
+        }
+        lock.install(&snapshot.config, draft)
+    }
+
+    /// 安装后同时核对文件、实际生效配置、引用和 Git 展开的获取与推送地址。
+    /// 这里只读本机结果，不调用远端助手，也不尝试恢复可能已被他人更新的旧文件。
+    fn saved_warning(&self, location: &Location, context: u64, draft: &[u8]) -> Option<String> {
+        if self.locate().as_ref().ok() != Some(location)
+            || self
+                .context(location, Phase::Saved)
+                .map(|state| state.0)
+                .ok()
+                != Some(context)
+            || !location
+                .config(&mut VERSIONS.build_hasher())
+                .is_ok_and(|file| file.bytes == draft)
+        {
+            return Some(WARNING.into());
+        }
+        for args in [
+            &["remote", "get-url", "--all", "--", self.remote][..],
+            &["remote", "get-url", "--push", "--all", "--", self.remote][..],
+        ] {
+            if tracking::line(&location.root, args)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(self.address)
+            {
+                return Some(WARNING.into());
+            }
+        }
+        None
+    }
+}
+
+/// 只读预览新远端，不创建配置锁、索引、跟踪引用或任何远端连接。
+pub fn preview(
+    project: &Path,
+    expected: &str,
+    remote: &str,
+    address: &str,
+) -> Result<Preview, String> {
+    let input = Addition {
+        project,
+        expected,
+        remote,
+        address,
+    };
+    let (location, _guard) = input.begin()?;
+    Ok(input.snapshot(&location)?.view)
+}
+
+/// 只在已确认的工作树共享配置中原子追加新远端。安装前失败保留原件；
+/// 安装后的读回异常仅返回固定警告，避免把已经写入的操作误报为失败。
+pub fn apply(
+    project: &Path,
+    expected: &str,
+    remote: &str,
+    address: &str,
+    token: &str,
+) -> Result<Option<String>, String> {
+    let input = Addition {
+        project,
+        expected,
+        remote,
+        address,
+    };
+    let (location, _guard) = input.begin()?;
+    let snapshot = input.snapshot(&location)?;
+    if snapshot.view.token != token {
+        return Err(CHANGED.into());
+    }
+    let (lock, draft) = input.prepare(&location, &snapshot)?;
+    input.install(&location, &snapshot, lock, &draft)?;
+    Ok(input.saved_warning(&location, snapshot.context, &draft))
+}
+
+#[cfg(test)]
+#[path = "git_add_remote_tests.rs"]
+mod tests;

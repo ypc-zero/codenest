@@ -11,6 +11,8 @@ use std::{
     thread,
 };
 
+#[path = "git_add_remote.rs"]
+pub mod add_remote;
 #[path = "git_advance.rs"]
 pub mod advance;
 #[path = "git_advance_content.rs"]
