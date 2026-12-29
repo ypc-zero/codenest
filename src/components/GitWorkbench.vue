@@ -241,7 +241,7 @@ onUnmounted(() => {
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
           :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
-          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" />
+          :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')" />
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">

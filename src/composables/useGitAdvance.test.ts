@@ -5,6 +5,7 @@ import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile 
 import {
   previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
 } from '@/lib/gitAdvance'
+import { previewGitPush, type PushPreview } from '@/lib/gitPush'
 import { useGitAdvance } from './useGitAdvance'
 
 /** 屏蔽所有原生接口，精确控制每个请求的返回顺序。 */
@@ -13,6 +14,7 @@ vi.mock('@/lib/gitAdvance', () => ({
   previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
 }))
 vi.mock('@/lib/gitHistory', () => ({ loadCommitDetail: vi.fn(), loadCommitDiff: vi.fn() }))
+vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn() }))
 
 /** 第一页含合并提交。两侧用相同文件名，便于发现旧补丁错误复用。 */
 const tip: HistoryCommit = { oid: '新', subject: '新提交', author: '甲', parents: ['一', '二'], date: '' }
@@ -23,6 +25,11 @@ const repo: GitRepository = { root: 'C:/甲', branch: 'main', headState: 'branch
 const preview: AdvancePreview = {
   root: repo.root, branch: repo.branch, upstream: 'origin/main', ahead: 0, behind: 2, blockedReason: null,
   token: '写入版本', comparison: { head: '旧', target: '新', base: '旧', version: '比较版本' },
+}
+/** 本地 main 跟踪不同名的分支，推送比较使用反向的端点；分叉时两个方向的提交总数不同。 */
+const outgoing: PushPreview = {
+  ...preview, upstream: 'mirror/release', remote: 'mirror', destination: 'refs/heads/release', endpoint: 'SSH · git.example',
+  ahead: 2, behind: 0, comparison: { head: '旧', target: '新', base: '旧', version: '推送比较版本' },
 }
 
 /** 每个用例单独管理项目、标签和焦点事件，退出时停止观察。 */
@@ -41,10 +48,11 @@ function setup() {
   return { state, project, active, repository, updating, revision, synchronize, fastForward, dispose: () => scope.stop() }
 }
 
-describe('快进前预览和确认', () => {
+describe('上游与推送预览和确认', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     vi.mocked(previewGitAdvance).mockResolvedValue(preview)
+    vi.mocked(previewGitPush).mockResolvedValue(outgoing)
     vi.mocked(loadIncomingPage).mockResolvedValue({ commits: [tip, older], hasMore: false })
     vi.mocked(loadIncomingFiles).mockResolvedValue([file])
     vi.mocked(loadIncomingDiff).mockResolvedValue({ kind: 'patch', content: '整批变化' })
@@ -52,6 +60,71 @@ describe('快进前预览和确认', () => {
       oid, parent, parents: tip.parents, files: [file], message: '详情',
     }))
     vi.mocked(loadCommitDiff).mockResolvedValue({ kind: 'patch', content: '逐次变化' })
+  })
+
+  it('推送只按本地独有总数分页，复用净变化与父提交查询，重新预览不切换方向', async () => {
+    /** 与快进共用一份弹窗状态，便于验证关闭后再次打开不会串用目标。 */
+    const { state, fastForward, synchronize, dispose } = setup()
+    vi.mocked(loadIncomingPage).mockResolvedValueOnce({ commits: [tip], hasMore: true })
+      .mockResolvedValueOnce({ commits: [older], hasMore: false })
+    await state.inspect(false, 'push')
+    expect(previewGitPush).toHaveBeenCalledExactlyOnceWith('甲', repo.writeToken)
+    expect(previewGitAdvance).not.toHaveBeenCalled()
+    expect(state.total.value).toBe(2)
+    expect(state.pushSummary.value).toContain('本地领先')
+    expect(state.pushPreview.value?.destination).toBe('refs/heads/release')
+    expect(loadIncomingFiles).toHaveBeenCalledExactlyOnceWith('甲', outgoing.comparison)
+    await state.more()
+    expect(loadIncomingPage).toHaveBeenLastCalledWith('甲', outgoing.comparison, 1, 60)
+    expect(state.commits.value).toEqual([tip, older])
+    await state.showFile(file)
+    expect(loadIncomingDiff).toHaveBeenCalledExactlyOnceWith('甲', outgoing.comparison, file)
+    await state.commit.selectCommit(tip, '二')
+    await state.showFile(file)
+    expect(loadCommitDiff).toHaveBeenCalledExactlyOnceWith('甲', tip.oid, '二', file)
+    await state.inspect(true)
+    expect(synchronize).toHaveBeenCalledOnce()
+    expect(previewGitPush).toHaveBeenCalledTimes(2)
+    expect(state.canAdvance.value).toBe(false)
+    state.close()
+    await state.inspect()
+    expect(state.outgoing.value).toBe(false)
+    expect(state.pushPreview.value).toBeNull()
+    expect(state.canAdvance.value).toBe(true)
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each([
+    [2, 3, '分叉'], [0, 3, '落后'], [0, 0, '已同步'],
+  ] as const)('本地独有 %i、上游独有 %i 时给出推送受阻原因，禁止混用快进入口', async (ahead, behind, reason) => {
+    /** 即使异常响应携带写入令牌，前端仍应以真实的提交关系为准。 */
+    const { state, fastForward, dispose } = setup()
+    vi.mocked(previewGitPush).mockResolvedValueOnce({ ...outgoing, ahead, behind,
+      comparison: { ...outgoing.comparison, base: ahead ? '共同祖先' : '新' } })
+    await state.inspect(false, 'push')
+    expect(state.pushSummary.value).toContain(reason)
+    expect(state.commits.value).toHaveLength(ahead)
+    expect(loadIncomingFiles).toHaveBeenCalledTimes(ahead ? 1 : 0)
+    expect(loadIncomingPage).toHaveBeenCalledTimes(ahead ? 1 : 0)
+    state.review()
+    expect(state.confirming.value).toBe(false)
+    await state.confirm()
+    expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('只有提交历史可读时不拼凑净变化，分叉无共同祖先仍可查看本地独有提交', async () => {
+    /** 两侧没有唯一共同祖先，原生端没有给出文件比较起点。 */
+    const { state, dispose } = setup()
+    vi.mocked(previewGitPush).mockResolvedValueOnce({ ...outgoing, behind: 1, token: null,
+      comparison: { ...outgoing.comparison, base: null } })
+    await state.inspect(false, 'push')
+    expect(loadIncomingFiles).not.toHaveBeenCalled()
+    expect(state.net.value).toBeNull()
+    await state.commit.selectCommit(state.commits.value[0])
+    expect(state.files.value).toEqual([file])
+    dispose()
   })
 
   it('打开只读，整批比较与合并父提交各自使用确定的端点，关闭清除选择', async () => {
