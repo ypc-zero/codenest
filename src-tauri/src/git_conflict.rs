@@ -314,24 +314,51 @@ fn related_renames(
 
 /// 只读详情入口。先校验列表版本，并行读取可选改名历史与实际索引正文，最后重验合并头和索引。
 pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictDetail, String> {
-    validate_path(path)?;
     let tree = Worktree::discover(project)?;
-    let (head, raw) = selected(&tree, path, expected)?;
+    let dir = write::git_directory(&tree.root, "--absolute-git-dir")?;
+    Ok(inspect(&tree, &dir, path, expected)?.item)
+}
+
+/// 后端保留同一次读取的原文及两端，避免从组合差异逆推换行或在两次读取间混入新编辑。
+pub(super) struct Snapshot {
+    /// 可公开的详情。写回仍需检查状态、阶段和独立票据。
+    pub(super) item: GitConflictDetail,
+    /// 支持安全读取的工作区原文，即使标记已被去除也可用于比对备份。
+    pub(super) text: Option<String>,
+    /// 读取未解决记录时的当前提交。
+    pub(super) head: Option<String>,
+    /// 经操作标记检查的单一合并头。
+    pub(super) target: Option<String>,
+}
+
+/// 缺失或损坏的标记、非文本原件不能被用作还原候选。
+pub(super) fn check_original(bytes: &[u8]) -> Result<(), String> {
+    blocks::parse(std::str::from_utf8(bytes).map_err(|_| "冲突原件编码无效。")?).map(|_| ())
+}
+
+/// 只读详情和确认共用同一份阶段校验、基点查询和块解析逻辑。
+pub(super) fn inspect(
+    tree: &Worktree,
+    dir: &Path,
+    path: &str,
+    expected: &str,
+) -> Result<Snapshot, String> {
+    validate_path(path)?;
+    let (head, raw) = selected(tree, path, expected)?;
     let fields: Vec<_> = raw.splitn(11, ' ').collect();
     let entries = parse_stages(&fields)?;
-    let dir = write::git_directory(&tree.root, "--absolute-git-dir")?;
-    let other = merge_head(&dir);
-    let recovery = needs_recovery(&dir);
+    let other = merge_head(dir);
+    let recovery = needs_recovery(dir);
     let (stages, working, history, text) = thread::scope(|scope| {
         let history = scope.spawn(|| {
             let (head, other) = head.as_deref().zip(other.as_deref()).ok_or(NO_HISTORY)?;
             related_renames(&tree.root, path, head, other)
         });
-        let binary = binary_attribute(&tree, path);
+        let binary = binary_attribute(tree, path);
         let stages: Vec<_> = entries
             .into_iter()
             .map(|(stage, mode, oid)| ConflictStage {
-                preview: stage_preview(&tree, &mode, &oid, &binary),
+                preview: stage_preview(tree, &mode, &oid, &binary),
                 stage,
                 mode,
                 oid,
@@ -339,7 +366,7 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
             .collect();
         // 与组合补丁分开读取，补丁的行前缀及缺省上下文不能用于还原整份工作区文件。
         let text = draft::capture(&tree.root, path, fields[6], &stages);
-        let working = working_diff(&tree, path, fields[6], &stages).unwrap_or_else(|_| {
+        let working = working_diff(tree, path, fields[6], &stages).unwrap_or_else(|_| {
             GitDiff::new("notice", "无法读取当前工作区的组合差异，请刷新后重试。")
         });
         (
@@ -349,18 +376,20 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
             text,
         )
     });
-    if read_status(&tree)?.write_token != expected || merge_head(&dir) != other {
+    if read_status(tree)?.write_token != expected || merge_head(dir) != other {
         return Err(STALE.into());
     }
     // 改名查询成功同时证明两端提交可读取、合并基点唯一。未知操作与恢复现场只保留原有核对入口。
     let preview = match other.as_deref() {
         Some(target)
             if !recovery
-                && !needs_recovery(&dir)
+                && !needs_recovery(dir)
                 && history.is_some()
                 && head.as_deref() != Some(target) =>
         {
-            text.and_then(|content| draft::prepare(&tree.root, path, expected, target, &content))
+            text.as_ref()
+                .map_err(Clone::clone)
+                .and_then(|content| draft::prepare(&tree.root, path, expected, target, content))
         }
         _ => Err("仅在可核实双亲和唯一基点、没有待核对备份的普通合并中提供逐块预览。".into()),
     };
@@ -372,7 +401,7 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
         Some(pairs) => (pairs, None),
         None => (vec![], Some(NO_HISTORY.into())),
     };
-    Ok(GitConflictDetail {
+    let item = GitConflictDetail {
         path: path.to_owned(),
         code: fields[1].to_owned(),
         stages,
@@ -381,5 +410,11 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
         rename_note,
         draft,
         draft_note,
+    };
+    Ok(Snapshot {
+        item,
+        text: text.ok(),
+        head,
+        target: other,
     })
 }

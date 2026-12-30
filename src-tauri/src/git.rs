@@ -31,6 +31,12 @@ mod clone_stage;
 mod config;
 #[path = "git_conflict.rs"]
 pub mod conflict;
+#[path = "git_conflict_backup.rs"]
+mod conflict_backup;
+#[path = "git_conflict_file.rs"]
+mod conflict_file;
+#[path = "git_conflict_save.rs"]
+pub mod conflict_save;
 #[path = "git_fetch.rs"]
 pub mod fetch;
 #[path = "git_fetch_process.rs"]

@@ -560,6 +560,33 @@ async fn git_conflict_detail(
     .await
 }
 
+/// 后端按未解决索引和块选择重建写入候选。此步骤不创建备份、不改工作区。
+#[tauri::command]
+async fn git_conflict_review(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::conflict_save::Request,
+) -> Result<git::conflict_save::Review, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::conflict_save::review(&dir, &request)
+    })
+    .await
+}
+
+/// 只接受本进程签发的单次确认，写回与还原共用相同的单文件保护。
+#[tauri::command]
+async fn git_conflict_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::conflict_save::Request,
+    ticket: String,
+) -> Result<git::conflict_save::Applied, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::conflict_save::apply(&dir, &request, &ticket)
+    })
+    .await
+}
+
 /// 使用用户选中的改动层与仓库相对路径读取差异，重命名项同时传入旧路径。
 #[tauri::command]
 async fn git_file_diff(
@@ -1064,6 +1091,8 @@ pub fn run() {
             git_identity,
             git_save_identity,
             git_conflict_detail,
+            git_conflict_review,
+            git_conflict_apply,
             git_file_diff,
             git_open_file,
             git_set_staged,

@@ -1,4 +1,4 @@
-//! 在独立的真实 Git 仓库中检查未合并索引。创建冲突仅属于样本准备，产品接口始终只读。
+//! 在独立的真实 Git 仓库中检查未合并索引、只读试选和明确确认的单文件写回。
 
 use super::*;
 use std::collections::BTreeMap;
@@ -7,6 +7,10 @@ use std::collections::BTreeMap;
 const CONTENT: &str = "-冲突 [1].txt";
 /// 两个分支都对这个原名执行改名，形成 DD、AU 和 UA 三条关联记录。
 const OLD: &str = "原始 名.txt";
+
+#[cfg(windows)]
+#[path = "git_conflict_save_tests.rs"]
+mod save;
 
 /// 生成共同历史及两个不同提交，尚不执行合并，便于分别测试主工作树和关联工作树。
 fn diverged() -> Fixture {
