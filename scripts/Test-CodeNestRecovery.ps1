@@ -7,7 +7,7 @@
 .PARAMETER Rebuilt
 可选的独立重建目录，直接包含 manifest.json 和 files 目录。
 .OUTPUTS
-成功时返回核对计数。任何不一致都会抛出错误。manifestSha256 只检查格式。
+成功时返回核对计数。清单摘要、索引、原件或重建内容不符时抛出错误。
 #>
 [CmdletBinding()]
 param(
@@ -175,10 +175,51 @@ function Assert-Fields([Text.Json.JsonElement]$Element, [string[]]$Fields) {
 
 <#
 .SYNOPSIS
-摘要必须是 64 个小写十六进制字符。根摘要的规范编码及其摘要值仅由 Rust 核验。
+摘要必须是 64 个小写十六进制字符。清单和各原件使用相同格式。
 #>
 function Assert-Digest([string]$Digest) {
     if ($Digest -cnotmatch '^[0-9a-f]{64}\z') { throw 'SHA-256 格式无效。' }
+}
+
+<#
+.SYNOPSIS
+按原生 v2 清单的类型和顺序重排字段，计算不含 manifestSha256 的紧凑 UTF-8 JSON 摘要。
+.PARAMETER Root
+已通过字段和路径检查的根元素。不能直接散列原始文件，用户可能只调整了缩进或键顺序。
+#>
+function Assert-ManifestDigest([Text.Json.JsonElement]$Root) {
+    $entry = $Root.GetProperty('index')
+    $canonical = [ordered]@{
+        version = 2
+        head = $Root.GetProperty('head').GetString()
+        target = $Root.GetProperty('target').GetString()
+        commit = $Root.GetProperty('commit').GetString()
+        index = [ordered]@{
+            backup = $entry.GetProperty('backup').GetString()
+            size = $entry.GetProperty('size').GetInt64()
+            sha256 = $entry.GetProperty('sha256').GetString()
+        }
+        files = @(foreach ($record in $Root.GetProperty('files').EnumerateArray()) {
+            $item = [ordered]@{
+                path = $record.GetProperty('path').GetString()
+                missing = $record.GetProperty('missing').GetBoolean()
+                backup = $null
+                size = $null
+            }
+            if (!$item.missing) {
+                $item.backup = $record.GetProperty('backup').GetString()
+                $item.size = $record.GetProperty('size').GetInt64()
+                $item['sha256'] = $record.GetProperty('sha256').GetString()
+            }
+            $item
+        })
+    }
+    $json = ConvertTo-Json -InputObject $canonical -Depth 5 -Compress
+    $stream = [IO.MemoryStream]::new([Text.Encoding]::UTF8.GetBytes($json))
+    try {
+        $actual = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actual -cne $Root.GetProperty('manifestSha256').GetString()) { throw '清单 SHA-256 不符。' }
+    } finally { $stream.Dispose() }
 }
 
 <#
@@ -259,7 +300,10 @@ try {
             throw '清单中的 Git 提交标识格式无效。'
         }
     }
-    if ($head -ceq $root.GetProperty('target').GetString()) { throw '两个父提交不能相同。' }
+    $target = $root.GetProperty('target').GetString()
+    if ($head -ceq $target -or $root.GetProperty('commit').GetString() -cin @($head, $target)) {
+        throw '两个父提交与拟写入提交必须各不相同。'
+    }
 
     $index = $root.GetProperty('index')
     Assert-Fields $index @('backup','size','sha256')
@@ -288,6 +332,7 @@ try {
         $pathBytes += $length
         if ($length -gt 4096 -or $pathBytes -gt 64KB) { throw '清单路径过长。' }
         $parts = $path.Split('/')
+        if ($checkRebuilt -and !$missing -and $parts.Length -gt 64) { throw '重建路径超过 64 级。' }
         $key = 'files'
         for ($i = 0; $i -lt $parts.Length; $i++) {
             Assert-Component $parts[$i]
@@ -310,8 +355,10 @@ try {
         $originals.Add([pscustomobject]@{ Record = $row; Name = $name; Relative = $key })
     }
 
+    Assert-ManifestDigest $root
     Assert-Tree $sourceRoot $export
     if ($checkRebuilt) {
+        if (!$originals.Count) { throw '没有可重建的原件。' }
         Assert-Tree $rebuiltRoot $tree
         $copy = $reader.Read([IO.Path]::Combine($rebuiltRoot, 'manifest.json'))
         if (![CodeNestRecoveryReader]::Equal($manifest, $copy)) { throw '重建清单与导出清单的原始字节不同。' }
@@ -331,7 +378,7 @@ try {
         OriginalFiles = $originals.Count
         Missing = $number - $originals.Count
         RebuiltChecked = $checkRebuilt
-        ManifestSha256 = '仅检查格式'
+        ManifestSha256 = '已核对'
     }
 } finally {
     if ($null -ne $document) { $document.Dispose() }
