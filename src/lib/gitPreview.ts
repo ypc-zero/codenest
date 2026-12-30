@@ -2,6 +2,7 @@
 import type { GitDiff, GitRepository } from './git'
 import type { HistoryCommit, HistoryFile, HistoryRefs } from './gitHistory'
 import type { AdvancePreview, IncomingComparison } from './gitAdvance'
+import type { GitMergePreview } from './gitMerge'
 import type { PushPreview } from './gitPush'
 import type { GitDirectory, GitIdentity } from './gitSetup'
 import type { FetchPreview, GitTracking } from './gitRemote'
@@ -138,6 +139,23 @@ export function previewAdvance(): AdvancePreview {
     blockedReason: !behind ? '没有待引入的上游提交。'
       : ahead ? '分支已分叉，无法快进。请在终端核对两侧提交后处理。' : '浏览器演示只读，请在桌面应用中快进。',
   }
+}
+
+/** 开发浏览器在 ?previewGit=1 下用 merge 参数切换模拟结果。默认复现两边改动同一行的冲突。 */
+export async function previewMerge(): Promise<GitMergePreview> {
+  /** 样本端点只从上游预览取一次，切换浏览侧不会改变方向。 */
+  const { root, branch, upstream, comparison: { head, target, base } } = previewAdvance()
+  /** 受阻与没有具体路径的冲突都不提供清单，由结果类型决定如何解释。 */
+  const sample = { root, branch, upstream, head, target, base, paths: [], truncated: false, reason: null }
+  /** slow 给键盘取消和刷新留出操作时间，其他示例立即返回。 */
+  const mode = new URLSearchParams(window.location.search).get('merge')
+  if (mode === 'slow') await new Promise(resolve => setTimeout(resolve, 5000))
+  if (mode === 'error') throw new Error('读取临时合并结果失败，请重新检查。')
+  if (mode === 'blocked') return { ...sample, outcome: 'blocked', reason: '工作树中有未提交的改动。' }
+  if (mode === 'clean' || mode === 'truncated') {
+    return { ...sample, outcome: 'clean', paths: ['docs/工作台指南.md', 'docs/快捷键.md'], truncated: mode === 'truncated' }
+  }
+  return { ...sample, outcome: 'conflict', paths: mode === 'empty' ? [] : ['src/theme.css'] }
 }
 
 /** 使用相同的提交图反向比较。推送始终跟踪 origin，改选 backup 仅影响获取预检。 */

@@ -5,6 +5,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/compone
 import type { useGitAdvance } from '@/composables/useGitAdvance'
 import type { HistoryFile } from '@/lib/gitHistory'
 import GitDiffPreview from './GitDiffPreview.vue'
+import GitMergePreview from './GitMergePreview.vue'
 
 /** 控制器与工作台标签同寿命。父级正在读回时，即使预览仍可见也不能启动写入。 */
 const props = defineProps<{ state: ReturnType<typeof useGitAdvance>; busy: boolean }>()
@@ -13,6 +14,7 @@ const emit = defineEmits<{ restoreFocus: [] }>()
 const {
   opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
   diverged, side: selectedSide, comparison, switchSide,
+  canPreviewMerge, mergePanel, checkMerge, dismissMerge,
   net, files, listing, listError, commit, canConfirm, inspect, more, listFiles, showFile, review, back, confirm, close,
   pushBlock, cancelling, cancelProblem, cancelPush,
 } = props.state
@@ -31,6 +33,10 @@ const side = computed(() => selectedSide.value === 'local' ? '本地' : '上游'
 const localSide = ref<HTMLButtonElement>()
 /** 右侧按钮与上游历史对应，切换后仍可继续使用方向键。 */
 const upstreamSide = ref<HTMLButtonElement>()
+/** 退出预检时回到原入口，保留当前历史方向与键盘浏览位置。 */
+const mergeTrigger = ref<HTMLButtonElement>()
+/** 开始或重试后先聚焦只读的返回操作，连续回车不会重复发送请求。 */
+const mergeBack = ref<HTMLButtonElement>()
 /** 推送时准备交付的本地 HEAD 是比较终点，不能显示成本机记录的上游提交。 */
 const localOid = computed(() => outgoing.value ? preview.value?.comparison.target : preview.value?.comparison.head)
 /** 预览只反映最近一次获取后的本机记录，不向用户暗示已联网核对。 */
@@ -86,9 +92,10 @@ function retryFiles() {
   else void listFiles()
 }
 
-/** 二次确认的 Esc 返回预览，其余情况关闭；已开始的 Git 写入不能通过关闭对话框中断。 */
+/** 预检和二次确认的 Esc 返回比较，其余情况关闭；已开始的写入不能通过关闭对话框中断。 */
 function escape(event: KeyboardEvent) {
-  if (event.isComposing || applying.value || confirming.value) event.preventDefault()
+  if (event.isComposing || applying.value || confirming.value || mergePanel.value) event.preventDefault()
+  if (!event.isComposing && mergePanel.value) dismissMerge()
   if (!event.isComposing && confirming.value) back()
 }
 
@@ -103,6 +110,15 @@ async function focusPanel() {
 
 watch(files, () => { limit.value = batch })
 watch([confirming, applying, cancelling, problem], focusPanel)
+// 结果到达时不抢焦点。重新预览会卸载整个分叉区，此时关闭按钮仍可用。
+watch(mergePanel, async panel => {
+  if (panel && panel.status !== 'loading') return
+  await nextTick()
+  if (!opened.value) return
+  /** 离开预检后快照可能已失效，不能把焦点落到卸载的入口。 */
+  const control = panel ? mergeBack.value : mergeTrigger.value ?? dismiss.value
+  control?.focus()
+})
 </script>
 
 <template>
@@ -184,7 +200,14 @@ watch([confirming, applying, cancelling, problem], focusPanel)
             <dd><code v-if="preview.comparison.base" dir="ltr">{{ preview.comparison.base }}</code>
               <span v-else>无法确定唯一的共同祖先，两侧仅可按提交查看。</span></dd>
           </dl>
-          <div class="fork-controls">
+          <div v-if="mergePanel" class="fork-controls">
+            <button ref="mergeBack" type="button" class="btn xs" @click="dismissMerge">
+              {{ mergePanel.status === 'loading' ? '取消显示' : '返回比较' }}
+            </button>
+            <button v-if="mergePanel.status !== 'loading'" type="button" class="btn ghost xs"
+              :disabled="busy || !canPreviewMerge" @click="checkMerge"><RefreshCw class="ic ic-xs" />重新检查</button>
+          </div>
+          <div v-else class="fork-controls">
             <div v-if="preview.reverse" class="seg comparison-sides" role="group" aria-label="选择独有历史"
               @keydown.left.prevent="focusSide('local')" @keydown.right.prevent="focusSide('upstream')">
               <button ref="localSide" class="side-local" type="button" :class="{ active: selectedSide === 'local' }"
@@ -197,7 +220,9 @@ watch([confirming, applying, cancelling, problem], focusPanel)
               </button>
             </div>
             <span v-else>当前仅可查看{{ side }}独有的历史。</span>
-            <span>只读本机记录，不预测冲突，也不会修改分支。</span>
+            <span>单侧比较不预测冲突。</span>
+            <button v-if="canPreviewMerge" ref="mergeTrigger" type="button" class="btn xs merge-trigger"
+              :disabled="busy" @click="checkMerge">合并预检</button>
           </div>
         </template>
         <div v-else class="ends">
@@ -221,7 +246,8 @@ watch([confirming, applying, cancelling, problem], focusPanel)
           <p v-if="publishing">{{ publishPolicy }}</p>
           <p role="status">{{ pushSummary }}</p>
         </section>
-        <div v-if="total" :key="selectedSide" class="comparison">
+        <GitMergePreview v-if="mergePanel" :view="preview" :panel="mergePanel" />
+        <div v-else-if="total" :key="selectedSide" class="comparison">
           <section class="commits" :aria-label="publishing ? '本地可达提交' : side + '独有提交'">
             <button v-if="comparison?.base" class="summary" :aria-pressed="!selected" type="button" @click="clearCommit">
               <GitCompare class="ic ic-sm" />{{ publishing ? '最终文件' : '全部变化' }}
@@ -289,7 +315,9 @@ watch([confirming, applying, cancelling, problem], focusPanel)
           </section>
         </div>
         <footer>
-          <span v-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
+          <span v-if="mergePanel">只模拟固定提交，实际合并时仓库状态可能变化。</span>
+          <span v-else-if="canPreviewMerge">双方已分叉，无法快进。合并预检仅模拟将上游并入当前分支，不写入仓库。</span>
+          <span v-else-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
           <span v-else-if="diverged" class="warning" role="status">双方已分叉，只能查看历史和文件变化。</span>
           <span v-else-if="listError || pageError || (outgoing && (detailError || diffError))" class="warning">请先重新读取完整的{{ title }}。</span>
           <span v-else-if="publishing">仅查看本机记录，确认发布后才会连接远端。</span>
@@ -330,6 +358,8 @@ watch([confirming, applying, cancelling, problem], focusPanel)
 .fork-ends code { overflow-wrap: anywhere; color: var(--ink); user-select: all; }
 .fork-ends bdi { min-width: 0; max-width: none; color: var(--ink-2); }
 .fork-controls { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 5px 12px; padding: 3px 14px 8px; color: var(--ink-2); }
+.merge-trigger { margin-left: auto; }
+.fork-controls .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .comparison-sides button { height: 25px; padding-inline: 10px; gap: 6px; font-size: 12px; }
 .comparison-sides button.active { box-shadow: inset 0 -2px var(--accent), var(--shadow-xs); }
 .comparison-sides button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }

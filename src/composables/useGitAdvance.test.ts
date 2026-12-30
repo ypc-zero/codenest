@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref } from 'vue'
-import { isTauri } from '@tauri-apps/api/core'
+import { invoke, isTauri } from '@tauri-apps/api/core'
+import type { GitMergePreview } from '@/lib/gitMerge'
 import type { GitRepository } from '@/lib/git'
 import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile, type HistoryPage } from '@/lib/gitHistory'
 import {
@@ -11,7 +12,7 @@ import { useGitAdvance } from './useGitAdvance'
 
 /** 屏蔽所有原生接口，精确控制每个请求的返回顺序。 */
 vi.mock('@/lib/git', () => ({ previewGit: false }))
-vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn() }))
+vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn(), invoke: vi.fn() }))
 vi.mock('@/lib/gitAdvance', () => ({
   previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
 }))
@@ -101,6 +102,12 @@ function mockDivergence(base: string | null = '3'.repeat(40)) {
     return { commits: [offset ? older : localTip], hasMore: !offset }
   })
   return { local, upstream, upstreamTip, advance, push }
+}
+
+/** 与 mockDivergence 的主比较对应。故意让冲突没有路径，不能从列表长度推断结果。 */
+const conflict: GitMergePreview = {
+  root: repo.root, branch: repo.branch, upstream: preview.upstream, head: localTip.oid, target: upstreamOid,
+  base: '3'.repeat(40), outcome: 'conflict', paths: [], truncated: false, reason: null,
 }
 
 describe('上游与推送预览和确认', () => {
@@ -291,6 +298,158 @@ describe('上游与推送预览和确认', () => {
     expect(state.pushPreview.value).toBeNull()
     expect(state.canAdvance.value).toBe(true)
     expect(fastForward).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('仅上游分叉可显式预检，从本地独有进入仍发送主范围和仓库版本，重试保留原选择', async () => {
+    /** 样本中快进令牌非空，不能替代仓库版本，也不能用于写入。 */
+    const { upstream, local } = mockDivergence()
+    const { state, fastForward, pushCurrent, publishBranch, dispose } = setup()
+    await state.inspect()
+    await state.switchSide('local')
+    await state.showFile(file)
+    expect(state.comparison.value).toBe(local)
+    expect(state.canPreviewMerge.value).toBe(true)
+    expect(invoke).not.toHaveBeenCalled()
+    vi.mocked(invoke).mockRejectedValueOnce('临时对象不可用').mockResolvedValueOnce(conflict)
+    await state.checkMerge()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_merge_preview', {
+      projectId: '甲', expected: repo.writeToken, comparison: upstream,
+    })
+    expect(state.mergePanel.value).toEqual({ status: 'error', message: '临时对象不可用' })
+    await state.checkMerge()
+    expect(state.mergePanel.value).toEqual({ status: 'ready', result: conflict })
+    state.review()
+    await state.confirm()
+    expect(state.canConfirm.value).toBe(false)
+    expect([fastForward, pushCurrent, publishBranch].every(fn => !fn.mock.calls.length)).toBe(true)
+    state.dismissMerge()
+    expect(state.comparison.value).toBe(local)
+    expect(state.commit.file.value).toEqual(file)
+    expect(state.commit.diff.value?.content).toBe('整批变化')
+    expect(previewGitAdvance).toHaveBeenCalledOnce()
+    dispose()
+  })
+
+  it('推送分叉即使改看上游也不能预检，发布与单向快进同样拒绝', async () => {
+    const { state, dispose } = setup()
+    await state.inspect()
+    await state.checkMerge()
+    await state.inspect(false, 'publish', 'mirror')
+    await state.checkMerge()
+    mockDivergence()
+    await state.inspect(false, 'push')
+    await state.switchSide('upstream')
+    expect(state.canPreviewMerge.value).toBe(false)
+    await state.checkMerge()
+    expect(invoke).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it.each([
+    ['上游短标识', localTip.oid, upstreamOid.slice(0, 8)],
+    ['全零 HEAD', '0'.repeat(40), upstreamOid],
+    ['对象格式混用', localTip.oid, '1'.repeat(64)],
+    ['大小写不同的同一提交', 'a'.repeat(40), 'A'.repeat(40)],
+  ])('主反范围相互镜像但存在%s也禁止发起预检', async (_, head, target) => {
+    /** 同步替换反向端点，防止测试只覆盖了单侧失配。 */
+    const { advance, upstream, local } = mockDivergence()
+    vi.mocked(previewGitAdvance).mockResolvedValueOnce({
+      ...advance, comparison: { ...upstream, head, target }, reverse: { ...local, head: target, target: head },
+    })
+    const { state, dispose } = setup()
+    await state.inspect()
+    // 全零 HEAD 在入口方向校验时就会被拒绝，其余异常在双向范围核验时拒绝。
+    expect(state.problem.value).toContain('请重新预览')
+    expect(state.preview.value).toBeNull()
+    await state.checkMerge()
+    expect(invoke).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('工作树原地换分支时已显示的结果立即失效，不沿用同名上游', async () => {
+    mockDivergence()
+    const { state, repository, dispose } = setup()
+    /** 单独复制仓库，避免更改其他用例共用的默认样本。 */
+    repository.value = { ...repo }
+    vi.mocked(invoke).mockResolvedValueOnce(conflict)
+    await state.inspect()
+    await state.checkMerge()
+    expect(state.mergePanel.value?.status).toBe('ready')
+    repository.value.branch = 'topic'
+    expect(state.mergePanel.value).toBeNull()
+    expect(state.canPreviewMerge.value).toBe(false)
+    dispose()
+  })
+
+  it.each(['取消显示', '关闭', '重新预览', '刷新', '切换项目', '隐藏标签', '新索引', '其他写入'])(
+    '%s 使预检失效，同端点的迟到结果不能覆盖后一次检查', async change => {
+      mockDivergence()
+      const { state, revision, project, active, repository, updating, dispose } = setup()
+      /** 将第一次响应压到第二次之后，同时检查连续点击去重。 */
+      const pending = deferred<GitMergePreview>()
+      vi.mocked(invoke).mockReturnValueOnce(pending.promise).mockRejectedValueOnce('第二次检查失败')
+      await state.inspect()
+      /** 保留原 Promise，先验证旧任务已作废，再释放回包。 */
+      const first = state.checkMerge()
+      await state.checkMerge()
+      expect(invoke).toHaveBeenCalledOnce()
+      expect(state.mergePanel.value?.status).toBe('loading')
+      if (change === '取消显示') state.dismissMerge()
+      if (change === '关闭') state.close()
+      if (change === '重新预览') await state.inspect(true)
+      if (change === '刷新') ++revision.value
+      if (change === '切换项目') project.value = { id: '乙', path: repo.root }
+      if (change === '隐藏标签') active.value = false
+      if (change === '新索引') repository.value = { ...repo, writeToken: '新索引' }
+      if (change === '其他写入') updating.value = true
+      expect(state.mergePanel.value).toBeNull()
+      expect(invoke).toHaveBeenCalledOnce()
+      active.value = true
+      updating.value = false
+      if (!state.preview.value) await state.inspect()
+      await state.checkMerge()
+      pending.finish(conflict)
+      await first
+      expect(state.mergePanel.value).toEqual({ status: 'error', message: '第二次检查失败' })
+      dispose()
+    })
+
+  it('取消后的错误也不能覆盖无唯一共同祖先的受阻结果', async () => {
+    mockDivergence(null)
+    const { state, dispose } = setup()
+    /** 首个请求只在新结果已展示后才拒绝。 */
+    const pending = deferred<GitMergePreview>()
+    /** 无唯一基点时明确保留 null，不用 HEAD 代替。 */
+    const blocked = { ...conflict, base: null, outcome: 'blocked', reason: '无法确定唯一共同祖先' }
+    vi.mocked(invoke).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(blocked)
+    await state.inspect()
+    /** 原生请求仍在运行，取消只影响展示。 */
+    const first = state.checkMerge()
+    state.dismissMerge()
+    await state.checkMerge()
+    pending.refuse('旧错误')
+    await first
+    expect(state.mergePanel.value).toEqual({ status: 'ready', result: blocked })
+    state.close()
+    expect(state.mergePanel.value).toBeNull()
+    dispose()
+  })
+
+  it.each([
+    { root: '另一工作树' }, { branch: 'topic' }, { upstream: 'origin/other' },
+    { head: upstreamOid, target: localTip.oid }, { head: localTip.oid.slice(0, 8) }, { target: '4'.repeat(40) },
+    { base: null }, { paths: [null] }, { outcome: 'unknown' }, { outcome: 'blocked', paths: ['旧路径'] },
+  ])('拒绝范围或结构失配的预检回包 %o，双向比较仍可用', async mismatch => {
+    mockDivergence()
+    const { state, dispose } = setup()
+    vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, ...mismatch })
+    await state.inspect()
+    await state.checkMerge()
+    expect(state.mergePanel.value?.status).toBe('error')
+    state.dismissMerge()
+    await state.switchSide('local')
+    expect(state.commits.value[0]).toEqual(localTip)
     dispose()
   })
 
