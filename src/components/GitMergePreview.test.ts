@@ -56,6 +56,24 @@ describe('分叉合并预检的浏览器演示与结果说明', () => {
     expect(html).not.toMatch(/<ul|预计无冲突|预计有冲突/)
   })
 
+  it.each(['?previewGit=1&merge=clean', '?merge=clean'])('浏览器 %s 无法用伪造令牌调用合并写入', async search => {
+    vi.stubGlobal('window', { location: { search } })
+    vi.resetModules()
+    const { applyGitMerge } = await import('@/lib/gitMerge')
+    await expect(applyGitMerge('演示', { expected: '版本', comparison: view.comparison, token: '伪造' })).rejects.toThrow('桌面应用')
+  })
+
+  it('无冲突但只读时保留原生原因', async () => {
+    /** 原因由桌面端说明，不能被“预计无冲突”覆盖。 */
+    const { root, branch, upstream, comparison: { head, target, base } } = view
+    const html = await render({ status: 'ready', result: {
+      root, branch, upstream, head, target, base, paths: [], outcome: 'clean', truncated: false, confirmation: null,
+      reason: '尚未配置提交身份',
+    } })
+    expect(html).toContain('预计无冲突')
+    expect(html).toContain('尚未配置提交身份')
+  })
+
   it('仅提供 merge 参数不能开启浏览器模拟', async () => {
     vi.stubGlobal('window', { location: { search: '?merge=clean' } })
     vi.resetModules()

@@ -1,8 +1,16 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { previewGit } from './git'
-import type { AdvancePreview } from './gitAdvance'
+import type { AdvancePreview, IncomingComparison } from './gitAdvance'
 
-/** 上游并入当前分支的只读模拟。结果不包含可执行的令牌或临时对象标识。 */
+/** 桌面端核实本次合并的身份和固定标题后签发。界面只展示原文，不允许编辑后回传。 */
+interface MergeConfirmation {
+  /** 只用于普通合并，不能与比较版本或快进令牌互换。 */ token: string
+  /** 后端生成的合并提交标题，独立于工作台的提交草稿。 */ message: string
+  /** 将写入提交的作者姓名和邮箱。 */ author: string
+  /** 将写入提交的提交者姓名和邮箱，可能与作者不同。 */ committer: string
+}
+
+/** 上游并入当前分支的只读模拟。预检本身不写入，只有完整的干净结果才可能进入确认。 */
 export interface GitMergePreview {
   /** 与本次上游预览完全一致的工作树根目录。 */ root: string
   /** 接收上游改动的当前本地分支。 */ branch: string
@@ -14,6 +22,49 @@ export interface GitMergePreview {
   /** 干净时列相对 HEAD 的预计净变动，冲突时仅列冲突路径，受阻时为空。 */ paths: string[]
   /** 为真时只展示了部分路径，列表长度不代表总数。 */ truncated: boolean
   /** 原生端给出的阻止原因或附加说明，无说明时为 null。 */ reason: string | null
+  /** 旧版预检和只读结果可以省略此字段或返回 null。 */ confirmation?: MergeConfirmation | null
+}
+
+/** 用户二次确认后冻结的写入参数，绝不透传整份预检或可编辑字段。 */
+export interface MergeRequest {
+  /** 打开上游预览时的工作树版本。 */ expected: string
+  /** 主比较从本地 HEAD 指向固定上游，保留后端签发的跟踪版本。 */ comparison: IncomingComparison
+  /** 来自本次合并预检的确认令牌。 */ token: string
+}
+
+/** 合并命令的成功回执。附带警告时仍然已经创建提交。 */
+interface MergeReceipt {
+  /** 新建的本地双亲提交完整标识。 */ commit: string
+  /** 需要用户核对的后续事项，无警告时为 null。 */ warning: string | null
+}
+
+/** 只检查展示串是否完整，具体身份由桌面端核实，前端不重写姓名或邮箱。 */
+function completeIdentity(value: string) {
+  return typeof value === 'string' && /^[^<>\r\n]*[^\s<>] <[^<>\s]+>$/.test(value)
+}
+
+/** IPC 字段可能缺失或类型不正确，降级为只读，仍保留干净结果和原生说明。 */
+export function mergeConfirmation(result: GitMergePreview) {
+  /** 只有明确返回的四项均完整，才有可供用户核对的提交。 */
+  const info = result.confirmation
+  if (result.outcome !== 'clean' || result.truncated !== false || !info
+    || typeof info.token !== 'string' || !info.token.trim() || typeof info.message !== 'string' || !info.message.trim()
+    || !completeIdentity(info.author) || !completeIdentity(info.committer)) return null
+  return info
+}
+
+/** 唯一的普通合并写入口。回执异常时结果未知，交给工作台读回核对，禁止补发。 */
+export async function applyGitMerge(projectId: string, { expected, comparison, token }: MergeRequest): Promise<MergeReceipt> {
+  if (previewGit || !isTauri()) throw new Error('仅桌面应用可创建本地合并提交。')
+  /** 只传递已核对的快照，不传入草稿、身份、标题或用户指定的任意引用。 */
+  const result = await invoke<MergeReceipt>('git_merge_apply', { projectId, expected, comparison, token })
+  if (typeof result?.commit !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(result.commit)
+    || result.commit.length !== comparison.head.length || /^0+$/.test(result.commit)
+    || result.commit === comparison.head || result.commit === comparison.target
+    || (result.warning !== null && typeof result.warning !== 'string')) {
+    throw new Error('合并回执不完整，无法确认提交结果。')
+  }
+  return result
 }
 
 /** 始终从上游预览取主范围，拒绝用推送预览或当前正在浏览的反向范围替代。 */

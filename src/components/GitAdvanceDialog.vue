@@ -14,7 +14,7 @@ const emit = defineEmits<{ restoreFocus: [] }>()
 const {
   opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
   diverged, side: selectedSide, comparison, switchSide,
-  canPreviewMerge, mergePanel, checkMerge, dismissMerge,
+  canPreviewMerge, mergePanel, mergeDetails, canMerge, checkMerge, dismissMerge,
   net, files, listing, listError, commit, canConfirm, inspect, more, listFiles, showFile, review, back, confirm, close,
   pushBlock, cancelling, cancelProblem, cancelPush,
 } = props.state
@@ -24,7 +24,7 @@ const { selected, parent, detail, detailLoading, detailError, file, diff, diffLo
 /** 标题保留打开时的入口名称，分叉的浏览侧由独立的选择器说明。 */
 const title = computed(() => outgoing.value ? action.value + '预览' : '上游预览')
 /** 二次确认直接命名即将执行的操作，便于键盘和读屏用户辨认。 */
-const confirmTitle = computed(() => '确认' + action.value)
+const confirmTitle = computed(() => mergePanel.value ? '确认创建合并提交' : '确认' + action.value)
 /** 预览和确认都明确说明联网后的限制，不能依据本地记录断言远端不存在该分支。 */
 const publishPolicy = '只新建同名分支，远端若已存在将拒绝，成功后设置上游。'
 /** 标题、文件和补丁一起跟随浏览侧，写入方向只看原始预检。 */
@@ -64,6 +64,7 @@ const enterReview = ref<HTMLButtonElement>()
 const progress = ref<HTMLElement>()
 /** 取消请求无法证明远端未写入，原任务返回前始终保留风险提示。 */
 const applyingText = computed(() => {
+  if (mergePanel.value) return '正在复核并创建本地合并提交…'
   if (!outgoing.value) return '正在复核并快进…'
   if (cancelProblem.value) return cancelProblem.value + '远端可能已更新。'
   return cancelling.value ? '已申请取消，远端可能已更新。正在等待' + action.value + '结束…'
@@ -92,11 +93,12 @@ function retryFiles() {
   else void listFiles()
 }
 
-/** 预检和二次确认的 Esc 返回比较，其余情况关闭；已开始的写入不能通过关闭对话框中断。 */
+/** 合并确认逐层退回预检、比较和工作台。写入中不撤下正在核对的快照。 */
 function escape(event: KeyboardEvent) {
   if (event.isComposing || applying.value || confirming.value || mergePanel.value) event.preventDefault()
-  if (!event.isComposing && mergePanel.value) dismissMerge()
-  if (!event.isComposing && confirming.value) back()
+  if (event.isComposing || applying.value) return
+  if (confirming.value) back()
+  else if (mergePanel.value) dismissMerge()
 }
 
 /** 确认、过期、失败和返回会替换弹窗内容，渲染后只在当前仍打开的面板内移动焦点。 */
@@ -133,7 +135,7 @@ watch(mergePanel, async panel => {
         <Upload v-if="outgoing && !diverged" class="ic" />
         <GitCompare v-else class="ic" />
         <DialogTitle class="title">{{ confirming ? confirmTitle : title }}</DialogTitle>
-        <span class="tag outline">{{ diverged ? '分叉 · 只读' : '本地记录' }}</span>
+        <span class="tag outline">{{ diverged ? (confirming || canMerge ? '分叉 · 本地合并' : '分叉 · 只读') : '本地记录' }}</span>
         <button v-if="!confirming" type="button" class="btn ghost xs refresh" :disabled="checking || busy" @click="inspect(true)">
           <RefreshCw class="ic ic-xs" :class="{ 'animate-spin': checking }" />重新预览
         </button>
@@ -142,7 +144,8 @@ watch(mergePanel, async panel => {
         </button>
       </header>
       <DialogDescription class="sr-only">
-        {{ diverged ? '分支已分叉。可分别查看本地和上游的独有提交，仅使用本机记录。'
+        {{ confirming && mergePanel ? '核对两个父提交和身份。确认后在本地创建合并提交，不推送。'
+          : diverged ? '分支已分叉。可分别查看本地和上游的独有提交，仅使用本机记录。'
           : publishing ? '核对本分支的可达历史和最终文件。确认发布后才会连接远端。'
           : outgoing ? '核对本地独有的提交和文件变化。确认推送后才会连接远端。' : '查看本地已有的上游提交和文件变化。只有再次确认才会更新分支和工作树。' }}
       </DialogDescription>
@@ -150,7 +153,26 @@ watch(mergePanel, async panel => {
       <p v-if="problem" class="notice error" role="alert">{{ problem }}</p>
       <p v-else-if="!preview" class="notice" role="status">{{ outgoing ? '正在核对' + action + '目标和本地提交…' : '正在核对上游和工作区…' }}</p>
       <template v-else-if="confirming">
-        <section v-if="pushPreview" class="confirm-scope">
+        <section v-if="mergeDetails" class="confirm-scope merge-confirm" aria-label="本地合并确认" tabindex="0">
+          <p>将上游 <bdi class="mono">{{ preview.upstream }}</bdi> 并入当前分支 <bdi class="mono">{{ preview.branch }}</bdi>。
+            仅在本地创建双亲合并提交，更新当前分支、索引和工作树，<strong>不会推送</strong>。</p>
+          <dl>
+            <dt>工作树</dt><dd class="mono" dir="ltr">{{ preview.root }}</dd>
+            <dt>第一父提交 · 本地</dt><dd class="mono" dir="ltr">{{ preview.comparison.head }}</dd>
+            <dt>第二父提交 · 上游</dt><dd class="mono" dir="ltr">{{ preview.comparison.target }}</dd>
+            <dt>作者</dt><dd><bdi>{{ mergeDetails.author }}</bdi></dd>
+            <dt>提交者</dt><dd><bdi>{{ mergeDetails.committer }}</bdi></dd>
+            <dt>提交说明</dt><dd><bdi>{{ mergeDetails.message }}</bdi></dd>
+          </dl>
+          <div>
+            <strong>相对本地 HEAD 的预计净变化 · {{ mergeDetails.paths.length }} 条</strong>
+            <ul v-if="mergeDetails.paths.length">
+              <li v-for="(path, index) in mergeDetails.paths" :key="index"><bdi class="mono" dir="ltr">{{ path }}</bdi></li>
+            </ul>
+            <p v-else>没有文件净变化，仍会创建合并提交。</p>
+          </div>
+        </section>
+        <section v-else-if="pushPreview" class="confirm-scope">
           <p v-if="publishing">拟发布到 <bdi class="mono">{{ pushPreview.upstream }}</bdi>。
             本分支可达 <strong>{{ total }}</strong> 个提交，最终包含 <strong>{{ net?.length }}</strong> 个文件。</p>
           <p v-else>将本地分支 <bdi class="mono">{{ pushPreview.branch }}</bdi> 的 <strong>{{ total }}</strong> 个提交
@@ -182,9 +204,10 @@ watch(mergePanel, async panel => {
           <span v-if="applying" ref="progress" tabindex="-1" :role="cancelProblem ? 'alert' : 'status'"
             :class="{ warning: outgoing }">{{ applyingText }}</span>
           <button v-if="outgoing && applying" type="button" class="btn" :disabled="cancelling" @click="cancelPush">取消{{ action }}</button>
-          <button v-else ref="cancelReview" type="button" class="btn" :disabled="applying" @click="back">返回预览</button>
-          <button type="button" class="btn primary" :disabled="!canConfirm" @click="confirm">
+          <button v-else ref="cancelReview" type="button" class="btn" :disabled="applying" @click="back">{{ mergePanel ? '返回预检' : '返回预览' }}</button>
+          <button type="button" class="btn primary" :class="{ 'merge-apply': mergePanel }" :disabled="busy || !canConfirm" @click="confirm">
             <Upload v-if="outgoing" class="ic ic-sm" />
+            <GitCompare v-else-if="mergePanel" class="ic ic-sm" />
             <FastForward v-else class="ic ic-sm" />{{ applying ? action + '中…' : confirmTitle }}
           </button>
         </footer>
@@ -315,7 +338,8 @@ watch(mergePanel, async panel => {
           </section>
         </div>
         <footer>
-          <span v-if="mergePanel">只模拟固定提交，实际合并时仓库状态可能变化。</span>
+          <span v-if="canMerge">预检未写入仓库。下一步核对提交和身份，确认后才在本地合并。</span>
+          <span v-else-if="mergePanel">仅供查看。预检不会写入仓库。</span>
           <span v-else-if="canPreviewMerge">双方已分叉，无法快进。合并预检仅模拟将上游并入当前分支，不写入仓库。</span>
           <span v-else-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
           <span v-else-if="diverged" class="warning" role="status">双方已分叉，只能查看历史和文件变化。</span>
@@ -324,7 +348,10 @@ watch(mergePanel, async panel => {
           <span v-else-if="outgoing">仅比较本机记录，远端可能已有新提交。</span>
           <span v-else>仅比较本机记录。确认后将快进整个分支。</span>
           <button class="btn" type="button" @click="close">关闭</button>
-          <button v-if="!diverged && (outgoing || preview.token)" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
+          <button v-if="canMerge" ref="enterReview" type="button" class="btn primary merge-review" :disabled="busy" @click="review">
+            <GitCompare class="ic ic-sm" />创建合并提交…
+          </button>
+          <button v-else-if="!diverged && (outgoing || preview.token)" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
             <Upload v-if="outgoing" class="ic ic-sm" />
             <FastForward v-else class="ic ic-sm" />{{ action }}当前分支…
           </button>
@@ -342,6 +369,8 @@ watch(mergePanel, async panel => {
   max-height: calc(100vh - 32px); font-size: 12px; line-height: 1.55;
 }
 :global(.advance-dialog.compact[data-slot="dialog-content"]) { width: min(548px, calc(100vw - 32px)); height: auto; overflow: auto; }
+/* 桌面宽度尽量让两个 SHA-256 父提交各占一行。窄窗仍允许在标识内换行。 */
+:global(.advance-dialog.fork-dialog.compact[data-slot="dialog-content"]) { width: min(680px, calc(100vw - 32px)); }
 .advance-header, .ends, .range, footer, .summary, .incoming small {
   display: flex; align-items: center; gap: 8px; min-width: 0; flex: none;
 }
@@ -406,6 +435,8 @@ watch(mergePanel, async panel => {
 .confirm-scope { display: grid; gap: 14px; min-height: 0; font-size: 13px; }
 .confirm-scope dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 7px 14px; background: var(--island-alt); padding: 12px; font-size: 12px; }
 .confirm-scope dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.merge-confirm li { padding-block: 4px; border-bottom: 1px solid var(--line); white-space: pre-wrap; font-size: 12px; }
+.merge-confirm:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .confirm-scope dt, footer span { color: var(--ink-2); }
 footer { padding: 9px 14px; justify-content: end; background: var(--island-alt); border-top: 1px solid var(--line); }
 footer span { user-select: text; overflow: auto; overflow-wrap: anywhere; max-height: 5lh; }
@@ -419,7 +450,7 @@ footer button { flex: none; }
 }
 @media (max-width: 640px) {
   /* 小窗双栏改为上下排列后，优先用剩余高度保留可见的补丁与关闭入口。 */
-  :global(.advance-dialog.fork-dialog[data-slot="dialog-content"]) { height: min(804px, calc(100vh - 32px)); }
+  :global(.advance-dialog.fork-dialog:not(.compact)[data-slot="dialog-content"]) { height: min(804px, calc(100vh - 32px)); }
   .fork-ends { gap: 4px 8px; align-items: start; padding-inline: 12px; }
   .fork-ends dd { display: flex; flex-direction: column-reverse; gap: 0; }
   .fork-ends bdi { max-width: 100%; }

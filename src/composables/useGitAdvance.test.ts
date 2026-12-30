@@ -54,6 +54,8 @@ function setup() {
   const updating = ref(false)
   const revision = ref(0)
   const fastForward = vi.fn(async () => {})
+  /** 与快进、推送分别记账，确认一次只能发往对应的工作台入口。 */
+  const applyMerge = vi.fn(async () => {})
   /** 只记录经两次点击交给工作台的推送请求，不触发真实进程。 */
   const pushCurrent = vi.fn<(request: PushRequest) => Promise<void>>().mockResolvedValue(undefined)
   /** 两个配置远端必须先选择一个，模拟工作台重新读取后候选名单改变。 */
@@ -65,10 +67,10 @@ function setup() {
   const synchronize = vi.fn(async () => { ++revision.value })
   const state = scope.run(() => useGitAdvance({
     project: () => project.value, active: () => active.value, repository, updating, revision, synchronize, fastForward, pushCurrent,
-    publishRemotes, waitForTracking, publishBranch,
+    applyMerge, publishRemotes, waitForTracking, publishBranch,
   }))!
   return { state, project, active, repository, updating, revision, synchronize, fastForward, pushCurrent,
-    publishRemotes, waitForTracking, publishBranch, dispose: () => scope.stop() }
+    applyMerge, publishRemotes, waitForTracking, publishBranch, dispose: () => scope.stop() }
 }
 
 /** 在不使用计时器的情况下分别控制推送、取消和加载的返回顺序，复现迟到的响应。 */
@@ -109,6 +111,9 @@ const conflict: GitMergePreview = {
   root: repo.root, branch: repo.branch, upstream: preview.upstream, head: localTip.oid, target: upstreamOid,
   base: '3'.repeat(40), outcome: 'conflict', paths: [], truncated: false, reason: null,
 }
+
+/** 由后端核实的两组不同身份，确认令牌不能来自快进或比较版本。 */
+const confirmation = { token: '合并专用', message: '合并 origin/main', author: '甲 <a@example.org>', committer: '乙 <b@example.org>' }
 
 describe('上游与推送预览和确认', () => {
   beforeEach(() => {
@@ -329,6 +334,77 @@ describe('上游与推送预览和确认', () => {
     expect(state.commit.diff.value?.content).toBe('整批变化')
     expect(previewGitAdvance).toHaveBeenCalledOnce()
     dispose()
+  })
+
+  it.each([
+    { outcome: 'conflict' }, { outcome: 'blocked' }, { truncated: true }, { confirmation: undefined },
+    { confirmation: null }, { confirmation: { ...confirmation, token: '  ' } },
+    { confirmation: { ...confirmation, author: '只有名字' } }, { confirmation: { ...confirmation, committer: null } },
+    { confirmation: { ...confirmation, message: '' } },
+  ])('合并结果 %o 只能阅读，不能使用快进令牌兜底', async invalid => {
+    mockDivergence()
+    const { state, applyMerge, fastForward, pushCurrent, dispose } = setup()
+    vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, outcome: 'clean', confirmation, ...invalid })
+    await state.inspect()
+    await state.checkMerge()
+    expect(state.mergePanel.value?.status).toBe('ready')
+    state.review()
+    await state.confirm()
+    expect(state.confirming.value).toBe(false)
+    expect([applyMerge, fastForward, pushCurrent].every(fn => !fn.mock.calls.length)).toBe(true)
+    dispose()
+  })
+
+  it.each(['刷新', '新索引', '切换项目', '改路径', '隐藏标签', '其他写入', '备份', '新增改动', '切分支'])(
+    '合并确认中出现%s立即作废，不能凭原预检再次写入', async change => {
+      mockDivergence()
+      const { state, revision, project, active, updating, repository, applyMerge, dispose } = setup()
+      repository.value = { ...repo, changes: [] }
+      vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, outcome: 'clean', confirmation })
+      await state.inspect()
+      await state.checkMerge()
+      state.review()
+      expect(state.confirming.value).toBe(true)
+      if (change === '刷新') revision.value++
+      if (change === '新索引') repository.value.writeToken = '索引变化'
+      if (change === '切换项目') project.value.id = '乙'
+      if (change === '改路径') project.value.path = '新路径'
+      if (change === '隐藏标签') active.value = false
+      if (change === '其他写入') updating.value = true
+      if (change === '备份') repository.value.mergeState = { phase: 'recovery' }
+      if (change === '新增改动') repository.value.changes.push({ ...file, layer: 'staged' })
+      if (change === '切分支') repository.value.branch = 'topic'
+      expect(state.confirming.value).toBe(false)
+      expect(state.mergePanel.value).toBeNull()
+      await state.confirm()
+      expect(applyMerge).not.toHaveBeenCalled()
+      dispose()
+    })
+
+  it.each(['blur', 'visibilitychange'])('合并确认期间 %s 当场撤销令牌并清理监听', async event => {
+    /** 在内存内派发失焦或隐藏事件，不依赖工作台后续的刷新通知。 */
+    const target = Object.assign(new EventTarget(), { hidden: true })
+    const remove = vi.spyOn(target, 'removeEventListener')
+    vi.stubGlobal('window', target)
+    vi.stubGlobal('document', target)
+    const { state, applyMerge, dispose } = setup()
+    try {
+      mockDivergence()
+      vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, outcome: 'clean', confirmation })
+      await state.inspect()
+      await state.checkMerge()
+      state.review()
+      expect(state.confirming.value).toBe(true)
+      target.dispatchEvent(new Event(event))
+      expect(state.problem.value).toContain('失焦')
+      expect(state.mergeDetails.value).toBeNull()
+      expect(remove).toHaveBeenCalledTimes(2)
+      await state.confirm()
+      expect(applyMerge).not.toHaveBeenCalled()
+    } finally {
+      dispose()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('推送分叉即使改看上游也不能预检，发布与单向快进同样拒绝', async () => {

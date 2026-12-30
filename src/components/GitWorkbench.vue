@@ -39,7 +39,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 const {
   repository, directory, repositoryError, repositoryLoading, diff, conflict, diffError, diffLoading, selected,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
+  open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
   addRemote, switchBranch, select, toggleStaged, commit, dispose,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
@@ -59,7 +59,7 @@ const remoteState = useGitRemote({
 })
 /** 已有上游按跟踪关系比较，首次发布只使用单独选择的目标，二者都不沿用获取目标。 */
 const advanceState = useGitAdvance({
-  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, pushCurrent, publishBranch,
+  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, applyMerge, pushCurrent, publishBranch,
   /** 预览与确认共用当前分支允许发布的远端清单。 */
   publishRemotes: remoteState.publishRemotes,
   /** 重读仓库后等待新跟踪状态，禁止在旧清单上重新预览。 */
@@ -369,6 +369,7 @@ onUnmounted(() => {
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
+    <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">正在创建本地合并提交…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>

@@ -9,7 +9,7 @@ export interface IncomingComparison {
   /** 文件比较起点。首次发布使用空树，分叉时为唯一共同祖先，不能确定则为空。 */ base: string | null
   /** 仅首次发布为 true，普通推送和快进允许省略或返回 false。 */ initial?: boolean
   /** 与项目、工作树和比较端点绑定的只读版本。 */ version: string
-  /** 上游分叉预览主方向附带的跟踪映射版本，仅原样传回只读预检。 */ mergeVersion?: string
+  /** 上游分叉预览主方向附带的跟踪映射版本，原样传回预检与合并命令。 */ mergeVersion?: string
 }
 
 /** 只根据本机引用计算的分支比较。两个方向都按本地分支的视角统计领先与落后。 */

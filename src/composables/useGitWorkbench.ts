@@ -6,6 +6,7 @@ import {
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
+import { applyGitMerge, type MergeRequest } from '@/lib/gitMerge'
 import { publishGitBranch, pushGitCurrent, type PublishRequest, type PushRequest } from '@/lib/gitPush'
 import { linkGitUpstream, type LinkRequest } from '@/lib/gitLinkUpstream'
 import { addGitRemote, type AddRemoteRequest } from '@/lib/gitAddRemote'
@@ -32,7 +33,12 @@ let querySequence = 0
 type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
-const previewLabels = { advance: '快进', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
+const previewLabels = { advance: '快进', merge: '合并', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
+
+/** 新提交的标识只能从原生成功回执读取，因此允许在写入完成后再生成反馈。 */
+type SuccessMessage = string | (() => string)
+/** 合并报错或回执带警告时不能从前端判定工作树和索引是否一致。 */
+const verifyMerge = '请先保全当前编辑，核对分支历史、工作树和暂存区，不要直接重试或提交。'
 
 /** 工作台写入结果。推送已成功但跟踪未同步时显示警告，避免将其误解为需要重试的失败。 */
 interface WriteFeedback {
@@ -234,9 +240,14 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (visible) void synchronize()
     else if (selected.value?.status === 'U') resetPreview()
   })
-  /** 切到同树子项目时可能正好等候提交钩子。写入结束后通知前台，隐藏标签留待激活。 */
+  /** 写入结束后通知前台。除普通合并涉及的同树标签外，后台项目留待激活时更新。 */
   const stopUpdates = isVisible && watch(finishedWrite, event => {
-    if (!event || event.owner === owner || !isVisible() || !projectId) return
+    if (!event || event.owner === owner || !projectId) return
+    // 合并可能留下待核对的备份，同树后台标签也要及时更新摘要和只读状态。
+    if (!isVisible()) {
+      if (event.kind === 'merge' && repository.value?.root === event.root) void reload(selected.value, false, true)
+      return
+    }
     // 父目录刚初始化时，已打开的子项目还没有仓库根。重新查询真实归属，不直接复用父标签的快照。
     const newlyCovered = event.kind === 'initialize' && directory.value?.path
       && directoryPrefix(directory.value.path).startsWith(directoryPrefix(event.root))
@@ -249,7 +260,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   }, { flush: 'sync' })
 
   /** 在当前状态生成的版本上执行一次写入，随后重读磁盘。失败时同样刷新，便于核对外部变化再重试。 */
-  async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: string, change?: GitChange) {
+  async function write(kind: WriteKind, run: () => Promise<void | string | null>, success: SuccessMessage, change?: GitChange) {
     const key = contextKey.value
     const root = kind === 'initialize' ? directory.value?.path : repository.value?.root
     if (!root || repositoryLoading.value || writing.value || peerWriting.value || pendingWrites.has(key)) return false
@@ -263,31 +274,35 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     let attention = false
     /** 这些操作即使已生效也可能需要人工核对跟踪状态，不能将后续警告标成失败。 */
     const updatesTracking = kind === 'push' || kind === 'publish' || kind === 'link' || kind === 'addRemote'
-    let trackingWarning = false
-    let result = success
+    let completedWithWarning = false
+    let result = ''
     try {
       const warning = await pending
+      result = typeof success === 'function' ? success() : success
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        trackingWarning = updatesTracking
+        completedWithWarning = updatesTracking || kind === 'merge'
         // 首次发布的原生警告已说明成功，原样呈现即可，避免让用户误以为发生了第二次推送。
-        result = kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
+        result = kind === 'merge' ? result + warning + ' ' + verifyMerge
+          : kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
       }
       if (kind === 'commit' && drafts.get(key) === submitted) drafts.delete(key)
     } catch (error) {
       attention = true
-      result = updatesTracking && kind !== 'push' && error instanceof Error ? error.message : String(error)
+      result = (kind === 'merge' || (updatesTracking && kind !== 'push')) && error instanceof Error ? error.message : String(error)
+      if (kind === 'merge') result += ' ' + verifyMerge
     } finally {
       pendingWrites.delete(key)
       writingRoots.delete(root)
     }
     /** 先保存提示及其状态，再通知可能已重新打开的同一项目，不能把跟踪警告改成失败。 */
-    const outcome: WriteFeedback = trackingWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
-    if (version !== contextVersion && attention) unreadWriteFeedback.set(key, outcome)
+    const outcome: WriteFeedback = completedWithWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
+    if (version !== contextVersion && (attention || kind === 'merge')) unreadWriteFeedback.set(key, outcome)
     /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
     const trackingOnly = kind === 'fetch' || updatesTracking
-    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly || kind === 'advance' || attention
+    const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly
+      || kind === 'advance' || kind === 'merge' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
     if (version !== contextVersion) return false
     feedback.value = outcome
@@ -346,7 +361,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 预览写入共用互斥和项目归属核对。只在本次确认内使用令牌，成功附带的警告留在工作台。 */
   async function applyPreview(kind: keyof typeof previewLabels, request: Pick<AdvanceRequest, 'expected' | 'token'>,
-    run: (id: string) => Promise<string | null>, success: string) {
+    run: (id: string) => Promise<string | null>, success: SuccessMessage) {
     /** 远端属于仓库，未提交和分离 HEAD 也能添加。其他预览操作必须仍处于普通分支。 */
     const repo = repository.value
     if ((isVisible && !isVisible()) || !repo || (kind !== 'addRemote' && repo.headState !== 'branch') || !request.expected
@@ -380,6 +395,22 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     if (!request.target) throw new Error('当前分支或上游已变化，请重新预览。')
     await applyPreview('advance', request, id => fastForwardGit(id, request),
       '已将“' + repository.value?.branch + '”快进到 ' + request.target.slice(0, 8) + '。')
+  }
+
+  /** 本地合并沿用快进的互斥和读回。新提交由桌面端创建，不使用或清空普通提交草稿。 */
+  async function applyMerge(request: MergeRequest) {
+    /** 即使状态标记改变时写入版本没有变化，也不能在已有操作上继续合并。 */
+    const repo = repository.value
+    if (repo?.mergeState || repo?.changes.length || request.comparison.initial) {
+      throw new Error('工作树存在改动或操作状态已变化，请先核对。')
+    }
+    /** 预览里没有新提交的标识，仅在成功回执到达后填入。 */
+    let commit = ''
+    await applyPreview('merge', request, async id => {
+      const receipt = await applyGitMerge(id, request)
+      commit = receipt.commit
+      return receipt.warning
+    }, () => '已创建本地合并提交 ' + commit + '，未推送。')
   }
 
   /** 只推送当前分支。跟踪状态需要核对时明确说明推送已成功，拒绝时保留原生命令的完整提示。 */
@@ -505,7 +536,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, conflict, diffLoading, diffError,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
-    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, pushCurrent, publishBranch, linkUpstream,
+    open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
     addRemote, switchBranch, select, toggleStaged, commit, dispose,
   }
 }
