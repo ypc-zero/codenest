@@ -505,7 +505,9 @@ onUnmounted(() => {
               <button v-if="selected.status === 'U'" class="btn xs" type="button" :disabled="updating" @click="retryConflict">刷新并重试</button>
               <button v-else class="btn xs" type="button" @click="select(selected)">重新读取</button>
             </div>
-            <GitConflictPreview v-else-if="conflict" :key="conflict.path" :detail="conflict" />
+            <!-- 离开改动页即销毁内存试选，回到原路径也必须重新选择和核对。 -->
+            <GitConflictPreview v-else-if="conflict && visible && currentView === 'changes'" :key="conflict.path"
+              :detail="conflict" :project-id="project.id" :expected="repository.writeToken" />
             <GitDiffPreview v-else-if="diff" :diff="diff" />
           </template>
         </section>

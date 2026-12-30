@@ -31,10 +31,39 @@ function detail(overrides: Partial<GitConflictDetail> = {}): GitConflictDetail {
 
 /** 服务端渲染真实组件和 GitDiffPreview，不解析文件内容中的标签。 */
 function render(overrides: Partial<GitConflictDetail> = {}) {
-  return renderToString(h(GitConflictPreview, { detail: detail(overrides) }))
+  return renderToString(h(GitConflictPreview, { projectId: '演示', expected: '列表版本', detail: detail(overrides) }))
 }
 
 describe('冲突预览版本与说明', () => {
+  it('逐块试选只展示当前块，转义原文并区分空基底与缺失基底，保留阶段入口', async () => {
+    /** 首块的上半段为空，第二块在导航前不渲染。 */
+    const first = { line: 4, before: '未核对前缀', first: '', second: '<script>内容</script>', base: '' }
+    /** 只有带有效快照的详情允许进入试选，不提前输出完整文件。 */
+    const html = await render({ draft: {
+      token: '内部快照', blocks: [first, { ...first, line: 12, second: '下一块内容' }], tail: '未核对后缀',
+    } })
+    expect(html).toContain('aria-pressed="true" data-source="draft"')
+    expect(html.match(/data-source="[123]"/g)).toHaveLength(3)
+    expect(html).toContain('1 / 2 · 第 4 行')
+    expect(html).toContain('待选 2')
+    expect(html).toMatch(/disabled[^>]*>\s*预览完整结果/)
+    expect(html).toContain('&lt;script&gt;内容&lt;/script&gt;')
+    expect(html.match(/空段/g)).toHaveLength(2)
+    expect(html).toContain('data-choice="base"')
+    expect(html).not.toMatch(/内部快照|未核对|下一块内容|aria-label="完整结果"/)
+    /** 无标记基底时，即使阶段 1 存在也不能生成试选基底。 */
+    const without = await render({ draft: { token: '单块', blocks: [{ ...first, base: null }], tail: '' } })
+    expect(without).not.toContain('data-choice="base"')
+  })
+
+  it('逐块试选不可用时显示后端原始说明，保留原有阶段预览', async () => {
+    /** 受限路径仍可查看索引已有内容。 */
+    const html = await render({ draft: null, draftNote: '无法辨认 <标记>。' })
+    expect(html).toContain('无法辨认 &lt;标记&gt;。')
+    expect(html).not.toContain('data-source="draft"')
+    expect(html).toContain('第二侧')
+  })
+
   it.each([
     ['UU', '两侧都修改', [1, 2, 3]], ['AA', '两侧都新增', [2, 3]], ['DD', '两侧都删除', [1]],
     ['AU', '仅第 2 阶段新增', [2]], ['UA', '仅第 3 阶段新增', [3]],
