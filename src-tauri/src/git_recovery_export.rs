@@ -49,7 +49,7 @@ fn protected_directory(path: &Path) -> Result<Parent, String> {
 }
 
 /// 比较卷和实际目录标识，覆盖父目录本身及所有祖先，避免大小写、短文件名等别名绕过检查。
-fn check_parent(parent: &Parent, protected: &[Parent]) -> Result<(), String> {
+pub(super) fn check_parent(parent: &Parent, protected: &[Parent]) -> Result<(), String> {
     if protected.is_empty() {
         return Err(INVALID_DIR.into());
     }
@@ -66,7 +66,7 @@ fn check_parent(parent: &Parent, protected: &[Parent]) -> Result<(), String> {
 }
 
 /// 独占新建文件，强制同步后记录其身份。Windows 持有写入句柄至最终核对，拒绝并发改名和写入。
-fn save(path: &Path, bytes: &[u8]) -> Result<File, String> {
+pub(super) fn save(path: &Path, bytes: &[u8]) -> Result<File, String> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(windows)]
@@ -90,7 +90,7 @@ fn save(path: &Path, bytes: &[u8]) -> Result<File, String> {
 
 /// 重新从目录项打开文件，拒绝链接、换入的同名文件及任何字节变化，包括尾部追加。
 /// 固定大小缓冲区直接与借用的原文比较，不为大索引或二进制文件再分配一份完整副本。
-fn verify(path: &Path, expected: &[u8], id: (u64, u64)) -> Result<(), String> {
+pub(super) fn verify(path: &Path, expected: &[u8], id: (u64, u64)) -> Result<(), String> {
     let (mut file, actual) = open_checked(path, false, false)?;
     if actual != id || file.metadata().map_err(|_| INVALID_DIR)?.len() != expected.len() as u64 {
         return Err(INVALID_DIR.into());
