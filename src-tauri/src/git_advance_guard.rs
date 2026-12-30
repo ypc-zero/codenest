@@ -18,7 +18,7 @@ const CHECKOUT_CONFLICT: &str = "无法确认当前分支仅由这一棵工作�
 
 /// 按 NUL 分隔的工作树记录配对路径和分支，保留路径中的空格和换行。只有目标分支的持有者需要解析
 /// 真实路径，其他分支对应的离线或待清理工作树不应阻止本次快进。
-fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> {
+pub(super) fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> {
     let mut command = git_command(root);
     command.args(["worktree", "list", "--porcelain", "-z"]);
     let bytes = bounded(command, STATUS_LIMIT, "关联工作树清单")?;
@@ -56,7 +56,7 @@ fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> {
 
 /// 快进还会写入 ORIG_HEAD 和当前分支。提前拒绝已有的引用锁，避免工作树更新后才发现分支不能移动。
 /// ORIG_HEAD 属于本工作树，分支引用属于公共目录。reftable 用统一的表清单锁代替各分支的松散引用锁。
-fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), String> {
+pub(super) fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), String> {
     validate_path(branch)?;
     let common = if git_dir
         .join("commondir")
@@ -94,7 +94,7 @@ fn protect_references(root: &Path, git_dir: &Path, branch: &str) -> Result<(), S
 /// Windows 下两个尚未落盘的目标可能占用同一路径，或一个目标文件恰好是另一个目标的上级目录。
 /// 为每个文件名补上目录分隔符后排序，相同路径和所有下级路径都会紧随该项，检查相邻项即可。
 /// 例如 FOO/ 与 FOO/BAR/ 冲突，FOO-NEW/ 则不会误报，也不能插入两者之间掩盖冲突。
-fn protect_target_paths(paths: Vec<&str>) -> Result<(), String> {
+pub(super) fn protect_target_paths(paths: Vec<&str>) -> Result<(), String> {
     let mut targets: Vec<_> = paths
         .into_iter()
         .map(|path| {
@@ -117,7 +117,7 @@ fn protect_target_paths(paths: Vec<&str>) -> Result<(), String> {
 
 /// 只沿本次变更的路径检查磁盘，不遍历被忽略目录，也不跟随符号链接或 Windows 目录联接。
 /// 新增路径必须空闲，已有路径必须仍为普通文件。目录与文件互换时不能假设目录内没有本地内容。
-fn protect_path(root: &Path, path: &str, added: bool) -> Result<(), String> {
+pub(super) fn protect_path(root: &Path, path: &str, added: bool) -> Result<(), String> {
     validate_path(path)?;
     let mut actual = root.to_path_buf();
     let mut parts = Path::new(path).components().peekable();

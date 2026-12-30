@@ -100,6 +100,22 @@ impl Sandbox {
         Ok(Self { directory, objects })
     }
 
+    /// 仅供离线模拟。把真实对象目录作为单行备用来源，路径中的冒号或分号不会被拆分。
+    /// 调用者始终在临时裸仓运行对象命令，不使用传输专用的 command（其写入真实对象库）。
+    pub(super) fn simulation(root: &Path) -> Result<Self, String> {
+        let sandbox = Self::prepare(root)?;
+        let source = sandbox.objects.to_str().ok_or(PREPARE)?;
+        if source.contains(['\r', '\n']) {
+            return Err(PREPARE.into());
+        }
+        std::fs::write(
+            sandbox.directory().join("objects/info/alternates"),
+            format!("{source}\n"),
+        )
+        .map_err(|_| PREPARE)?;
+        Ok(sandbox)
+    }
+
     /// 保留真实工作树作为工作目录，确保相对路径的本地远端仍解析到原位置。
     pub(super) fn command(&self, root: &Path) -> Command {
         let mut cmd = isolated(root);

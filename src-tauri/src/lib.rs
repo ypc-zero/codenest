@@ -176,6 +176,20 @@ async fn git_advance_preview(
     .await
 }
 
+/// 在临时对象库模拟将已预览的上游并入当前分支，前端不能指定引用、目录或合并策略。
+#[tauri::command]
+async fn git_merge_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    comparison: git::advance::Comparison,
+) -> Result<git::advance::merge::MergePreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::merge::preview(&dir, &expected, &comparison)
+    })
+    .await
+}
+
 /// 查询本次预览目标侧独有的提交页。翻页不会访问远端或移动分支。
 #[tauri::command]
 async fn git_incoming_page(
@@ -971,6 +985,7 @@ pub fn run() {
             git_commit_staged,
             git_tracking,
             git_advance_preview,
+            git_merge_preview,
             git_incoming_page,
             git_incoming_files,
             git_incoming_diff,

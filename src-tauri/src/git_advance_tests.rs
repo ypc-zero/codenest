@@ -2,6 +2,9 @@
 
 use super::{local_write_tests::writable_fixture, *};
 
+#[path = "git_merge_tests.rs"]
+mod merge_tests;
+
 /// 不可达的演示地址只用于让 Git 解析常规远端跟踪规则。
 const UPSTREAM: &str = "refs/remotes/east/next";
 

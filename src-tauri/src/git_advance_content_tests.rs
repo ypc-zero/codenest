@@ -296,7 +296,7 @@ fn rejects_a_commit_in_place_of_a_file_object() {
         path: "错误类型",
         oid: &fixture.target,
     };
-    let reason = check_targets(fixture.dir.path(), &[wrong]).unwrap_err();
+    let reason = check_targets(git_command(fixture.dir.path()), &[wrong]).unwrap_err();
     assert!(
         reason.contains("对象") && reason.contains("错误类型"),
         "{reason}"

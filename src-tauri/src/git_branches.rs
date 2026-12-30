@@ -237,6 +237,17 @@ pub(super) fn protect_project(
     head: &str,
     target: &str,
 ) -> Result<(), String> {
+    protect_project_in(project, root, head, target, || git_command(root))
+}
+
+/// 目录从真实工作树解析，目标树查询可由临时对象仓提供，以便复用同一套项目入口保护。
+pub(super) fn protect_project_in(
+    project: &Path,
+    root: &Path,
+    head: &str,
+    target: &str,
+    command: impl Fn() -> std::process::Command,
+) -> Result<(), String> {
     if project == root || head == target {
         return Ok(());
     }
@@ -258,7 +269,7 @@ pub(super) fn protect_project(
         )
     };
     // 文件树中仍有该目录时，通常只是内部文件增删；文件、符号链接或子模块不能作为原项目入口。
-    let mut tree = git_command(root);
+    let mut tree = command();
     tree.args(["ls-tree", "-z", "--full-tree", target, "--", relative]);
     let entry = bounded(tree, ERROR_LIMIT, "目标提交的项目目录")?;
     if entry.starts_with(b"040000 tree ") {
@@ -269,7 +280,7 @@ pub(super) fn protect_project(
     }
     // 目标没有这个目录，检查是否会移除其内容，或将任意一级上级目录替换为文件。
     // 比较两棵提交树，不因子目录里本次要保留的未跟踪或新增暂存文件而禁止无关操作。
-    let mut diff = git_command(root);
+    let mut diff = command();
     diff.args([
         "diff",
         "--name-only",

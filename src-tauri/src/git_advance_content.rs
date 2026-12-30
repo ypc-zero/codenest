@@ -36,6 +36,15 @@ struct Changes<'a> {
 /// 从两个端点的净变化中分别收集旧树普通文件、目标树待检出对象。禁用改名检测后，改名拆为删除和新增。
 /// 删除没有目标对象，子模块记录的是另一仓库的提交。目标符号链接的链接文本仍需本地 blob。
 fn parse_changes(raw: &[u8], oid_len: usize) -> Result<Changes<'_>, String> {
+    visit_changes(raw, oid_len, |_, _, _| Ok(()))
+}
+
+/// 同步访问已核实的路径和两侧模式，让模拟合并直接使用同一份原始差异核对覆盖风险。
+fn visit_changes<'a>(
+    raw: &'a [u8],
+    oid_len: usize,
+    mut visit: impl FnMut(&'a str, &str, &str) -> Result<(), String>,
+) -> Result<Changes<'a>, String> {
     if !raw.is_empty() && !raw.ends_with(&[0]) {
         return Err(INVALID_DIFF.into());
     }
@@ -68,6 +77,7 @@ fn parse_changes(raw: &[u8], oid_len: usize) -> Result<Changes<'_>, String> {
                 return Err(INVALID_DIFF.into());
             }
         }
+        visit(path, old_mode, new_mode)?;
         match old_mode {
             "100644" | "100755" => changes.tracked.push(Blob { path, oid: old }),
             "120000" => changes.link_files.push(Blob { path, oid: old }),
@@ -93,11 +103,10 @@ fn batch(mut command: Command, input: Vec<u8>, reason: &str) -> Result<String, S
 }
 
 /// 只读取对象标识和类型，不解压所有目标文件正文。Git 对缺失对象也会成功退出，故须逐行核对响应。
-fn check_targets(root: &Path, targets: &[Blob<'_>]) -> Result<(), String> {
+fn check_targets(mut command: Command, targets: &[Blob<'_>]) -> Result<(), String> {
     if targets.is_empty() {
         return Ok(());
     }
-    let mut command = git_command(root);
     command.args([
         "--no-replace-objects",
         "cat-file",
@@ -211,7 +220,14 @@ pub(super) fn check(root: &Path, head: &str, target: &str) -> Result<(), String>
     if head.len() != target.len() {
         return Err(INVALID_DIFF.into());
     }
-    let mut command = git_command(root);
+    let raw = raw_changes(git_command(root), head, target)?;
+    let changes = parse_changes(&raw, head.len())?;
+    check_targets(git_command(root), &changes.targets)?;
+    check_worktree(root, &changes)
+}
+
+/// 只比较起点和最终树，重命名按增删拆分，保留完整对象标识和原始路径。
+fn raw_changes(mut command: Command, head: &str, target: &str) -> Result<Vec<u8>, String> {
     command.args([
         "--no-replace-objects",
         "diff-tree",
@@ -229,10 +245,39 @@ pub(super) fn check(root: &Path, head: &str, target: &str) -> Result<(), String>
         target,
         "--",
     ]);
-    let raw = bounded(command, STATUS_LIMIT, "快进文件对象清单").map_err(|_| INVALID_DIFF)?;
-    let changes = parse_changes(&raw, head.len())?;
-    check_targets(root, &changes.targets)?;
-    check_worktree(root, &changes)
+    bounded(command, STATUS_LIMIT, "文件对象清单").map_err(|_| INVALID_DIFF.into())
+}
+
+/// 从隔离仓读取合并树及对象，从真实工作树读取被影响的文件。所有路径都检查后才允许裁剪展示清单。
+pub(super) fn merged_paths(
+    root: &Path,
+    head: &str,
+    target: &str,
+    command: impl Fn() -> Command,
+) -> Result<Vec<String>, String> {
+    let raw = raw_changes(command(), head, target)?;
+    let mut paths = Vec::new();
+    let mut incoming = Vec::new();
+    let changes = visit_changes(&raw, head.len(), |path, old, new| {
+        if [old, new]
+            .iter()
+            .any(|mode| matches!(*mode, "120000" | "160000"))
+        {
+            return Err("预计变更涉及链接或子模块，请在终端核对。".into());
+        }
+        super::advance_guard::protect_path(root, path, old == "000000")
+            .map_err(|_| "预计变更可能覆盖已有文件、目录或链接（含被忽略的文件），请先核对。")?;
+        if cfg!(windows) && new != "000000" {
+            incoming.push(path);
+        }
+        paths.push(path.to_owned());
+        Ok(())
+    })?;
+    super::advance_guard::protect_target_paths(incoming)
+        .map_err(|_| "预计变更在 Windows 上存在大小写重名或文件与目录冲突。")?;
+    check_targets(command(), &changes.targets).map_err(|_| "合并树中的文件对象不完整。")?;
+    check_worktree(root, &changes).map_err(|_| "预计变更涉及的本地文件已修改或无法核对。")?;
+    Ok(paths)
 }
 
 #[cfg(test)]

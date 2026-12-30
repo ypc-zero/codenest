@@ -9,6 +9,8 @@ use super::{
     GitDiff, GitRepository, Worktree,
 };
 
+#[path = "git_merge.rs"]
+pub mod merge;
 #[path = "git_advance_transaction.rs"]
 mod transaction;
 use serde::{Deserialize, Serialize};
@@ -37,6 +39,9 @@ pub struct Comparison {
     pub base: Option<String>,
     /// 将比较类型、项目路径、工作树与三个固定端点绑定的只读版本，不用于放行写操作。
     pub version: String,
+    /// 只在上游预览的分叉主方向签发，额外绑定实际跟踪映射，同一提交换上游也须刷新。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merge_version: Option<String>,
     /// 仅首次发布使用全历史和空树基点。普通比较省略该字段，两种取值均参与版本校验。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     initial: bool,
@@ -81,6 +86,7 @@ impl Comparison {
             base,
             version,
             initial: false,
+            merge_version: None,
         }
     }
 
@@ -123,6 +129,7 @@ impl Comparison {
             base: Some(base),
             version,
             initial: true,
+            merge_version: None,
         };
         Ok((comparison, count))
     }
@@ -373,7 +380,18 @@ impl Plan {
         if ancestor.is_none() || self.pair.head == self.pair.target {
             return Err("无法确认当前提交是上游的祖先，请刷新后重新预览。".into());
         }
-        // 工作区的普通 status 和用户自己的 Git 可能启用了替换对象。它们与原始提交树不一定一致。
+        self.verify_history(root)?;
+        advance_guard::check(
+            project,
+            root,
+            &self.snapshot,
+            &self.pair.head,
+            &self.pair.target,
+        )
+    }
+
+    /// 快进与普通合并模拟都要求原始提交关系与用户在当前仓库看到的历史一致。
+    fn verify_history(&self, root: &Path) -> Result<(), String> {
         let replacements = tracking::line(
             root,
             &[
@@ -393,13 +411,7 @@ impl Plan {
         {
             return Err("仓库使用替换引用或自定义提交关系，请在终端核对后处理。".into());
         }
-        advance_guard::check(
-            project,
-            root,
-            &self.snapshot,
-            &self.pair.head,
-            &self.pair.target,
-        )
+        Ok(())
     }
 }
 
@@ -407,7 +419,7 @@ impl Plan {
 pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String> {
     let plan = Plan::read(project, expected)?;
     let root = Path::new(&plan.snapshot.root);
-    let (comparison, reverse) = Comparison::for_branches(
+    let (mut comparison, reverse) = Comparison::for_branches(
         project,
         root,
         &plan.pair.head,
@@ -415,6 +427,9 @@ pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String>
         plan.ahead,
         plan.behind,
     );
+    if reverse.is_some() {
+        comparison.merge_version = Some(merge::version(project, &plan, &comparison));
+    }
     let blocked_reason = plan.ready(project).err();
     let token = blocked_reason.is_none().then(|| plan.token(project));
     Ok(AdvancePreview {
