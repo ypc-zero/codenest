@@ -193,3 +193,27 @@ fn clean_no_commit_merge_is_pending_and_read_only() {
     );
     assert_eq!(contents(root), before);
 }
+
+/// 旧页面的暂存和取消暂存请求可能在外部合并开始后才抵达，此时普通路径也必须保持只读。
+#[test]
+fn pending_merge_rejects_both_index_directions() {
+    let repo = diverged("sha1");
+    let root = repo.path();
+    sample(root, &["merge", "--no-commit", "-Xours", "side"], 0);
+    fs::write(root.join("external"), "staged").unwrap();
+    sample(root, &["add", "external"], 0);
+    fs::write(root.join("external"), "unstaged").unwrap();
+    let snapshot = repository(root).unwrap();
+    let before = contents(root);
+    let changes: Vec<_> = snapshot
+        .changes
+        .iter()
+        .filter(|row| row.path == "external")
+        .collect();
+    assert_eq!(changes.len(), 2);
+    for row in changes {
+        let reason = crate::git::write::set_staged(root, row, &snapshot.write_token).unwrap_err();
+        assert!(reason.contains("只读"), "{reason}");
+        assert_eq!(contents(root), before);
+    }
+}

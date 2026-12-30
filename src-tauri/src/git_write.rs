@@ -395,6 +395,12 @@ pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<
     if change.status == 'U' {
         return Err("文件存在未解决的冲突，请先完成冲突处理。".into());
     }
+    // 合并标记不属于工作台写入令牌。旧页面即使仍持有匹配的索引版本，也不能暂存普通文件。
+    if snapshot.merge_state.is_some() {
+        return Err(
+            "Git 操作进行中或现场无法确认，改动只读。请先备份期间的编辑并核对状态。".into(),
+        );
+    }
     let mut paths = vec![change.path.as_str()];
     if change.status == 'R' {
         if let Some(old) = change.original_path.as_deref() {
@@ -424,6 +430,10 @@ pub fn set_staged(project: &Path, change: &GitChange, expected: &str) -> Result<
             "此路径存在文件与目录冲突，会连带修改其他暂存项。原暂存区已保留，请在终端核对。".into(),
         );
     }
+    // 内容转换期间外部客户端可能创建合并等标记，发布临时索引前再核对一次。
+    if active_operation(&edit.git_dir)?.is_some() {
+        return Err("Git 操作状态已变化，原暂存区已保留，请刷新。".into());
+    }
     edit.install(None)
 }
 
@@ -449,6 +459,9 @@ pub fn commit(
     }
     if snapshot.changes.iter().any(|item| item.status == 'U') {
         return Err("暂存区有未解决的冲突，请先处理冲突。".into());
+    }
+    if snapshot.merge_state.is_some() {
+        return Err("Git 操作进行中或现场无法确认，暂不能创建普通提交。".into());
     }
     if !snapshot
         .changes
