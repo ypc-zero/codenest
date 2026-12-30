@@ -29,7 +29,7 @@ const RECOVERY: &str =
 type FileId = (u64, u64);
 
 /// 用打开的句柄检查真实文件类型，拒绝硬链接、符号链接、目录联接及其他重解析点。
-fn identity(file: &File, directory: bool) -> Result<FileId, String> {
+pub(super) fn identity(file: &File, directory: bool) -> Result<FileId, String> {
     let meta = file.metadata().map_err(|_| UNSAFE)?;
     if is_link(&meta)
         || !(if directory {
@@ -67,7 +67,11 @@ fn identity(file: &File, directory: bool) -> Result<FileId, String> {
 }
 
 /// 先排除特殊文件，再核对实际打开的对象。清理时 Windows 持有删除权限并拒绝并发写入和换名。
-fn open_checked(path: &Path, directory: bool, cleanup: bool) -> Result<(File, FileId), String> {
+pub(super) fn open_checked(
+    path: &Path,
+    directory: bool,
+    cleanup: bool,
+) -> Result<(File, FileId), String> {
     let entry = fs::symlink_metadata(path).map_err(|_| UNSAFE)?;
     if is_link(&entry)
         || !(if directory {

@@ -2,6 +2,8 @@
 //! 才能用一次禁止替换的同卷重命名公开工作树。取消、失败和提前返回都遵守同一清理边界。
 
 use super::{is_link, validate_path};
+// 恢复副本也需要按父句柄独占创建目录，只共享创建和身份核对，不开放暂存区的清理操作。
+pub(super) use platform::{create as create_directory, identity as handle_identity};
 use std::{
     fs::{self, File},
     io,
@@ -37,16 +39,16 @@ pub(super) fn identity(path: &Path) -> Result<DirectoryId, String> {
 
 /// 从盘根逐级打开，保证遇到重解析点时还未探测它的下级路径。
 #[derive(Debug)]
-struct Parent {
+pub(super) struct Parent {
     /// 已核实的直接父目录，创建暂存区和发布时都以该句柄为基准。
-    directory: File,
+    pub(super) directory: File,
     /// Windows 传输期间不共享删除权限，避免任何一级目录被改名换走。
-    _ancestors: Vec<File>,
+    pub(super) _ancestors: Vec<File>,
 }
 
 impl Parent {
     /// 不用 canonicalize 跟随未知入口，也不将 Windows 长路径前缀带入 Git 或预览。
-    fn open(path: &Path) -> Result<Self, String> {
+    pub(super) fn open(path: &Path) -> Result<Self, String> {
         let raw = path.to_str().ok_or(LOCAL)?;
         if !path.is_absolute()
             || raw.starts_with("//")
@@ -384,7 +386,7 @@ mod platform {
     }
 
     /// 文件系统不支持可靠文件身份时直接拒绝本次操作。
-    pub(super) fn identity(file: &File) -> Result<Identity, String> {
+    pub(in crate::git) fn identity(file: &File) -> Result<Identity, String> {
         let mut info = FILE_ID_INFO::default();
         // SAFETY: 使用存活的文件句柄和与 FileIdInfo 匹配的结构体及其实际大小。
         let ok = unsafe {
@@ -413,7 +415,7 @@ mod platform {
     }
 
     /// 通过 FILE_CREATE 独占新建，并在同一次调用中拿到不共享删除权限的目录句柄。
-    pub(super) fn create(parent: &File, root: &Path) -> io::Result<File> {
+    pub(in crate::git) fn create(parent: &File, root: &Path) -> io::Result<File> {
         let mut name: Vec<u16> = root.file_name().unwrap().encode_wide().collect();
         // 此处名称只来自固定前缀和 UUID，长度远低于 UNICODE_STRING 的 16 位字节上限。
         let size = (name.len() * size_of::<u16>()) as u16;
@@ -575,7 +577,7 @@ mod platform {
     }
 
     /// 从保留的目录描述符读取身份，目录项增减不影响已有确认。
-    pub(super) fn identity(file: &File) -> Result<Identity, String> {
+    pub(in crate::git) fn identity(file: &File) -> Result<Identity, String> {
         let info = file.metadata().map_err(|_| CHANGED)?;
         Ok((info.dev(), info.ino(), info.created().ok()))
     }
@@ -596,7 +598,7 @@ mod platform {
     }
 
     /// 独占新建仅用户可访问的目录。平台没有禁止替换的原子接口时，在传输前拒绝操作。
-    pub(super) fn create(parent: &File, root: &Path) -> io::Result<File> {
+    pub(in crate::git) fn create(parent: &File, root: &Path) -> io::Result<File> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return Err(io::ErrorKind::Unsupported.into());
         }

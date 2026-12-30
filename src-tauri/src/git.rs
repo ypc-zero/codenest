@@ -55,6 +55,8 @@ pub mod push;
 mod push_target;
 #[path = "git_push_wire.rs"]
 mod push_wire;
+#[path = "git_recovery_export.rs"]
+pub(super) mod recovery_export;
 #[path = "git_tracking.rs"]
 pub mod tracking;
 #[path = "git_transfer.rs"]
