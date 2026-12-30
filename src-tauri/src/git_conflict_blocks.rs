@@ -55,9 +55,14 @@ fn marker_symbol(row: &str, line: usize) -> Result<Option<u8>, String> {
         return Ok(None);
     };
     let width = row.bytes().take_while(|&byte| byte == symbol).count();
+    // Markdown 引用、表格、TypeScript 联合类型及双字符运算符都可能从行首开始。
+    // 单双字符即使独占整行或后跟空格，也按正文保留。
+    if width <= 2 {
+        return Ok(None);
+    }
     let suffix = &row[width..];
     if width < MARKER_WIDTH && !suffix.is_empty() && !suffix.starts_with(char::is_whitespace) {
-        // 例如 HTML 标签和比较运算符，既未达到默认宽度，也没有标记与标签的分界。
+        // 短符号串与正文相连（例如 ===value），没有标记与标签的分界。
         return Ok(None);
     }
     if width != MARKER_WIDTH {
@@ -248,10 +253,26 @@ mod tests {
         }
     }
 
+    /// 常见 Markdown 和 TypeScript 行首符号在块外、上下两侧及基底中都应保留原文。
+    #[test]
+    fn preserves_short_punctuation_as_text() {
+        let markdown = "> 正文\n>> 嵌套引用\n| 甲 |\n| --- |\n";
+        let code = "| '甲'\n| '乙'\n|\n|| other\n< T\n<< 1\n= value\n== rhs\n";
+        let text = format!("{markdown}<<<<<<< HEAD\n{code}||||||| base\n{markdown}=======\n{markdown}>>>>>>> topic\n{code}");
+        let blocks = parse(&text).unwrap();
+        assert_eq!(blocks.len(), 1);
+        let block = &blocks[0];
+        assert_eq!(&text[..block.start], markdown);
+        assert_eq!(block.first, code);
+        assert_eq!(block.base.as_deref(), Some(markdown));
+        assert_eq!(block.second, markdown);
+        assert_eq!(&text[block.end..], code);
+    }
+
     /// 长短标记都不得按前七个字符截取，内嵌的非标准分隔线也不能作为普通正文放过。
     #[test]
     fn rejects_nonstandard_widths() {
-        for width in [1, 2, 3, 5, 6, 8, 12] {
+        for width in [3, 4, 5, 6, 8, 12] {
             for symbol in ["<", "|", "=", ">"] {
                 let row = symbol.repeat(width);
                 let text = format!("<<<<<<< HEAD\n{row}\n=======\n>>>>>>> branch\n");
