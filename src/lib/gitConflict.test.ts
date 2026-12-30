@@ -68,7 +68,7 @@ describe('冲突详情桌面边界与只读预览', () => {
       const detail = await git.loadGitConflictDetail('样例', item.path, '')
       expect(detail.path).toBe(item.path)
       if (item.path === 'src/layout.css') {
-        expect(detail.draft?.blocks.map(block => block.base)).toEqual(['  gap: 8px;\n', null])
+        expect(detail.draft?.blocks.map(block => block.base)).toEqual(['  gap: 8px;\n', '  padding: 4px;\n'])
         expect(detail.draft?.token).toBeTruthy()
         expect((await git.loadGitConflictDetail('样例', item.path, '')).draft).toEqual(detail.draft)
       } else expect(detail.draftNote).toBeTruthy()

@@ -26,18 +26,19 @@ const samples: GitConflictDetail[] = [
     working: {
       kind: 'patch',
       content: [
-        'diff --cc src/layout.css', '@@@ -1,5 -1,5 +1,15 @@@', '  .panel {',
+        'diff --cc src/layout.css', '@@@ -1,5 -1,5 +1,17 @@@', '  .panel {',
         '++<<<<<<< HEAD', ' +  gap: 6px;', '++||||||| base', '++  gap: 8px;', '++=======',
         '+   gap: 10px;', '++>>>>>>> feature/layout', '    display: grid;',
-        '++<<<<<<< HEAD', ' +  padding: 6px;', '++=======', '+   padding: 8px;', '++>>>>>>> feature/layout', '  }',
+        '++<<<<<<< HEAD', ' +  padding: 6px;', '++||||||| base', '++  padding: 4px;',
+        '++=======', '+   padding: 8px;', '++>>>>>>> feature/layout', '  }',
       ].join('\n'),
     },
-    // 同一文件含有和不含基底的标记，末行无换行，便于核对两块之间和文件两端的原文。
+    // 与桌面解析器一致，两个块均使用 diff3，保留文件末行无换行的状态。
     draft: {
       token: 'layout-demo',
       blocks: [
         { line: 2, before: '.panel {\n', first: '  gap: 6px;\n', second: '  gap: 10px;\n', base: '  gap: 8px;\n' },
-        { line: 10, before: '  display: grid;\n', first: '  padding: 6px;\n', second: '  padding: 8px;\n', base: null },
+        { line: 10, before: '  display: grid;\n', first: '  padding: 6px;\n', second: '  padding: 8px;\n', base: '  padding: 4px;\n' },
       ],
       tail: '}',
     },
