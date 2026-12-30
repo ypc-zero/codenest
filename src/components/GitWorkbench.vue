@@ -2,7 +2,7 @@
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import {
-  ArrowLeft, CheckCircle2, CodeXml, Copy, FileText, FolderOpen, GitBranch,
+  ArrowLeft, CheckCircle2, CodeXml, Copy, Files, FileText, FolderOpen, GitBranch,
   GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert, UserRound,
 } from '@lucide/vue'
 import { projectName } from '@/lib/projects'
@@ -16,6 +16,7 @@ import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
 import { useGitMergeRecovery } from '@/composables/useGitMergeRecovery'
+import { useGitRecoveryPreview } from '@/composables/useGitRecoveryPreview'
 import GitBranchMenu from './GitBranchMenu.vue'
 import GitRemoteMenu from './GitRemoteMenu.vue'
 import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
@@ -32,6 +33,8 @@ import type { GitTabStatus } from '@/lib/gitTabs'
 const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
 /** 仅发现待核对备份时加载弹窗，普通工作树不需要这个分块。 */
 const GitMergeRecoveryDialog = defineAsyncComponent(() => import('./GitMergeRecoveryDialog.vue'))
+/** 首次打开恢复预览时加载，关闭后保留实例以处理焦点返回。 */
+const GitRecoveryPreviewDialog = defineAsyncComponent(() => import('./GitRecoveryPreviewDialog.vue'))
 
 /** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
 const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
@@ -104,6 +107,21 @@ const recoveryTrigger = ref<HTMLButtonElement>()
 const recovery = useGitMergeRecovery({
   project: () => props.project, active: () => props.active && currentView.value === 'changes', repository, updating,
 })
+/** 独立入口不依赖合并标记、当前视图或仓库读取结果。 */
+const previewTrigger = ref<HTMLButtonElement>()
+const previewVisited = ref(false)
+const recoveryPreview = useGitRecoveryPreview(() => props.active, () => props.project)
+
+/** 只接受当前导出成功页的回执，先退出原弹窗，关闭预览后统一回到顶栏。 */
+function showRecoveryPreview(source?: string) {
+  if (!props.active || recoveryPreview.opened.value) return
+  if (source) {
+    if (!recovery.opened.value || source !== recovery.destination.value) return
+    recovery.close()
+  }
+  previewVisited.value = true
+  void recoveryPreview.open(source)
+}
 /** 结论限定在索引和操作标记，不承诺内容正确、可继续或能恢复到合并前。 */
 const operationTitles: Record<GitMergeState['phase'], string> = {
   /** 可从未解决组查看冲突详情。 */ conflicted: '普通合并中，仍有未解决的冲突',
@@ -358,6 +376,8 @@ onUnmounted(() => {
         <span v-if="previewGit" class="tag warn">只读演示</span>
       </div>
       <div class="git-bar-r">
+        <button ref="previewTrigger" type="button" class="btn ghost xs" aria-haspopup="dialog" title="从已导出的合并备份预览原文件"
+          :disabled="!active" @click="showRecoveryPreview()"><Files class="ic ic-sm" />恢复预览</button>
         <button v-if="repository" type="button" class="btn ghost xs icon" aria-label="配置提交身份" title="查看或设置此仓库的提交身份"
           :disabled="updating || !active" @click="editIdentity"><UserRound class="ic ic-sm" /></button>
         <button v-for="tool in shortcuts" :key="tool.id" type="button" class="btn ghost xs icon"
@@ -506,7 +526,10 @@ onUnmounted(() => {
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
     <GitMergeRecoveryDialog v-if="mergeState?.phase === 'recovery'" :state="recovery"
-      @restore-focus="active && currentView === 'changes' && recoveryTrigger?.focus({ preventScroll: true })" />
+      @preview="showRecoveryPreview"
+      @restore-focus="active && !recoveryPreview.opened.value && currentView === 'changes' && recoveryTrigger?.focus({ preventScroll: true })" />
+    <GitRecoveryPreviewDialog v-if="previewVisited" :state="recoveryPreview"
+      @restore-focus="active && !recovery.opened.value && previewTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
     <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="remoteMenu?.focusTrigger()" />
@@ -566,8 +589,12 @@ onUnmounted(() => {
 .identity-summary.attention { color:var(--warn-ink); background:var(--warn-bg); }
 .git-menu-shield { position: fixed; inset: 0; z-index: 95; }
 .commit-bar { align-items: center; }
-@container (max-width: 580px) {
+/* 预留两组工具的空间，窄工作台先换行，仍保留恢复预览的文字入口。 */
+@container (max-width: 710px) {
   .git-bar-l { flex-basis: 100%; }
+  .git-bar-r { flex-wrap: wrap; }
+}
+@container (max-width: 580px) {
   .git-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: 38% minmax(0, 1fr); }
   .split-handle { display: none; }
   .git-files { border-bottom: 1px solid var(--line); }

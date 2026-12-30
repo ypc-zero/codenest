@@ -4,6 +4,7 @@ import type { HistoryCommit, HistoryFile, HistoryRefs } from './gitHistory'
 import type { AdvancePreview, IncomingComparison } from './gitAdvance'
 import type { GitMergePreview } from './gitMerge'
 import type { MergeRecovery } from './gitMergeRecovery'
+import type { RecoveryPreview } from './gitRecoveryPreview'
 import type { PushPreview } from './gitPush'
 import type { GitDirectory, GitIdentity } from './gitSetup'
 import type { FetchPreview, GitTracking } from './gitRemote'
@@ -53,7 +54,7 @@ export function previewRepository(): GitRepository {
 /** 备份核对演示覆盖等长修改、空文件和缺失，实际 HEAD 仍停在本地端。 */
 export function previewRecovery(): MergeRecovery {
   return {
-    root: repository.root, token: 'preview-recovery', head: mergeOid, target: upstreamOid,
+    version: 2, root: repository.root, token: 'preview-recovery', head: mergeOid, target: upstreamOid,
     commit: 'b4'.repeat(20), currentHead: mergeOid, indexStatus: 'changed',
     files: [
       { path: 'src/theme.css', before: 20, current: 20, status: 'changed' },
@@ -62,6 +63,15 @@ export function previewRecovery(): MergeRecovery {
       { path: 'src/base.css', before: 82, current: 82, status: 'same' },
       { path: 'docs/notes.md', before: null, current: null, status: 'absent' },
     ],
+  }
+}
+
+/** 复用现场样本的原件，浏览器演示不读取用户的导出目录。 */
+export function previewExportedRecovery(): RecoveryPreview {
+  const { version, head, target, commit, files } = previewRecovery()
+  return {
+    version, head, target, commit, source: '演示目录/合并备份', token: 'preview-only', indexSize: 512,
+    files: files.map(({ path, before }) => ({ path, size: before })),
   }
 }
 
