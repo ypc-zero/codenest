@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
 import {
   ArrowLeft, CheckCircle2, CodeXml, Copy, FileText, FolderOpen, GitBranch,
@@ -21,12 +21,14 @@ import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
 import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
 import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
-import GitAdvanceDialog from './GitAdvanceDialog.vue'
 import { useGitAdvance } from '@/composables/useGitAdvance'
 import { useGitRemote } from '@/composables/useGitRemote'
 import { openGitFile, previewGit, type GitChange, type GitLayer, type GitMergeState } from '@/lib/git'
 import type { Project } from '@/lib/types'
 import type { GitTabStatus } from '@/lib/gitTabs'
+
+/** 首次打开 Git 工作台时加载比较与合并弹窗，避免首页提前解析。弹窗关闭动画期间保留实例以恢复焦点。 */
+const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
 
 /** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
 const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
