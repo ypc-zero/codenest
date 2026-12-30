@@ -60,3 +60,18 @@ export async function readRecoveryDiff(projectId: string, token: string, path: s
   }
   return result
 }
+
+/** 在选择目录和最终调用前分别检查，演示模式永不获得真实写入入口。 */
+export function recoveryExportAvailable() {
+  return !previewGit && isTauri()
+}
+
+/** 只传原生选择的父目录。子目录由桌面端新建，回执不明时不能猜路径或补发。 */
+export async function exportRecovery(projectId: string, token: string, parent: string) {
+  if (!recoveryExportAvailable()) throw new Error('请在桌面应用中导出备份。')
+  const path = await invoke<string>('git_merge_recovery_export', { projectId, token, parent })
+  if (typeof path !== 'string' || !path.trim() || path === parent) {
+    throw new Error('未收到新目录路径，请先检查所选父目录，不要直接重试。')
+  }
+  return path
+}

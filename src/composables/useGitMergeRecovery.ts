@@ -1,6 +1,9 @@
 import { computed, ref, shallowRef, watch, type Ref } from 'vue'
 import type { GitDiff, GitRepository } from '@/lib/git'
-import { readRecovery, readRecoveryDiff, type MergeRecovery, type RecoveryFile } from '@/lib/gitMergeRecovery'
+import {
+  exportRecovery, readRecovery, readRecoveryDiff, recoveryExportAvailable, type MergeRecovery, type RecoveryFile,
+} from '@/lib/gitMergeRecovery'
+import { chooseDirectory } from './useWorkspace'
 
 /** 每个工作台标签独享一份核对结果。原生目录选择返回时会触发窗口同步，只按实际版本判断过期。 */
 export function useGitMergeRecovery(ctx: {
@@ -17,18 +20,28 @@ export function useGitMergeRecovery(ctx: {
   const reading = ref(false)
   const comparing = ref(false)
   const problem = ref('')
+  /** 选择器只能确定父目录，不构成导出授权。最终路径只使用桌面端的成功回执。 */
+  const choosing = ref(false)
+  const parent = ref('')
+  const exporting = ref(false)
+  const destination = ref('')
   /** 任一时刻只接收最后一次请求，重复选择同名路径也不复用旧响应。 */
   let sequence = 0
   /** 限定在当前有备份的工作树，不能通过残留的按钮或快捷键跨项目查询。 */
   const root = computed(() => ctx.active() && ctx.repository.value?.mergeState?.phase === 'recovery'
     ? ctx.repository.value.root : null)
-  const ready = computed(() => !!root.value && !ctx.updating.value && !reading.value)
+  /** 原生选择和导出期间暂停其他请求，确认页只允许返回或明确确认。 */
+  const idle = computed(() => !!root.value && !ctx.updating.value && !reading.value && !choosing.value && !exporting.value)
+  const ready = computed(() => idle.value && !parent.value)
+  const canExport = computed(() => idle.value && !!report.value && !comparing.value && !destination.value && recoveryExportAvailable())
 
   /** 清除令牌、文件正文和等待状态，失败后只允许重新核对。 */
   function reset(message = '') {
     sequence++
     report.value = selected.value = diff.value = null
     reading.value = comparing.value = false
+    choosing.value = exporting.value = false
+    parent.value = destination.value = ''
     problem.value = message
   }
 
@@ -73,11 +86,50 @@ export function useGitMergeRecovery(ctx: {
     }
   }
 
+  /** 目录选择器可取消，选择期间关闭、切仓或发生版本变化均丢弃返回的路径。 */
+  async function chooseParent() {
+    if (!canExport.value || parent.value) return
+    const request = ++sequence
+    choosing.value = true
+    try {
+      const path = await chooseDirectory('选择新建备份目录的父目录')
+      if (request === sequence && path?.trim()) parent.value = path
+    } catch (error) {
+      if (request === sequence) reset('无法选择父目录，' + String(error))
+    } finally {
+      if (request === sequence) choosing.value = false
+    }
+  }
+
+  /** 取消确认要重新选目录，不能沿用前一次路径。 */
+  function back() {
+    if (!exporting.value) parent.value = ''
+  }
+
+  /** 最终确认只消费一次。即使失去焦点或发生错误，也不自动重试写入。 */
+  async function confirm() {
+    if (!canExport.value || !parent.value || !report.value) return
+    const request = ++sequence
+    exporting.value = true
+    try {
+      const path = await exportRecovery(ctx.project().id, report.value.token, parent.value)
+      if (request !== sequence) return
+      reset()
+      destination.value = path
+    } catch (error) {
+      if (request === sequence) reset(String(error))
+    }
+  }
+
   // 后台同步会在同一轮更新中先清空再替换仓库，等这一轮完成后再比较标量。
   watch([() => ctx.project().id, () => ctx.project().path, root], close)
   watch(() => ctx.repository.value?.writeToken, () => {
-    if (opened.value) reset('工作树状态已变化，请重新核对备份。')
+    // 已确认的导出由桌面端最终复核，不能因后台同步丢失回执或误以为可以重试。
+    if (opened.value && !exporting.value && !destination.value) reset('工作树状态已变化，请重新核对备份。')
   })
 
-  return { opened, report, selected, diff, reading, comparing, problem, ready, inspect, select, close }
+  return {
+    opened, report, selected, diff, reading, comparing, problem, ready, inspect, select, close,
+    choosing, parent, exporting, destination, canExport, chooseParent, back, confirm,
+  }
 }

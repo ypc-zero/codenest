@@ -3,12 +3,14 @@ import { effectScope, h, nextTick, ref } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { useGitMergeRecovery } from '@/composables/useGitMergeRecovery'
+import { chooseDirectory } from '@/composables/useWorkspace'
 import type { GitRepository } from '@/lib/git'
 import type { MergeRecovery } from '@/lib/gitMergeRecovery'
 import GitMergeRecoveryDialog from './GitMergeRecoveryDialog.vue'
 
 /** 只替换原生边界和服务端没有的 Portal 挂载点，保留命令封装与真实模板。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
+vi.mock('@/composables/useWorkspace', () => ({ chooseDirectory: vi.fn() }))
 vi.mock('reka-ui', async original => {
   const { defineComponent } = await import('vue')
   /** 将对话框插槽留在渲染树内，便于断言标题、按钮与差异内容。 */
@@ -157,5 +159,110 @@ describe('合并备份核对', () => {
     expect(state.report.value).toBeNull()
     await state.inspect()
     expect(state.problem.value).toBe('')
+  })
+
+  it('取消选择和返回均不写入，确认只消费一次并保留完整的原生回执', async () => {
+    const { state, render, repository, updating } = mount()
+    const parent = 'D:/私人目录/备份'
+    const destination = parent + '/新建的保全目录-001'
+    const receipt = pending<string>()
+    vi.mocked(invoke).mockResolvedValueOnce(report).mockReturnValueOnce(receipt.promise)
+    vi.mocked(chooseDirectory).mockResolvedValueOnce(null).mockResolvedValue(parent)
+    await state.inspect()
+    await state.chooseParent()
+    await state.confirm()
+    expect(state.parent.value).toBe('')
+    await state.chooseParent()
+    const review = await render()
+    for (const text of [parent, '明文', '原索引', '编号副本', '不包含当前编辑', '不恢复', '不修改源备份', '确认导出']) {
+      expect(review).toContain(text)
+    }
+    state.back()
+    await state.confirm()
+    await state.chooseParent()
+    // 目录选择器返回后窗口同步可能仍在进行，同版同步结束前不允许发送命令。
+    updating.value = true
+    await state.confirm()
+    expect(invoke).toHaveBeenCalledTimes(1)
+    repository.value = { ...repository.value }
+    await nextTick()
+    updating.value = false
+    const writing = state.confirm()
+    await state.confirm()
+    await state.inspect()
+    state.back()
+    expect(vi.mocked(invoke).mock.calls[1]).toEqual(['git_merge_recovery_export', {
+      projectId: '甲', token: report.token, parent,
+    }])
+    expect(await render()).toContain('正在复核并导出备份')
+    receipt.resolve(destination)
+    await writing
+    expect(await render()).toContain(destination)
+    expect(state.report.value).toBeNull()
+    await state.confirm()
+    expect(invoke).toHaveBeenCalledTimes(2)
+  })
+
+  it.each(['关闭', '版本变化', '切换项目'])('选择父目录时%s，迟到路径不能用于导出', async change => {
+    const { state, repository, project } = mount()
+    const picker = pending<string>()
+    vi.mocked(invoke).mockResolvedValueOnce(report)
+    vi.mocked(chooseDirectory).mockReturnValueOnce(picker.promise)
+    await state.inspect()
+    const choosing = state.chooseParent()
+    if (change === '关闭') state.close()
+    if (change === '版本变化') repository.value.writeToken = '已更新'
+    if (change === '切换项目') project.value.id = '乙'
+    await nextTick()
+    picker.resolve('D:/不应写入')
+    await choosing
+    await state.confirm()
+    expect(state.parent.value).toBe('')
+    expect(state.report.value).toBeNull()
+    expect(invoke).toHaveBeenCalledTimes(1)
+  })
+
+  it('过期错误撤销确认，重新核对后不自动补发导出', async () => {
+    const { state, render } = mount()
+    vi.mocked(invoke).mockResolvedValueOnce(report).mockRejectedValueOnce('备份已变化').mockResolvedValueOnce(report)
+    vi.mocked(chooseDirectory).mockResolvedValueOnce('D:/导出')
+    await state.inspect()
+    await state.chooseParent()
+    await state.confirm()
+    expect(await render()).toContain('备份已变化')
+    expect(state.parent.value).toBe('')
+    await state.inspect()
+    await state.confirm()
+    expect(invoke).toHaveBeenCalledTimes(3)
+  })
+
+  it('切仓后旧导出回执不能出现在新工作树中', async () => {
+    const { state, project } = mount()
+    const receipt = pending<string>()
+    vi.mocked(invoke).mockResolvedValueOnce(report).mockReturnValueOnce(receipt.promise).mockResolvedValueOnce(report)
+    vi.mocked(chooseDirectory).mockResolvedValueOnce('D:/导出')
+    await state.inspect()
+    await state.chooseParent()
+    const writing = state.confirm()
+    project.value.id = '乙'
+    await nextTick()
+    await state.inspect()
+    receipt.resolve('D:/导出/甲')
+    await writing
+    expect(state.destination.value).toBe('')
+    expect(state.report.value).toBe(report)
+  })
+
+  it('浏览器演示使用隔离样本，禁止原生读取和导出', async () => {
+    vi.resetModules()
+    vi.stubGlobal('window', { location: { search: '?previewGit=1&setup=recovery' } })
+    vi.mocked(isTauri).mockReturnValue(false)
+    const api = await import('@/lib/gitMergeRecovery')
+    const sample = await api.readRecovery('演示', '演示工作树')
+    expect(await api.readRecoveryDiff('演示', sample.token, sample.files[0].path)).toMatchObject({ kind: 'patch' })
+    expect(api.recoveryExportAvailable()).toBe(false)
+    await expect(api.exportRecovery('演示', sample.token, 'D:/导出')).rejects.toThrow('桌面应用')
+    expect(invoke).not.toHaveBeenCalled()
+    expect(chooseDirectory).not.toHaveBeenCalled()
   })
 })
