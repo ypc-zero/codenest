@@ -584,6 +584,7 @@ describe('工作台推送、首次发布与跟踪读回', () => {
       /** 选中侧与文件列表必须同步，未选方向的提交不可混入。 */
       const summary = await render()
       expect(summary).toContain('选择独有历史')
+      expect(summary.includes('合并预检')).toBe(mode === 'advance')
       expect(summary).toMatch(new RegExp('side-' + side + '[^>]*aria-pressed="true"'))
       expect(summary).toContain(nameOf(range) + '独有提交')
       expect(summary).toContain('旧名.txt → ' + nameOf(range) + '文件.txt')
@@ -651,6 +652,7 @@ describe('工作台推送、首次发布与跟踪读回', () => {
     /** 用原有桌面选择器核对共享视图的上游方向与操作。 */
     const html = await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
     for (const text of ['上游预览', '上游独有提交', '上游文件变化', '快进当前分支…']) expect(html).toContain(text)
+    expect(html).not.toContain('合并预检')
     expect(html).not.toContain('推送当前分支')
     dialog.review()
     expect(await renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))).toContain('确认快进')

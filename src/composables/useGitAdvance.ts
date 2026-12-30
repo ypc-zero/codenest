@@ -6,6 +6,7 @@ import {
   type AdvancePreview, type AdvanceRequest,
 } from '@/lib/gitAdvance'
 import type { HistoryCommit, HistoryFile } from '@/lib/gitHistory'
+import { previewGitMerge, type GitMergePreview } from '@/lib/gitMerge'
 import { cancelGitPush, previewGitPublish, previewGitPush, type PublishRequest, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitCommitDetail } from './useGitCommitDetail'
 
@@ -55,6 +56,12 @@ interface PreviewStamp {
   /** 同一次本地引用读回的序号，防止在新上游上复用旧预览。 */ revision: number
 }
 
+/** 预检页独占一种状态，重试立即移除上次的路径或错误。null 表示仍在浏览双向比较。 */
+export type MergePanel =
+  /** 只等待本次请求，允许取消显示。 */ | { status: 'loading' }
+  /** 已通过工作树、分支及两端完整标识校验的结果。 */ | { status: 'ready'; result: GitMergePreview }
+  /** IPC 失败或响应失配，不能据此推断冲突。 */ | { status: 'error'; message: string }
+
 /** 取消请求只允许发往原始项目和本次已确认的操作，不引用此后激活的标签。 */
 interface PendingPush {
   /** 发送推送命令时所在项目的稳定标识。 */ projectId: string
@@ -76,8 +83,8 @@ function matchesReverse(view: AdvancePreview) {
   /** 两端和可用基点必须是同一种对象格式的不同提交，全零占位只用于首次发布。 */
   const commits = base === null ? [head, target] : [head, target, base]
   return Number.isSafeInteger(ahead) && ahead > 0 && Number.isSafeInteger(behind) && behind > 0
-    && commits.every(oid => fullOid.test(oid) && oid.length === head.length && !/^0+$/.test(oid))
-    && new Set(commits).size === commits.length
+    && commits.every(oid => typeof oid === 'string' && fullOid.test(oid) && oid.length === head.length && !/^0+$/.test(oid))
+    && new Set(commits.map(oid => oid.toLowerCase())).size === commits.length
     && (reverse.initial === undefined || reverse.initial === false)
     && reverse.head === target && reverse.target === head && reverse.base === base
     && !!version?.trim() && !!reverse.version?.trim() && reverse.version !== version
@@ -233,6 +240,45 @@ export function useGitAdvance(ctx: AdvanceContext) {
   /** 两个确认按钮和最终写入口都使用同一套实时校验结果。 */
   const canConfirm = computed(() => canAdvance.value || canPush.value || canPublish.value)
 
+  /** 预检只使用已核对的上游分叉快照。浏览器演示没有写入版本，桌面则必须与仓库版本一致。 */
+  const canPreviewMerge = computed(() => {
+    /** 主范围排除当前 HEAD、指向固定上游。浏览侧的 comparison 可能恰好相反。 */
+    const view = preview.value
+    /** 工作树换分支或重新读回后，禁止沿用同名项目的旧快照。 */
+    const repo = ctx.repository.value
+    return opened.value && ctx.active() && direction.value === 'advance' && !ctx.updating.value
+      && !checking.value && !applying.value && !confirming.value && !problem.value
+      && !!view?.reverse && !('remote' in view) && !!view.upstream?.trim() && !!view.root?.trim() && !!view.branch?.trim()
+      && repo?.headState === 'branch' && repo.root === view.root && repo.branch === view.branch
+      && ctx.revision.value === view.revision && repo.writeToken === view.expected && (previewGit || !!view.expected?.trim())
+      && matchesDirection(view) && matchesReverse(view)
+  })
+  /** 每次发起都生成新的等待对象，用对象身份隔离同一快照上的取消、重试和迟到回包。 */
+  const mergePanel = shallowRef<MergePanel | null>(null)
+
+  /** 仅取消显示，原生端自行完成临时对象清理。保留原有提交、父提交和文件选择。 */
+  function dismissMerge() {
+    mergePanel.value = null
+  }
+
+  /** 只响应显式点击，绝不从打开弹窗、刷新或切换历史侧自动触发。 */
+  async function checkMerge() {
+    /** 绑定当前预览的主范围和工作树版本，不接收组件传入的方向或提交。 */
+    const view = preview.value
+    if (!view || !canPreviewMerge.value || mergePanel.value?.status === 'loading') return
+    /** 与历史分页的序号分开，重新检查不打断原来正在查看的补丁。 */
+    const request = { status: 'loading' } as const
+    mergePanel.value = request
+    /** 即使刷新后仍是相同的 HEAD，也不接收旧预览返回的结果或错误。 */
+    const current = () => mergePanel.value === request && preview.value === view && canPreviewMerge.value
+    try {
+      const result = await previewGitMerge(ctx.project().id, view.expected, view)
+      if (current()) mergePanel.value = { status: 'ready', result }
+    } catch (error) {
+      if (current()) mergePanel.value = { status: 'error', message: messageOf(error) || '无法读取合并预检结果。' }
+    }
+  }
+
   /** 同步作废分页、文件及其错误，再由详情控制器作废单提交和补丁，防止同路径或同版本的迟到结果串侧。 */
   function clearRange() {
     ++sequence
@@ -246,6 +292,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   /** 清空预检和确认状态，保留外层开关，允许错误页原地重读。 */
   function clear() {
+    dismissMerge()
     clearRange()
     readingSnapshot = false
     operation.value = null
@@ -471,7 +518,9 @@ export function useGitAdvance(ctx: AdvanceContext) {
     else reset()
   }, { flush: 'sync' })
   // 切回窗口或其他标签写入时，仍需用户重新核对目标。单次主动刷新由 inspect 自己读取新版本。
-  watch([ctx.revision, ctx.repository, () => ctx.repository.value?.writeToken, ctx.updating], () => {
+  watch([ctx.revision, ctx.repository, () => ctx.repository.value?.writeToken, ctx.updating,
+    // 即使调用方原地更新仓库对象，旧工作树、分支或分离 HEAD 的判断也必须立即作废。
+    () => ctx.repository.value?.root, () => ctx.repository.value?.branch, () => ctx.repository.value?.headState], () => {
     if (!opened.value || applying.value || (!readingSnapshot && !preview.value)) return
     clear()
     problem.value = '工作树或本地引用已刷新，请重新预览后再确认。'
@@ -479,7 +528,7 @@ export function useGitAdvance(ctx: AdvanceContext) {
 
   return {
     opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem,
-    diverged, side, comparison, switchSide,
+    diverged, side, comparison, switchSide, canPreviewMerge, mergePanel, checkMerge, dismissMerge,
     commits, hasMore, paging, pageError, net, files, listing, listError, commit, canAdvance, canPush, canPublish, canConfirm, inspect, more, listFiles, showFile,
     pushBlock, cancelling, cancelProblem, cancelPush, review, back, confirm, close, reset,
   }
