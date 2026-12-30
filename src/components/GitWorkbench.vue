@@ -12,7 +12,6 @@ import { copyPath, defaultTool, launch, launching, notify, repairProject } from 
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitConflictPreview from './GitConflictPreview.vue'
 import GitHistory from './GitHistory.vue'
-import GitInitialize from './GitInitialize.vue'
 import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
@@ -30,6 +29,8 @@ import { openGitFile, previewGit, type GitChange, type GitLayer, type GitMergeSt
 import type { Project } from '@/lib/types'
 import type { GitTabStatus } from '@/lib/gitTabs'
 
+/** 仓库读取成功时不需要初始化表单和忽略模板，按目录检查结果加载。 */
+const GitInitialize = defineAsyncComponent(() => import('./GitInitialize.vue'))
 /** 首次打开 Git 工作台时加载比较与合并弹窗，避免首页提前解析。弹窗关闭动画期间保留实例以恢复焦点。 */
 const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
 /** 只有当前文件差异核对成功后才加载确认弹窗。 */
