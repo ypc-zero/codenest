@@ -245,6 +245,36 @@ async fn git_merge_recovery_export(
     .await
 }
 
+/// 独立导出目录无需项目记录和原仓库，阻塞读取只返回预览所需的清单字段。
+#[tauri::command]
+async fn git_recovery_preview(
+    source: String,
+) -> Result<git::merge_backup::recovery::archive::Preview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::merge_backup::recovery::archive::preview(&source)
+    })
+    .await
+    .map_err(|_| "备份预览任务意外中断，请重新选择目录。")?
+}
+
+/// 前端只能指定来源、已预览版本和父目录，所有原始相对路径均由原生层重新核对。
+#[tauri::command]
+async fn git_recovery_rebuild(
+    source: String,
+    token: String,
+    parent: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        git::merge_backup::recovery::archive::rebuild(
+            std::path::Path::new(&source),
+            &token,
+            std::path::Path::new(&parent),
+        )
+    })
+    .await
+    .map_err(|_| "重建任务意外中断，请先检查所选目录，勿直接重试。")?
+}
+
 /// 查询本次预览目标侧独有的提交页。翻页不会访问远端或移动分支。
 #[tauri::command]
 async fn git_incoming_page(
@@ -1045,6 +1075,8 @@ pub fn run() {
             git_merge_recovery,
             git_merge_recovery_diff,
             git_merge_recovery_export,
+            git_recovery_preview,
+            git_recovery_rebuild,
             git_incoming_page,
             git_incoming_files,
             git_incoming_diff,

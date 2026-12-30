@@ -1,7 +1,7 @@
-//! 在临时仓库构造真实的双亲提交与第一版备份，不修改开发仓库和用户配置。
+//! 在临时仓库构造真实的双亲提交与两版备份，不修改开发仓库和用户配置。
 use super::{
     merge_backup::{
-        recovery::{diff, export, inspect},
+        recovery::{archive, diff, export, inspect},
         Backup, RECOVERY_DIR,
     },
     *,
@@ -94,6 +94,85 @@ fn compare_and_export_without_modifying_source() {
         assert_eq!(original, bytes(dir));
     }
     assert_eq!(fs::read(root.join("data")).unwrap(), b"external\n");
+}
+
+/// 真实导出后移除临时仓库，仍可独立重建。空文件、缺失项和原索引分别处理。
+#[test]
+fn rebuild_export_without_repository() {
+    let repo = sample();
+    let root = &repo.0;
+    let out = tempfile::tempdir().unwrap();
+    let token = inspect(root).unwrap().token;
+    let source = export(root, &token, out.path()).unwrap();
+    let other = export(root, &token, out.path()).unwrap();
+    assert!(archive::preview(root.join(".git").join(RECOVERY_DIR).to_str().unwrap()).is_err());
+    drop(repo);
+    let dir = Path::new(&source);
+    let original = bytes(dir);
+    let view = serde_json::to_value(archive::preview(&source).unwrap()).unwrap();
+    assert_eq!(view["version"], 2);
+    assert_eq!(view["files"][1]["size"], 0);
+    assert!(view["files"][2]["size"].is_null());
+    let ticket = view["token"].as_str().unwrap();
+    assert!(archive::rebuild(Path::new(&other), ticket, out.path()).is_err());
+    assert!(archive::rebuild(dir, ticket, dir).is_err());
+    let result = std::path::PathBuf::from(archive::rebuild(dir, ticket, out.path()).unwrap());
+    assert_eq!(
+        fs::read(result.join("manifest.json")).unwrap(),
+        fs::read(dir.join("manifest.json")).unwrap()
+    );
+    assert_eq!(fs::read(result.join("files/data")).unwrap(), b"original\n");
+    assert!(fs::read(result.join("files/empty")).unwrap().is_empty());
+    assert!(!result.join("files/new").exists());
+    assert!(!result.join("index").exists());
+    assert_eq!(original, bytes(dir));
+}
+
+/// 改写等长内容、清单路径或降级格式均不能沿用预览授权，失败不能产生目标目录。
+#[test]
+fn independent_preview_checks_contents_and_refuses_legacy_write() {
+    let repo = sample();
+    let root = &repo.0;
+    let out = tempfile::tempdir().unwrap();
+    let source = export(root, &inspect(root).unwrap().token, out.path()).unwrap();
+    let dir = Path::new(&source);
+    let view = serde_json::to_value(archive::preview(&source).unwrap()).unwrap();
+    let ticket = view["token"].as_str().unwrap();
+    for name in ["index", "file-0000"] {
+        let path = dir.join(name);
+        let mut data = fs::read(&path).unwrap();
+        data[0] ^= 1;
+        fs::write(&path, &data).unwrap();
+        assert!(archive::preview(&source).is_err());
+        assert!(archive::rebuild(dir, ticket, out.path()).is_err());
+        data[0] ^= 1;
+        fs::write(&path, &data).unwrap();
+    }
+    let file = dir.join("manifest.json");
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    for (field, value) in [
+        ("/files/0/path", "date".to_owned()),
+        ("/manifestSha256", "0".repeat(64)),
+    ] {
+        let mut changed = m.clone();
+        *changed.pointer_mut(field).unwrap() = value.into();
+        fs::write(&file, changed.to_string()).unwrap();
+        assert!(archive::preview(&source).is_err());
+        assert!(archive::rebuild(dir, ticket, out.path()).is_err());
+    }
+    // 兼容没有任何摘要的第一版，重新预览也不允许写盘。
+    m["version"] = 1.into();
+    m.as_object_mut().unwrap().remove("manifestSha256");
+    m["index"].as_object_mut().unwrap().remove("sha256");
+    for row in m["files"].as_array_mut().unwrap() {
+        row.as_object_mut().unwrap().remove("sha256");
+    }
+    fs::write(file, m.to_string()).unwrap();
+    let old = serde_json::to_value(archive::preview(&source).unwrap()).unwrap();
+    assert_eq!(old["version"], 1);
+    assert!(archive::rebuild(dir, ticket, out.path()).is_err());
+    assert!(archive::rebuild(dir, old["token"].as_str().unwrap(), out.path()).is_err());
+    assert_eq!(fs::read_dir(out.path()).unwrap().count(), 1);
 }
 
 /// 用户连续选择两个文件时，第二次读取不能误报仓库正在写入。

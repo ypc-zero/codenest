@@ -304,6 +304,53 @@ fn copy(
     Ok(bytes)
 }
 
+/// 现场与独立副本共用的完整记录，按清单顺序保存副本下标，缺失项不占副本位置。
+struct Bundle {
+    /// 已经核对版本、路径、缺失项和摘要的清单。
+    manifest: Manifest,
+    /// 清单原文、原始索引，随后是实际存在的编号原件。
+    copies: Vec<(String, Vec<u8>)>,
+    /// 每个路径对应的副本，缺失时不能创建空文件代替。
+    positions: Vec<Option<usize>>,
+}
+
+/// 只读取固定名称。现场须额外查 Git 历史，独立导出目录不调用 Git。
+fn load(dir: &Path, root: Option<&Path>) -> Result<Bundle, String> {
+    let bytes = original(dir, "manifest.json", MANIFEST_LIMIT)
+        .map_err(|_| INVALID)?
+        .ok_or(INVALID)?;
+    let manifest = Manifest::parse(&bytes)?;
+    if let Some(root) = root {
+        manifest.check(root)?;
+    }
+    let mut remaining = LIMIT - bytes.len();
+    let index = copy(
+        dir,
+        "index",
+        manifest.index.size,
+        manifest.index.sha256.as_deref(),
+        &mut remaining,
+    )?;
+    let mut copies = vec![("manifest.json".into(), bytes), ("index".into(), index)];
+    let mut positions = Vec::with_capacity(manifest.files.len());
+    for row in &manifest.files {
+        let position = if let (Some(name), Some(size)) = (&row.backup, row.size) {
+            let data = copy(dir, name, size, row.sha256.as_deref(), &mut remaining)?;
+            copies.push((name.clone(), data));
+            Some(copies.len() - 1)
+        } else {
+            None
+        };
+        positions.push(position);
+    }
+    super::exact_entries(dir, copies.iter().map(|(name, _)| name.as_str())).map_err(|_| INVALID)?;
+    Ok(Bundle {
+        manifest,
+        copies,
+        positions,
+    })
+}
+
 /// 实际 HEAD 允许与备份记录不同，未出生分支也可以查看仍在对象库中的合并历史。
 fn current_head(root: &Path) -> Result<Option<String>, String> {
     let head = tracking::line(root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
@@ -323,45 +370,26 @@ fn snapshot(project: &Path, selected: Option<&str>) -> Result<Snapshot, String> 
     let _root = open_checked(&loc.root, true, false)?;
     let _admin = open_checked(&loc.git_dir, true, false)?;
     let (_folder, folder_id) = open_checked(&dir, true, false).map_err(|_| INVALID)?;
-    let bytes = original(&dir, "manifest.json", MANIFEST_LIMIT)
-        .map_err(|_| INVALID)?
-        .ok_or(INVALID)?;
-    let manifest = Manifest::parse(&bytes)?;
-    manifest.check(&loc.root)?;
+    let Bundle {
+        manifest,
+        copies,
+        positions,
+    } = load(&dir, Some(&loc.root))?;
     let head = current_head(&loc.root)?;
     let mut stamp = VERSIONS.build_hasher();
     (project, &loc, &root_id, &admin_id, folder_id, &head).hash(&mut stamp);
-    let mut remaining = LIMIT - bytes.len();
-    let index = copy(
-        &dir,
-        "index",
-        manifest.index.size,
-        manifest.index.sha256.as_deref(),
-        &mut remaining,
-    )?;
     let current = original(&loc.git_dir, "index", LIMIT)?;
     let mut work_budget = LIMIT - current.as_ref().map_or(0, Vec::len);
     current.hash(&mut stamp);
     let index_status = match &current {
         None => "missing",
-        Some(data) if data == &index => "same",
+        Some(data) if data == &copies[1].1 => "same",
         _ => "changed",
     };
     drop(current);
-    let mut copies = vec![
-        ("manifest.json".to_owned(), bytes),
-        ("index".to_owned(), index),
-    ];
     let mut files = Vec::with_capacity(manifest.files.len());
     let mut selection = None;
-    for row in manifest.files {
-        let position = if let (Some(name), Some(size)) = (row.backup, row.size) {
-            let data = copy(&dir, &name, size, row.sha256.as_deref(), &mut remaining)?;
-            copies.push((name, data));
-            Some(copies.len() - 1)
-        } else {
-            None
-        };
+    for (row, position) in manifest.files.into_iter().zip(positions) {
         let current = original(&loc.root, &row.path, work_budget)?;
         let size = current.as_ref().map(Vec::len);
         work_budget -= size.unwrap_or(0);
@@ -386,8 +414,6 @@ fn snapshot(project: &Path, selected: Option<&str>) -> Result<Snapshot, String> 
             status,
         });
     }
-    super::exact_entries(&dir, copies.iter().map(|(name, _)| name.as_str()))
-        .map_err(|_| INVALID)?;
     copies.hash(&mut stamp);
     if Location::discover(project)? != loc
         || current_head(&loc.root)? != head
@@ -451,3 +477,6 @@ pub(crate) fn export(project: &Path, token: &str, parent: &Path) -> Result<Strin
     let dir = recovery_export::export(parent, &data.protected, &entries)?;
     Ok(dir.to_string_lossy().into_owned())
 }
+
+#[path = "git_recovery_archive.rs"]
+pub(crate) mod archive;
