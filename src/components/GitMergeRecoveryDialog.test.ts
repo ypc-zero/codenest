@@ -213,6 +213,7 @@ describe('合并备份核对', () => {
     receipt.resolve(destination)
     await writing
     expect(await render()).toContain(destination)
+    expect(await render()).toContain('恢复预览')
     expect(state.report.value).toBeNull()
     await state.confirm()
     expect(invoke).toHaveBeenCalledTimes(2)

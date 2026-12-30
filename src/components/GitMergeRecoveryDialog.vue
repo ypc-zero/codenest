@@ -10,7 +10,7 @@ import GitDiffPreview from './GitDiffPreview.vue'
 /** 每个工作台独享的控制器，弹窗不缓存文件内容或核对令牌。 */
 const props = defineProps<{ state: ReturnType<typeof useGitMergeRecovery> }>()
 /** 由工作台确认触发按钮仍在可见标签中，再恢复焦点。 */
-const emit = defineEmits<{ restoreFocus: [] }>()
+const emit = defineEmits<{ restoreFocus: []; preview: [source: string] }>()
 const {
   opened, report, selected, diff, ready, reading, comparing, problem, inspect, select, close,
   choosing, parent, exporting, destination, canExport, chooseParent, back, confirm,
@@ -126,7 +126,10 @@ function escape(event: KeyboardEvent) {
         <span v-if="choosing" role="status">请选择新目录的父目录…</span>
         <span v-else>{{ previewGit ? '浏览器演示不支持导出。' : '不会恢复文件或修改源备份。' }}</span>
         <button type="button" class="btn" :disabled="!ready" @click="inspect"><RefreshCw class="ic ic-sm" />重新核对</button>
-        <button v-if="destination" type="button" class="btn primary" @click="close">完成</button>
+        <template v-if="destination">
+          <button type="button" class="btn" aria-haspopup="dialog" @click="emit('preview', destination)">恢复预览</button>
+          <button type="button" class="btn primary" @click="close">完成</button>
+        </template>
         <button v-else-if="report" ref="exportButton" type="button" class="btn primary" :disabled="!canExport" @click="chooseParent">
           <FolderOpen class="ic ic-sm" />导出备份…
         </button>
