@@ -53,7 +53,7 @@ export function previewRepository(): GitRepository {
 /** 备份核对演示覆盖等长修改、空文件和缺失，实际 HEAD 仍停在本地端。 */
 export function previewRecovery(): MergeRecovery {
   return {
-    root: repository.root, token: 'preview-recovery', head: mergeOid, target: upstreamOid,
+    version: 2, root: repository.root, token: 'preview-recovery', head: mergeOid, target: upstreamOid,
     commit: 'b4'.repeat(20), currentHead: mergeOid, indexStatus: 'changed',
     files: [
       { path: 'src/theme.css', before: 20, current: 20, status: 'changed' },

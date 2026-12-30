@@ -20,7 +20,7 @@ vi.mock('reka-ui', async original => {
 
 /** 等长修改、零字节和缺失必须各自保留语义，提交号与现场 HEAD 互不替代。 */
 const report: MergeRecovery = {
-  root: 'D:/研发&设计', token: '核对专用令牌', head: 'a'.repeat(40), target: 'b'.repeat(40),
+  version: 2, root: 'D:/研发&设计', token: '核对专用令牌', head: 'a'.repeat(40), target: 'b'.repeat(40),
   commit: 'c'.repeat(40), currentHead: 'd'.repeat(40), indexStatus: 'changed',
   files: [
     { path: '文档/<标题>', before: 10, current: 10, status: 'changed' },
@@ -80,6 +80,7 @@ describe('合并备份核对', () => {
       '已修改', '已新增', '已删除', '相同', '双方缺失', '缺失 → 0 B', '0 B → 缺失', '不能证明备份来源']) {
       expect(html).toContain(text)
     }
+    expect(html).toContain('内容摘要核对通过')
     expect(html).not.toContain(report.token)
     vi.mocked(invoke).mockResolvedValueOnce({ kind: 'patch', content: '@@ -1 +1 @@\n-旧内容\n+当前编辑' })
     await state.select(report.files[0])
@@ -87,6 +88,20 @@ describe('合并备份核对', () => {
       projectId: '甲', token: report.token, path: '文档/<标题>',
     })
     expect(await render()).toContain('+当前编辑')
+  })
+
+  it('旧版只提示结构核对且保留原件导出，未知版本不能交付导出令牌', async () => {
+    const { state, render } = mount()
+    vi.mocked(invoke).mockResolvedValueOnce({ ...report, version: 1 }).mockResolvedValueOnce({ ...report, version: 3 })
+    await state.inspect()
+    const legacy = await render()
+    expect(legacy).toContain('旧版 v1 仅核对清单结构')
+    expect(legacy).toContain('不能证明备份来源')
+    expect(legacy).not.toContain('摘要核对通过')
+    expect(state.canExport.value).toBe(true)
+    await state.inspect()
+    expect(state.report.value).toBeNull()
+    expect(state.canExport.value).toBe(false)
   })
 
   it('关闭重开后忽略旧清单，缺失 HEAD、索引和空清单均有提示', async () => {

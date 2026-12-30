@@ -69,7 +69,10 @@ function escape(event: KeyboardEvent) {
           <X class="ic ic-sm" />
         </button>
       </header>
-      <DialogDescription class="description">仅核对清单结构，不能证明备份来源。请先另行保全当前编辑和未跟踪文件。</DialogDescription>
+      <DialogDescription class="description">
+        <template v-if="report">{{ report.version === 1 ? '旧版 v1 仅核对清单结构' : 'v2 清单与内容摘要核对通过' }}，不能证明备份来源。</template>
+        请仅使用可信副本，先另行保全当前编辑和未跟踪文件。
+      </DialogDescription>
       <p v-if="reading" role="status" class="message">正在核对备份与当前工作树…</p>
       <p v-else-if="problem" role="alert" class="message">{{ problem }}</p>
       <div v-else-if="destination" class="receipt" role="status" tabindex="0">
