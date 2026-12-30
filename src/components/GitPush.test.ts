@@ -129,7 +129,7 @@ async function mount(id: string) {
     const menu = useGitRemote({ ...context, fetchRemote: work.fetchRemote })
     /** 操作交给真实工作台，只在最外层截获 IPC。 */
     const dialog = useGitAdvance({
-      ...context, synchronize: work.synchronize, fastForward: work.fastForward, pushCurrent: work.pushCurrent,
+      ...context, synchronize: work.synchronize, fastForward: work.fastForward, applyMerge: work.applyMerge, pushCurrent: work.pushCurrent,
       publishRemotes: menu.publishRemotes, waitForTracking: menu.waitForTracking, publishBranch: work.publishBranch,
     })
     /** 已有分支关联从未设置上游的清单中选择。写入与读回沿用真实工作台。 */
@@ -602,6 +602,88 @@ describe('工作台推送、首次发布与跟踪读回', () => {
     }
     expect(ipc.mock.calls.filter(([name]) => name.endsWith('_preview'))).toHaveLength(1)
     expect(ipc.mock.calls.every(([name]) => ['git_' + mode + '_preview', 'git_incoming_page', 'git_incoming_files', 'git_commit_detail'].includes(name))).toBe(true)
+  })
+
+  it.each(['成功', '警告', '拒绝', '回执异常'])('上游普通合并%s只写一次，保留草稿并刷新同树、后台和关联标签', async result => {
+    /** 主方向携带跟踪版本，浏览本地侧时不得改发反向比较。 */
+    const comparison = { ...preview.comparison, base: 'c'.repeat(64), mergeVersion: '跟踪映射' }
+    const reverse = { head: comparison.target, target: comparison.head, base: comparison.base, version: '反向' }
+    /** 标题和身份均由后端固定，与工作台草稿不同。 */
+    const confirmation = { token: '合并专用', author: '甲 <a@example.org>', committer: '乙 <b@example.org>', message: '合并固定上游' }
+    const commit = 'd'.repeat(64)
+    /** 延迟原生命令完成，同一时间模拟重复点击、取消和其他标签写入。 */
+    let finish!: () => void
+    const pending = new Promise<void>(resolve => { finish = resolve })
+    ipc.mockImplementation(async (name, fields) => {
+      if (name === 'git_repository' && fields.projectId !== '乙') return { ...repo, changes: [], writeToken: synchronized ? '读回版本' : repo.writeToken }
+      if (name === 'git_advance_preview') return { ...tracking, behind: 1, comparison, reverse, token: null, blockedReason: '双方已分叉，不能快进' }
+      if (name === 'git_incoming_page') return { commits: [{ oid: (fields.comparison as IncomingComparison).target }], hasMore: false }
+      if (name === 'git_merge_preview') return {
+        ...tracking, ...comparison, outcome: 'clean', paths: ['净变化.txt'], truncated: false, reason: null, confirmation,
+      }
+      if (name === 'git_merge_apply') {
+        await pending
+        synchronized = true
+        if (result === '拒绝') throw new Error('合并时上游已变化')
+        if (result === '回执异常') return { commit: '短标识', warning: null }
+        return { commit, warning: result === '警告' ? '备份尚未清理。' : null }
+      }
+      return respond(name, fields)
+    })
+    const { work, dialog } = await mount('合并')
+    const peer = await mount('同树')
+    const hidden = await mount('后台')
+    const linked = await mount('乙')
+    hidden.active.value = false
+    work.message.value = '保留本地草稿'
+    peer.work.message.value = '另一份草稿'
+    await dialog.inspect()
+    await dialog.switchSide('local')
+    await dialog.checkMerge()
+    const render = () => renderToString(h(GitAdvanceDialog, { state: dialog, busy: false }))
+    expect(await render()).toContain('merge-review')
+    await dialog.confirm()
+    dialog.review()
+    const html = await render()
+    for (const text of ['确认创建合并提交', '不会推送', '净变化.txt', '合并固定上游', repo.root, tracking.upstream!,
+      repo.branch, comparison.head, comparison.target, '甲 &lt;a@example.org&gt;', '乙 &lt;b@example.org&gt;']) expect(html).toContain(text)
+    expect(html).not.toMatch(/合并专用|确认快进|确认推送|保留本地草稿|已提交.txt/)
+    dialog.back()
+    expect(dialog.canMerge.value).toBe(true)
+    expect(ipc.mock.calls.some(([name]) => name === 'git_merge_apply')).toBe(false)
+    dialog.review()
+    const writing = dialog.confirm()
+    await dialog.confirm()
+    dialog.back()
+    dialog.dismissMerge()
+    dialog.close()
+    expect(dialog.applying.value).toBe(true)
+    expect(await render()).toContain('正在复核并创建本地合并提交')
+    await expect(peer.work.fastForward({ expected: repo.writeToken, token: '其他令牌', target: comparison.target })).rejects.toThrow('正在更新')
+    finish()
+    await writing
+    await settle()
+    await dialog.confirm()
+    expect(ipc.mock.calls.filter(([name]) => ['git_merge_apply', 'git_fast_forward', 'git_push_current', 'git_publish_branch'].includes(name)))
+      .toEqual([['git_merge_apply', { projectId: '合并', expected: repo.writeToken, comparison, token: confirmation.token }]])
+    expect(dialog.mergePanel.value).toBeNull()
+    for (const tab of [work, peer.work, hidden.work]) expect(tab.repository.value?.writeToken).toBe('读回版本')
+    for (const tab of [work, peer.work, hidden.work, linked.work]) expect(tab.historyRevision.value).toBe(1)
+    expect(work.message.value).toBe('保留本地草稿')
+    expect(peer.work.message.value).toBe('另一份草稿')
+    if (result === '成功' || result === '警告') {
+      expect(dialog.opened.value).toBe(false)
+      expect(work.feedback.value?.text).toContain(commit)
+      expect(work.feedback.value?.error).toBe(false)
+      if (result === '警告') {
+        expect(work.feedback.value?.warning).toBe(true)
+        expect(work.feedback.value?.text).toContain('备份尚未清理')
+      }
+    } else {
+      expect(work.feedback.value?.error).toBe(true)
+      expect(dialog.problem.value).toContain(result === '拒绝' ? '合并时上游已变化' : '回执不完整')
+    }
+    if (result !== '成功') expect(work.feedback.value?.text).toContain('不要直接重试')
   })
 
   it('分叉没有唯一共同祖先时两侧都不展示整批比较，读单次提交时仍能看到两个端点', async () => {
