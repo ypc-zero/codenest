@@ -1,5 +1,6 @@
 import { computed, ref, watch } from 'vue'
 import { loadGitConflictDetail, type GitConflictDetail } from '@/lib/git'
+import type { GitConflictChoice } from '@/lib/gitConflictWrite'
 
 /** 复核时必须沿用本次详情所属的项目、路径和仓库列表版本。 */
 export interface ConflictPreviewProps {
@@ -9,7 +10,7 @@ export interface ConflictPreviewProps {
 }
 
 /** 单块选择。两种拼接次序均不添加分隔符，未选用 null 表示，避免与空原文混淆。 */
-export type ConflictChoice = 'first' | 'second' | 'both' | 'reverse' | 'base' | null
+export type ConflictChoice = GitConflictChoice | null
 
 /** 一份详情独占的内存试选。只有全部选好且重新读取的工作区快照仍一致，才组装完整原文。 */
 export function useGitConflictDraft(props: ConflictPreviewProps) {
@@ -31,6 +32,9 @@ export function useGitConflictDraft(props: ConflictPreviewProps) {
   const pending = computed(() => choices.value.filter(item => item === null).length)
   /** null 表示未通过复核，空字符串表示有效的空文件。 */
   const result = ref<string | null>(null)
+  /** 仅在全文已生成时交付独立的逐块选项副本。有效的空文件也允许进入差异核对。 */
+  const verifiedChoices = computed(() => result.value !== null && choices.value.every(item => item !== null)
+    ? [...choices.value] : null)
   /** 复核期间只阻止重复提交查询，仍允许修改或撤销选择。 */
   const checking = ref(false)
   /** 当前复核的失败原因，不沿用上一次的成功结果。 */
@@ -107,5 +111,5 @@ export function useGitConflictDraft(props: ConflictPreviewProps) {
     }
   }
 
-  return { draft, index, block, choice, pending, result, checking, error, choose, hideResult, previewResult }
+  return { draft, index, block, choice, pending, result, verifiedChoices, checking, error, choose, hideResult, previewResult }
 }

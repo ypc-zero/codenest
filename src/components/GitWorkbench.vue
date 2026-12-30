@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useStorage } from '@vueuse/core'
+import { isTauri } from '@tauri-apps/api/core'
 import {
   ArrowLeft, CheckCircle2, CodeXml, Copy, Files, FileText, FolderOpen, GitBranch,
   GitCommitHorizontal, RefreshCw, Terminal, TriangleAlert, UserRound,
@@ -31,6 +32,8 @@ import type { GitTabStatus } from '@/lib/gitTabs'
 
 /** 首次打开 Git 工作台时加载比较与合并弹窗，避免首页提前解析。弹窗关闭动画期间保留实例以恢复焦点。 */
 const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
+/** 只有当前文件差异核对成功后才加载确认弹窗。 */
+const GitConflictWriteDialog = defineAsyncComponent(() => import('./GitConflictWriteDialog.vue'))
 /** 仅发现待核对备份时加载弹窗，普通工作树不需要这个分块。 */
 const GitMergeRecoveryDialog = defineAsyncComponent(() => import('./GitMergeRecoveryDialog.vue'))
 /** 首次打开恢复预览时加载，关闭后保留实例以处理焦点返回。 */
@@ -46,6 +49,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
 }))
 const {
   repository, directory, repositoryError, repositoryLoading, diff, conflict, diffError, diffLoading, selected,
+  reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
   addRemote, switchBranch, select, toggleStaged, commit, dispose,
@@ -132,6 +136,12 @@ const operationTitles: Record<GitMergeState['phase'], string> = {
 }
 /** 现场保留期间暂停改动页的普通写入，刷新后按最新快照恢复，保留原有提交草稿。 */
 const writeDisabled = computed(() => previewGit || updating.value || !!mergeState.value)
+/** 只放开普通合并中的单文件核对，不解除暂存、提交及其他合并现场的保护。 */
+const desktopConflict = computed(() => !previewGit && isTauri() && mergeState.value?.phase === 'conflicted')
+/** 切换标签、进入历史、打开上层弹窗或其他标签开始写入后，必须重新核对差异。 */
+const conflictActive = computed(() => desktopConflict.value && props.visible && props.active
+  && currentView.value === 'changes' && !updating.value)
+watch(conflictActive, active => { if (!active) cancelConflictReview() }, { flush: 'sync' })
 const busy = computed(() => repositoryLoading.value || (currentView.value === 'history' && historyView.value?.busy))
 /** 隐藏时仅登记引用可能改变，等用户查看历史再核对。 */
 let historyDirty = false
@@ -401,6 +411,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
     <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">正在创建本地合并提交…</p>
+    <p v-else-if="writing === 'conflict' && !feedback" class="write-result" role="status">正在更新冲突文件，请勿同时编辑…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>
@@ -427,7 +438,7 @@ onUnmounted(() => {
         :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
         <div>
-          <strong>{{ operationTitles[mergeState.phase] }} · 改动只读</strong>
+          <strong>{{ operationTitles[mergeState.phase] }} · {{ desktopConflict ? '暂存和提交已停用' : '改动只读' }}</strong>
           <p v-if="mergeState.phase === 'recovery'">请先保全当前编辑和未跟踪文件，不要直接重试合并或提交。
             备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
           <p v-else>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
@@ -465,7 +476,7 @@ onUnmounted(() => {
                 <h3 class="layer-hd">{{ group.title }}<span class="tab-num">{{ group.changes.length }}</span></h3>
                 <div v-for="change in group.changes.slice(0, limits[group.layer])" :key="change.path" class="g-file"
                   :class="{ active: selected === change }" @contextmenu.prevent="showMenu($event, change)">
-                  <button type="button" class="g-file-btn" :aria-pressed="selected === change"
+                  <button type="button" class="g-file-btn" :aria-pressed="selected === change" :disabled="writing === 'conflict'"
                     :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="inspectFile($event, change)">
                     <span :class="['st-chip', change.status === '?' ? 'Q' : change.status]" :aria-label="statuses[change.status] || change.status">{{ change.status }}</span>
                     <span class="g-file-name">{{ change.path }}</span>
@@ -507,7 +518,9 @@ onUnmounted(() => {
             </div>
             <!-- 离开改动页即销毁内存试选，回到原路径也必须重新选择和核对。 -->
             <GitConflictPreview v-else-if="conflict && visible && currentView === 'changes'" :key="conflict.path"
-              :detail="conflict" :project-id="project.id" :expected="repository.writeToken" />
+              :detail="conflict" :project-id="project.id" :expected="repository.writeToken"
+              :writable="conflictActive" :reviewing="reviewingConflict" @review="reviewConflict"
+              @cancel-review="cancelConflictReview" @stale="invalidateConflict" />
             <GitDiffPreview v-else-if="diff" :diff="diff" />
           </template>
         </section>
@@ -527,6 +540,9 @@ onUnmounted(() => {
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
+    <GitConflictWriteDialog v-if="conflictActive && conflictReview" :review="conflictReview"
+      @cancel="cancelConflictReview" @confirm="conflictActive && confirmConflict($event)"
+      @restore-focus="conflictActive && !conflictReview && fileSplit?.querySelector<HTMLButtonElement>('[data-conflict-review]')?.focus()" />
     <GitMergeRecoveryDialog v-if="mergeState?.phase === 'recovery'" :state="recovery"
       @preview="showRecoveryPreview"
       @restore-focus="active && !recoveryPreview.opened.value && currentView === 'changes' && recoveryTrigger?.focus({ preventScroll: true })" />
@@ -579,7 +595,7 @@ onUnmounted(() => {
 .diff-hd .mono { min-width: 0; flex: 1; font-size: 11.6px; }
 .diff-hd.unresolved .mono { max-height: 3.2em; line-height: 1.5; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
-.write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .write-result[role='alert'] { color: var(--danger-ink); background: var(--danger-bg); }
 .write-result.warning { color: var(--warn-ink); background: var(--warn-bg); }
 .write-result button { margin-left:8px; }

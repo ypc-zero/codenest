@@ -7,6 +7,10 @@ import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { applyGitMerge, type MergeRequest } from '@/lib/gitMerge'
+import {
+  applyGitConflict, reviewGitConflict, supportsConflictWrite,
+  type ConflictRequest, type ConflictReview, type GitConflictChoice,
+} from '@/lib/gitConflictWrite'
 import { publishGitBranch, pushGitCurrent, type PublishRequest, type PushRequest } from '@/lib/gitPush'
 import { linkGitUpstream, type LinkRequest } from '@/lib/gitLinkUpstream'
 import { addGitRemote, type AddRemoteRequest } from '@/lib/gitAddRemote'
@@ -30,7 +34,7 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | keyof typeof previewLabels
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
 const previewLabels = { advance: '快进', merge: '合并', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
@@ -77,6 +81,12 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   const diff = ref<GitDiff | null>(null)
   /** 所有阶段随一次查询返回，只在当前选择有效时保留，不与普通文件补丁共用内容。 */
   const conflict = shallowRef<GitConflictDetail | null>(null)
+  /** 仅保留当前详情的一次请求。取消、重读或改选后即使参数相同也不接受旧响应。 */
+  let conflictRequest: ConflictRequest | null = null
+  /** 正在向桌面核对差异，尚未发出任何写入。 */
+  const reviewingConflict = ref(false)
+  /** 浅引用保留回执身份，避免关闭后重开的同路径弹窗误用旧确认。 */
+  const conflictReview = shallowRef<ConflictReview | null>(null)
   /** 状态与差异分别保留加载和失败状态，读取文件失败时仍可选择其他文件。 */
   const repositoryLoading = ref(false)
   const repositoryError = ref('')
@@ -103,6 +113,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 普通差异和冲突详情共用请求编号。等待读回时可保留列表选择，但不保留旧内容或错误。 */
   function resetPreview(loading = false) {
+    cancelConflictReview()
     diff.value = null
     conflict.value = null
     diffLoading.value = loading
@@ -298,7 +309,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     /** 先保存提示及其状态，再通知可能已重新打开的同一项目，不能把跟踪警告改成失败。 */
     const outcome: WriteFeedback = completedWithWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
-    if (version !== contextVersion && (attention || kind === 'merge')) unreadWriteFeedback.set(key, outcome)
+    if (version !== contextVersion && (attention || kind === 'merge' || kind === 'conflict')) unreadWriteFeedback.set(key, outcome)
     /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
     const trackingOnly = kind === 'fetch' || updatesTracking
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly
@@ -413,6 +424,82 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }, () => '已创建本地合并提交 ' + commit + '，未推送。')
   }
 
+  /** 撤回核对请求及其票据，禁止迟到响应重新打开弹窗。 */
+  function cancelConflictReview() {
+    conflictRequest = null
+    reviewingConflict.value = false
+    conflictReview.value = null
+  }
+
+  /** 详情版本失效时卸载试选，沿用文件读取失败的刷新入口，不能在旧块上重试。 */
+  function invalidateConflict(detail: GitConflictDetail, reason: string) {
+    if (conflict.value !== detail) return
+    resetPreview()
+    diffError.value = reason + ' 请刷新仓库后重新读取冲突文件。'
+  }
+
+  /** 必须仍在原未合并文件和普通合并现场。任何读回或同树写入期间均不接受确认。 */
+  function conflictReady(detail: GitConflictDetail) {
+    return (!isVisible || isVisible()) && !repositoryLoading.value && !diffLoading.value && !writing.value
+      && !peerWriting.value && !pendingWrites.has(contextKey.value) && repository.value?.mergeState?.phase === 'conflicted'
+      && selected.value?.status === 'U' && selected.value.path === detail.path && conflict.value === detail
+      && supportsConflictWrite(detail)
+  }
+
+  /** 全文复核通过后只接收选项副本。无试选快照时才允许显式传 null 检查原件。 */
+  async function reviewConflict(detail: GitConflictDetail, choices: GitConflictChoice[] | null) {
+    /** 固定本次列表和试选快照，不从迟到响应补齐请求。 */
+    const repo = repository.value
+    if (conflictRequest || !repo?.writeToken || !conflictReady(detail)) return
+    if (choices === null ? !!detail.draft : !detail.draft?.token || !choices.length
+      || choices.length !== detail.draft.blocks.length
+      || choices.some((value, i) => value === 'base' && detail.draft!.blocks[i].base === null)) return
+    /** 还原不能携带旧选择，写回不能以仓库列表版本替代原文令牌。 */
+    const request: ConflictRequest = {
+      path: detail.path, expected: repo.writeToken, draftToken: detail.draft?.token ?? null, choices: choices ? [...choices] : [],
+    }
+    conflictRequest = request
+    reviewingConflict.value = true
+    try {
+      /** 票据只在被核对的详情仍然可见时交给确认弹窗。 */
+      const review = await reviewGitConflict(projectId, request, repo.root)
+      if (request !== conflictRequest) return
+      if (!conflictReady(detail) || repo !== repository.value || repo.writeToken !== request.expected) return cancelConflictReview()
+      conflictReview.value = review
+    } catch (cause) {
+      if (request === conflictRequest) invalidateConflict(detail, cause instanceof Error ? cause.message : String(cause))
+    } finally {
+      if (request === conflictRequest) reviewingConflict.value = false
+    }
+  }
+
+  /** 同步消费票据和旧试选，再借助工作台的写锁、跨标签通知和成功或失败后的读回。 */
+  async function confirmConflict(review: ConflictReview) {
+    /** 本次确认只能消费当前展示的回执，不接受旧弹窗或重复点击。 */
+    const request = conflictRequest
+    if (!request || review !== conflictReview.value) return false
+    cancelConflictReview()
+    /** 详情随路径或仓库变化同步失效，额外检查列表令牌和目标目录。 */
+    const detail = conflict.value
+    if (!detail || !conflictReady(detail) || review.root !== repository.value?.root
+      || request.expected !== repository.value.writeToken || detail.path !== request.path
+      || (detail.draft?.token ?? null) !== request.draftToken) return false
+    /** 确认后立即撤下选择；即使工作区仍为 UU、列表令牌未变也必须重读。 */
+    const revision = resetPreview(true)
+    /** 固定提交时的项目，写入只回传票据和原请求。 */
+    const id = projectId
+    /** 路径由实际回执给出，供切回项目后查找原件。 */
+    let backup = ''
+    return write('conflict', async () => {
+      if (revision !== diffRequest || (isVisible && !isVisible())) throw new Error('已切换文件或项目，请重新核对。')
+      /** 回执方向异常时不能宣称成功，也不能自动重试。 */
+      const receipt = await applyGitConflict(id, request, review.ticket)
+      if (receipt.restore !== review.restore || !receipt.backup) throw new Error('写入结果不明，请刷新并核对文件和备份。')
+      backup = receipt.backup
+    }, () => (review.restore ? '已还原写回前原件' : '已写回试选结果') + '「' + request.path
+      + '」。文件仍未合并，未自动暂存。请刷新核对。明文备份位置：' + backup)
+  }
+
   /** 只推送当前分支。跟踪状态需要核对时明确说明推送已成功，拒绝时保留原生命令的完整提示。 */
   async function pushCurrent(request: PushRequest) {
     if (!request.operationId) throw new Error('缺少本次推送标识，请重新预览。')
@@ -473,7 +560,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 等待后台仓库读回时仅记录最后一次点选，由队列末次结果重新匹配路径和层。 */
   async function select(change: GitChange) {
-    if (!repository.value?.changes.includes(change)) return
+    if (writing.value === 'conflict' || !repository.value?.changes.includes(change)) return
     // 已选中的冲突已有完整详情或正在请求，再次按回车只需回到版本切换器。
     if (change.status === 'U' && (diffLoading.value || conflict.value)
       && selected.value?.status === 'U' && selected.value.path === change.path) return
@@ -535,6 +622,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   return {
     repository, directory, repositoryLoading, repositoryError, selected, diff, conflict, diffLoading, diffError,
+    reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
     addRemote, switchBranch, select, toggleStaged, commit, dispose,
