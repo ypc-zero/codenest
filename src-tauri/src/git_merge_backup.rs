@@ -2,7 +2,6 @@
 //! 进程内保留原文和创建时的文件身份，绝不把磁盘清单当成清理授权。没有 Drop 清理或自动回滚。
 
 use super::{advance_guard, clone_source, clone_stage, is_link, validate_oid, validate_path};
-use serde_json::json;
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -261,26 +260,15 @@ impl Backup {
         );
         let mut remaining = LIMIT - index.bytes.len();
         let mut files = Vec::with_capacity(paths.len());
-        let mut records = Vec::with_capacity(paths.len());
         for (number, path) in paths.iter().enumerate() {
             let copy = original(root, path, remaining)?.map(|bytes| {
                 remaining -= bytes.len();
                 CopyFile::new(format!("file-{number:04}"), bytes)
             });
-            records.push(json!({
-                "path": path,
-                "missing": copy.is_none(),
-                "backup": copy.as_ref().map(|item| &item.name),
-                "size": copy.as_ref().map(|item| item.bytes.len()),
-            }));
             files.push((path.clone(), copy));
         }
-        let bytes = serde_json::to_vec(&json!({
-            "version": 1, "head": head, "target": target, "commit": commit,
-            "index": {"backup": index.name, "size": index.bytes.len()},
-            "files": records,
-        }))
-        .map_err(|_| UNSAFE)?;
+        // 对已读入内存、即将保存的同一份字节计算摘要，避免二次打开工作树原件。
+        let bytes = recovery::encode(head, target, commit, &index, &files)?;
         if bytes.len() > remaining {
             return Err(TOO_LARGE.into());
         }

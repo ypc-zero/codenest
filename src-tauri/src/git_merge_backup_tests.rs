@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::git::git_command;
+use serde_json::json;
 use tempfile::TempDir;
 
 /// 创建真实索引，并保留与暂存内容不同的本地二进制编辑。
@@ -50,6 +51,7 @@ fn exact_bytes_missing_empty_and_explicit_finish() {
     backup.verify().unwrap();
     let manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["version"], 2);
     assert_eq!(manifest["head"], "a".repeat(40));
     assert_eq!(manifest["target"], "b".repeat(40));
     assert_eq!(manifest["commit"], "c".repeat(40));
@@ -61,7 +63,8 @@ fn exact_bytes_missing_empty_and_explicit_finish() {
     );
     assert_eq!(
         manifest["files"][2],
-        json!({"path":"空 文件","backup":"file-0002","missing":false,"size":0})
+        json!({"path":"空 文件","backup":"file-0002","missing":false,"size":0,
+          "sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"})
     );
     assert!(fs::read(dir.join("file-0002")).unwrap().is_empty());
     fs::write(root.join("data"), b"checked out").unwrap();

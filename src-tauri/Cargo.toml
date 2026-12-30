@@ -27,6 +27,8 @@ tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 复用锁文件中已有的 RustCrypto 实现，核对合并备份与导出副本的原始字节。
+sha2 = "=0.10.9"
 rusqlite = { version = "0.32", features = ["bundled"] }
 uuid = { version = "1", features = ["v4"] }
 # 获取阶段只在一次性裸仓中写入引用，任务结束或被取消时自动清除该目录。

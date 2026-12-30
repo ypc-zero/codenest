@@ -5,6 +5,7 @@ use crate::git::{
     recovery_diff, recovery_export, tracking, write::WriteGuard, GitDiff,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::hash_map::RandomState,
     hash::{BuildHasher, Hash, Hasher},
@@ -25,8 +26,21 @@ const STALE: &str = "合并现场已变化，请重新核对备份后再操作�
 /// 旧版最多 200 个路径共 64 KiB，另为转义、索引和文件描述留出余量。
 const MANIFEST_LIMIT: usize = 512 * 1024;
 
-/// 只接受本程序第一版的完整磁盘记录，不推断未知版本中的缺省含义。
-#[derive(Deserialize)]
+/// 摘要与清单位于同一目录，只能发现损坏，无法证明来源。
+const DAMAGED: &str = "备份摘要不匹配或缺失。请保留原件，检查是否选错目录或文件已损坏。";
+
+/// 对原始字节计算固定长度的小写十六进制摘要，不做文本转换。
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// 旧格式没有摘要键。出现摘要键时必须是字符串，显式 null 不等于旧格式省略。
+fn present<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
+}
+
+/// 磁盘格式固定字段顺序，版本 2 的清单摘要覆盖除摘要自身外的紧凑 JSON。
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Manifest {
     /// 备份格式版本。
@@ -41,16 +55,31 @@ struct Manifest {
     index: Index,
     /// 关闭改名检测后的净变化。
     files: Vec<Record>,
+    /// 只在第二版存在，防止路径、缺失记录和提交标识被意外改写。
+    #[serde(
+        rename = "manifestSha256",
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    seal: Option<String>,
 }
 
 /// 原始索引只能来自恢复目录内唯一的 index。
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Index {
     /// 固定文件名。
     backup: String,
     /// 原始字节数。
     size: usize,
+    /// 第二版原索引字节摘要。
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sha256: Option<String>,
 }
 
 /// 允许显式 null 表示原先缺失，但不能把丢失的字段静默补成 null。
@@ -61,7 +90,7 @@ fn nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 /// 磁盘路径与内部编号的对应关系，编号由顺序独立生成。
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Record {
     /// 相对工作树根的 Git 路径。
@@ -74,12 +103,85 @@ struct Record {
     /// 原始长度，缺失路径没有长度。
     #[serde(deserialize_with = "nullable")]
     size: Option<usize>,
+    /// 第二版的原件摘要，缺失项不生成空文件摘要。
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    sha256: Option<String>,
+}
+
+/// 用同一套字段定义生成和读取清单。规范序列化顺序是 v2 格式的一部分。
+pub(super) fn encode(
+    head: &str,
+    target: &str,
+    commit: &str,
+    index: &super::CopyFile,
+    files: &[(String, Option<super::CopyFile>)],
+) -> Result<Vec<u8>, String> {
+    let mut manifest = Manifest {
+        version: 2,
+        head: head.into(),
+        target: target.into(),
+        commit: commit.into(),
+        index: Index {
+            backup: index.name.clone(),
+            size: index.bytes.len(),
+            sha256: Some(digest(&index.bytes)),
+        },
+        files: files
+            .iter()
+            .map(|(path, copy)| Record {
+                path: path.clone(),
+                missing: copy.is_none(),
+                backup: copy.as_ref().map(|c| c.name.clone()),
+                size: copy.as_ref().map(|c| c.bytes.len()),
+                sha256: copy.as_ref().map(|c| digest(&c.bytes)),
+            })
+            .collect(),
+        seal: None,
+    };
+    manifest.seal = Some(digest(&serde_json::to_vec(&manifest).map_err(|_| INVALID)?));
+    serde_json::to_vec(&manifest).map_err(|_| INVALID.into())
 }
 
 impl Manifest {
-    /// 先查对象与父序，按 Git 的真实净变化限制工作树读取范围，再允许读取副本。
-    fn check(&self, root: &Path) -> Result<(), String> {
-        if self.version != 1
+    /// 独立导出副本也必须满足与现场相同的大小、路径、编号和摘要约束。
+    fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let mut manifest: Self = serde_json::from_slice(bytes).map_err(|_| INVALID)?;
+        let seal = manifest.seal.take();
+        let checked = match manifest.version {
+            1 if seal.is_none() => false,
+            2 if seal == Some(digest(&serde_json::to_vec(&manifest).map_err(|_| INVALID)?)) => true,
+            1 | 2 => return Err(DAMAGED.into()),
+            _ => return Err(INVALID.into()),
+        };
+        if manifest.index.sha256.is_some() != checked {
+            return Err(DAMAGED.into());
+        }
+        for (n, row) in manifest.files.iter().enumerate() {
+            if row.backup != (!row.missing).then(|| format!("file-{n:04}"))
+                || row.size.is_none() != row.missing
+                || row.sha256.is_some() != (checked && !row.missing)
+            {
+                return Err(INVALID.into());
+            }
+        }
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
+    /// 不依赖 Git 仓库的格式检查。独立预览不能把提交标识当成本地历史证明。
+    fn validate(&self) -> Result<(), String> {
+        for oid in [&self.head, &self.target, &self.commit] {
+            super::validate_oid(oid).map_err(|_| INVALID)?;
+        }
+        if self.head.len() != self.target.len()
+            || self.head.len() != self.commit.len()
+            || self.head == self.target
+            || self.commit == self.head
+            || self.commit == self.target
             || self.index.backup != "index"
             || self.index.size == 0
             || self.files.len() > 200
@@ -88,7 +190,11 @@ impl Manifest {
             return Err(INVALID.into());
         }
         validate_paths(self.files.iter().map(|r| r.path.as_str()).collect())
-            .map_err(|_| INVALID)?;
+            .map_err(|_| INVALID.into())
+    }
+
+    /// 现场读取还需要用 Git 独立核对父序与变动范围，不能从导出清单直接读取工作树。
+    fn check(&self, root: &Path) -> Result<(), String> {
         validate_commits(root, &[&self.head, &self.target, &self.commit]).map_err(|_| INVALID)?;
         let parents = tracking::line(
             root,
@@ -111,13 +217,8 @@ impl Manifest {
         if paths.len() != self.files.len() {
             return Err(INVALID.into());
         }
-        for (n, ((path, missing), row)) in paths.iter().zip(&self.files).enumerate() {
-            let name = (!missing).then(|| format!("file-{n:04}"));
-            if &row.path != path
-                || row.missing != *missing
-                || row.backup != name
-                || row.size.is_none() != *missing
-            {
+        for ((path, missing), row) in paths.iter().zip(&self.files) {
+            if &row.path != path || row.missing != *missing {
                 return Err(INVALID.into());
             }
         }
@@ -129,6 +230,8 @@ impl Manifest {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Overview {
+    /// 版本 1 仅核对结构与长度，版本 2 额外核对 SHA-256。
+    version: u8,
     /// 与本次磁盘内容和仓库位置绑定的版本。
     pub(crate) token: String,
     /// 当前工作树根目录。
@@ -183,12 +286,22 @@ struct Selection {
 }
 
 /// 读取单个必需副本。文件名已在清单检查中固定，缺失或长度不符一概停止。
-fn copy(dir: &Path, name: &str, size: usize, budget: &mut usize) -> Result<Vec<u8>, String> {
+fn copy(
+    dir: &Path,
+    name: &str,
+    size: usize,
+    expected: Option<&str>,
+    budget: &mut usize,
+) -> Result<Vec<u8>, String> {
     *budget = budget.checked_sub(size).ok_or(TOO_LARGE)?;
-    original(dir, name, size)
+    let bytes = original(dir, name, size)
         .map_err(|_| INVALID)?
         .filter(|data| data.len() == size)
-        .ok_or_else(|| INVALID.into())
+        .ok_or(INVALID)?;
+    if expected.is_some_and(|value| value != digest(&bytes)) {
+        return Err(DAMAGED.into());
+    }
+    Ok(bytes)
 }
 
 /// 实际 HEAD 允许与备份记录不同，未出生分支也可以查看仍在对象库中的合并历史。
@@ -213,13 +326,19 @@ fn snapshot(project: &Path, selected: Option<&str>) -> Result<Snapshot, String> 
     let bytes = original(&dir, "manifest.json", MANIFEST_LIMIT)
         .map_err(|_| INVALID)?
         .ok_or(INVALID)?;
-    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+    let manifest = Manifest::parse(&bytes)?;
     manifest.check(&loc.root)?;
     let head = current_head(&loc.root)?;
     let mut stamp = VERSIONS.build_hasher();
     (project, &loc, &root_id, &admin_id, folder_id, &head).hash(&mut stamp);
     let mut remaining = LIMIT - bytes.len();
-    let index = copy(&dir, "index", manifest.index.size, &mut remaining)?;
+    let index = copy(
+        &dir,
+        "index",
+        manifest.index.size,
+        manifest.index.sha256.as_deref(),
+        &mut remaining,
+    )?;
     let current = original(&loc.git_dir, "index", LIMIT)?;
     let mut work_budget = LIMIT - current.as_ref().map_or(0, Vec::len);
     current.hash(&mut stamp);
@@ -237,7 +356,7 @@ fn snapshot(project: &Path, selected: Option<&str>) -> Result<Snapshot, String> 
     let mut selection = None;
     for row in manifest.files {
         let position = if let (Some(name), Some(size)) = (row.backup, row.size) {
-            let data = copy(&dir, &name, size, &mut remaining)?;
+            let data = copy(&dir, &name, size, row.sha256.as_deref(), &mut remaining)?;
             copies.push((name, data));
             Some(copies.len() - 1)
         } else {
@@ -279,6 +398,7 @@ fn snapshot(project: &Path, selected: Option<&str>) -> Result<Snapshot, String> 
         return Err(STALE.into());
     }
     let view = Overview {
+        version: manifest.version,
         token: format!("{:016x}", stamp.finish()),
         root: loc.root.to_str().ok_or(INVALID)?.to_owned(),
         head: manifest.head,

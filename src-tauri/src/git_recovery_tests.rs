@@ -130,6 +130,9 @@ fn stale_contents_and_separate_worktrees() {
     let admin = root.join(".git");
     fs::write(admin.join(RECOVERY_DIR).join("file-0000"), b"modified\n").unwrap();
     assert!(diff(root, &token, "data").is_err());
+    // 新进程没有旧令牌，也应能发现磁盘原件已被等长改写。
+    assert!(inspect(root).is_err());
+    fs::write(admin.join(RECOVERY_DIR).join("file-0000"), b"original\n").unwrap();
     let token = inspect(root).unwrap().token;
     fs::remove_file(admin.join("index")).unwrap();
     assert!(diff(root, &token, "data").is_err());
@@ -156,7 +159,7 @@ fn malformed_or_redirected_manifest_is_never_followed() {
         ("/files/0/backup", serde_json::json!("../index")),
         ("/files/0/size", serde_json::json!(1)),
         ("/files/1/missing", serde_json::json!(true)),
-        ("/version", serde_json::json!(2)),
+        ("/version", serde_json::json!(3)),
         ("/target", serde_json::json!("a".repeat(40))),
     ] {
         let mut m: serde_json::Value = serde_json::from_slice(&raw).unwrap();
