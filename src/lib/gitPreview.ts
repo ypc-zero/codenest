@@ -3,6 +3,7 @@ import type { GitDiff, GitRepository } from './git'
 import type { HistoryCommit, HistoryFile, HistoryRefs } from './gitHistory'
 import type { AdvancePreview, IncomingComparison } from './gitAdvance'
 import type { GitMergePreview } from './gitMerge'
+import type { MergeRecovery } from './gitMergeRecovery'
 import type { PushPreview } from './gitPush'
 import type { GitDirectory, GitIdentity } from './gitSetup'
 import type { FetchPreview, GitTracking } from './gitRemote'
@@ -47,6 +48,29 @@ export function previewRepository(): GitRepository {
   if (setup === 'recovery') return { ...repository, mergeState: { phase: 'recovery' } }
   if (setup !== 'unborn' && setup !== 'empty') return repository
   return { ...repository, headState: 'unborn', changes: setup === 'empty' ? [] : repository.changes.slice(-1) }
+}
+
+/** 备份核对演示覆盖等长修改、空文件和缺失，实际 HEAD 仍停在本地端。 */
+export function previewRecovery(): MergeRecovery {
+  return {
+    root: repository.root, token: 'preview-recovery', head: mergeOid, target: upstreamOid,
+    commit: 'b4'.repeat(20), currentHead: mergeOid, indexStatus: 'changed',
+    files: [
+      { path: 'src/theme.css', before: 20, current: 20, status: 'changed' },
+      { path: 'README.md', before: null, current: 11, status: 'added' },
+      { path: 'src/old.css', before: 0, current: null, status: 'removed' },
+      { path: 'src/base.css', before: 82, current: 82, status: 'same' },
+      { path: 'docs/notes.md', before: null, current: null, status: 'absent' },
+    ],
+  }
+}
+
+/** 演示按需读取备份到当前的方向，缺失与空内容分开说明。 */
+export function previewRecoveryDiff(path: string): GitDiff {
+  if (path === 'src/theme.css') return { kind: 'patch', content: '@@ -1 +1 @@\n-.row {height:24px;}\n+.row {height:28px;}' }
+  if (path === 'README.md') return { kind: 'patch', content: '@@ -0,0 +1 @@\n+# CodeNest' }
+  if (path === 'src/old.css') return { kind: 'notice', content: '备份是空文件，当前文件已删除。' }
+  return { kind: 'notice', content: path === 'src/base.css' ? '文件内容相同。' : '备份与当前均缺失。' }
 }
 
 /** 仅模拟已经保存在本机的跟踪引用。分叉与缺失引用使用不同的演示状态。 */
