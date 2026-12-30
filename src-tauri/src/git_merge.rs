@@ -168,7 +168,9 @@ fn ready(plan: &Plan, comparison: &Comparison) -> Result<(), String> {
         .map_err(|_| "请先核实当前分支及唯一、直接的上游引用。")?;
     plan.verify_history(root)?;
     let dir = git_directory(root, "--absolute-git-dir")?;
-    if branches::blocked_reason(&dir, &plan.snapshot)?.is_some() {
+    if plan.snapshot.merge_state.is_some()
+        || branches::blocked_reason(&dir, &plan.snapshot)?.is_some()
+    {
         return Err("存在未完成的 Git 操作、冲突或锁，请先保全改动并核对现场。".into());
     }
     if !plan.snapshot.changes.is_empty() {
@@ -235,6 +237,14 @@ fn parse(
 /// 临时裸仓持有全部新对象和索引。原仓只提供备用对象，不加载其配置、钩子和合并驱动。
 fn simulate(project: &Path, plan: &Plan) -> Result<(&'static str, Vec<String>), String> {
     let root = Path::new(&plan.snapshot.root);
+    // TEMP 可由启动环境重定向。即使稍后会清理，也不在待查工作树或公共管理目录内建仓。
+    let temp = std::env::temp_dir()
+        .canonicalize()
+        .map_err(|_| "无法定位系统临时目录。")?;
+    if temp.starts_with(root.canonicalize().map_err(|_| CHANGED)?) || temp.starts_with(&plan.common)
+    {
+        return Err("系统临时目录位于当前仓库中，无法隔离本次模拟。".into());
+    }
     let sandbox = Sandbox::simulation(root)
         .map_err(|_| "无法创建临时对象库，请检查目录权限、磁盘空间和浅克隆边界。")?;
     let head = &plan.pair.head;
