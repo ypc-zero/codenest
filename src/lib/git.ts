@@ -23,12 +23,19 @@ export interface GitChange {
   /** Git 的单字符状态，如 M（修改）、D（删除）和 R（重命名）。 */ status: string
 }
 
+/** 工作树操作的只读分类，不包含合并说明、对象标识或任何写入授权。 */
+export interface GitMergeState {
+  /** conflicted 仍有未合并路径，pendingCommit 只说明索引已无冲突，other 为其他操作，unknown 表示证据不足。 */
+  phase: 'conflicted' | 'pendingCommit' | 'other' | 'unknown'
+}
+
 /** 仅在用户打开或刷新某个仓库时生成的状态。 */
 export interface GitRepository {
   /** 本次读取的工作树根目录。 */ root: string
   /** 分支名称，分离 HEAD 时为提交短标识。 */ branch: string
   /** 区分普通分支、尚无首个提交和分离 HEAD。 */ headState: 'branch' | 'unborn' | 'detached'
   /** 已暂存、未暂存和未跟踪文件的独立记录。 */ changes: GitChange[]
+  /** 当前工作树有未结束的操作或无法确认的现场时返回，普通仓库省略。 */ mergeState?: GitMergeState
   /** 绑定工作树与这次显示的 HEAD、暂存内容和文件状态，写入前由桌面端重新核对。 */ writeToken: string
 }
 
@@ -65,7 +72,11 @@ export interface GitConflictDetail {
 
 /** 按已保存项目标识读取本地仓库，浏览器预览沿用应用的桌面能力提示。 */
 export async function loadGitRepository(projectId: string): Promise<GitRepository> {
-  if (previewConflict) return (await import('./gitConflictPreview')).conflictRepository()
+  if (previewConflict) {
+    /** 只为显式的浏览器冲突演示补上普通合并状态，不修改共享样例。 */
+    const repo = (await import('./gitConflictPreview')).conflictRepository()
+    return { ...repo, mergeState: { phase: 'conflicted' } }
+  }
   if (previewGit) return (await import('./gitPreview')).previewRepository()
   if (!isTauri()) throw new Error('请在 Windows 桌面应用中打开项目，查看本地 Git 仓库。')
   return invoke<GitRepository>('git_repository', { projectId })
