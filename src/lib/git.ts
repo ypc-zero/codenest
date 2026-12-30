@@ -60,6 +60,22 @@ export interface GitConflictRename {
   /** 该侧改名后的仓库相对路径。 */ to: string
 }
 
+/** 工作区原文中的一个冲突块。两段以标记位置命名，不推断它们与索引阶段的对应关系。 */
+export interface GitConflictBlock {
+  /** 工作区起始标记所在行，从 1 开始。 */ line: number
+  /** 文件开头或上一个结束标记之后，到此块之前的所有普通原文。 */ before: string
+  /** 上半段原文，包含原有行尾，允许为空。 */ first: string
+  /** 下半段原文，包含原有行尾，允许为空。 */ second: string
+  /** diff3 或 zdiff3 标记中的基底，空字符串表示空段，null 表示没有该段。 */ base: string | null
+}
+
+/** 仅供内存试选的工作区快照，不包含任何写入权限。 */
+export interface GitConflictDraft {
+  /** 与再次查询的详情比对，不能用仓库列表令牌替代。 */ token: string
+  /** 按文件顺序排列的完整冲突块。 */ blocks: GitConflictBlock[]
+  /** 最后一个结束标记之后至文件末尾的原文，保留末行换行状态。 */ tail: string
+}
+
 /** 一次只读查询返回同一仓库版本下的各阶段、工作区和改名信息。 */
 export interface GitConflictDetail {
   /** 对应用户点选的未解决路径。 */ path: string
@@ -68,6 +84,8 @@ export interface GitConflictDetail {
   /** 当前工作区相对索引两侧的组合差异或提示。 */ working: GitDiff
   /** 仅列出能核实的改名，空数组不能排除改名。 */ renames: GitConflictRename[]
   /** 无法判断改名时的解释，可能与部分已核实的结果同时出现。 */ renameNote: string | null
+  /** 仅在工作区文本可逐块试选时提供，旧版详情可省略。 */ draft?: GitConflictDraft | null
+  /** 不能逐块试选时，由后端说明具体限制。 */ draftNote?: string | null
 }
 
 /** 按已保存项目标识读取本地仓库，浏览器预览沿用应用的桌面能力提示。 */
