@@ -1,4 +1,6 @@
-//! 普通合并的离线模拟。只接受上游预览签发的分叉主方向，临时树永远不会作为写入凭据。
+//! 普通合并的离线模拟。上游主方向可在完整复核后另行签发普通合并确认版本。
+#[path = "git_merge_apply.rs"]
+mod apply;
 use super::{
     super::{
         advance_content, advance_guard, bounded, branches, fetch_process, git_command, hidden,
@@ -9,6 +11,7 @@ use super::{
     common_dir, git_directory, tracking, validate_oid, Comparison, Plan, WriteGuard, CHANGED,
     VERSIONS,
 };
+pub use apply::{apply, Confirmation, Receipt};
 use serde::Serialize;
 use std::{hash::BuildHasher, path::Path, sync::atomic::AtomicBool, time::Duration};
 
@@ -23,7 +26,7 @@ const INVALID: &str = "无法取得完整的模拟结果，请检查 Git 是否�
 /// 内置策略以外的配置可能改变冲突结论，不能悄悄忽略。
 const CUSTOM: &str = "仓库使用特殊合并配置、属性或过滤器，无法按默认策略可靠模拟，请在终端核对。";
 
-/// 所有结果只描述固定提交，不能据此执行合并或中止已有操作。
+/// 结果只描述固定提交；仅受支持的无冲突结果可以进入独立的二次确认。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergePreview {
@@ -45,8 +48,11 @@ pub struct MergePreview {
     pub paths: Vec<String>,
     /// 为真时清单只展示安全可显示的一部分，不能据其长度推断总数。
     pub truncated: bool,
-    /// 仅在阻止预检时提供本地化说明。
+    /// 阻止预检或只能浏览时的本地化说明。
     pub reason: Option<String>,
+    /// 只读预览标识不能用于写入。写入版本另行绑定结果树、身份和合并方向。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<Confirmation>,
 }
 
 /// 对跟踪映射和比较方向额外签发只读版本，区分快进确认、推送反向比较与本次预检。
@@ -159,6 +165,11 @@ fn attributes(root: &Path, head: &str, base: &str, target: &str) -> Result<(), S
 
 /// 前后两次独立检查。工作台令牌没有覆盖未暂存编辑、隐藏索引标志、操作标记和合并策略。
 fn ready(plan: &Plan, comparison: &Comparison) -> Result<(), String> {
+    check_state(plan, comparison, false)
+}
+
+/// 在真实引用和索引事务内不把自己持有的锁误判为外部锁，所有其他保护仍需复查。
+fn check_state(plan: &Plan, comparison: &Comparison, locked: bool) -> Result<(), String> {
     let root = Path::new(&plan.snapshot.root);
     let base = comparison
         .base
@@ -169,15 +180,21 @@ fn ready(plan: &Plan, comparison: &Comparison) -> Result<(), String> {
     plan.verify_history(root)?;
     let dir = git_directory(root, "--absolute-git-dir")?;
     if plan.snapshot.merge_state.is_some()
-        || branches::blocked_reason(&dir, &plan.snapshot)?.is_some()
+        || (!locked && branches::blocked_reason(&dir, &plan.snapshot)?.is_some())
+        || dir
+            .join("MERGE_AUTOSTASH")
+            .try_exists()
+            .map_err(|_| CHANGED)?
     {
         return Err("存在未完成的 Git 操作、冲突或锁，请先保全改动并核对现场。".into());
     }
     if !plan.snapshot.changes.is_empty() {
         return Err("工作树或暂存区有改动（含未跟踪文件），请先保全改动后重新预览。".into());
     }
-    advance_guard::protect_references(root, &dir, &plan.snapshot.branch)
-        .map_err(|_| "引用被锁定或存在自动搁置，请核对 Git 操作后刷新。")?;
+    if !locked {
+        advance_guard::protect_references(root, &dir, &plan.snapshot.branch)
+            .map_err(|_| "引用被锁定或存在自动搁置，请核对 Git 操作后刷新。")?;
+    }
     advance_guard::protect_checkout(root, &plan.snapshot.branch)?;
     if tracking::line(root, &["config", "--bool", "--get", "core.sparseCheckout"])?.as_deref()
         == Some("true")
@@ -234,8 +251,16 @@ fn parse(
     }
 }
 
-/// 临时裸仓持有全部新对象和索引。原仓只提供备用对象，不加载其配置、钩子和合并驱动。
-fn simulate(project: &Path, plan: &Plan) -> Result<(&'static str, Vec<String>), String> {
+/// 模拟树只在原生层参与版本绑定。冲突路径为空时仍保留独立的冲突分类。
+enum Simulation {
+    /// 完整合并树及相对 HEAD 的全部净变动。
+    Clean { tree: String, paths: Vec<String> },
+    /// Git 报告的冲突路径。
+    Conflict(Vec<String>),
+}
+
+/// 默认将新对象写入临时仓。仅在确认版本重新匹配后允许同一算法将对象写入实际对象库。
+fn simulate(project: &Path, plan: &Plan, materialize: bool) -> Result<Simulation, String> {
     let root = Path::new(&plan.snapshot.root);
     // TEMP 可由启动环境重定向。即使稍后会清理，也不在待查工作树或公共管理目录内建仓。
     let temp = std::env::temp_dir()
@@ -249,10 +274,17 @@ fn simulate(project: &Path, plan: &Plan) -> Result<(&'static str, Vec<String>), 
         .map_err(|_| "无法创建临时对象库，请检查目录权限、磁盘空间和浅克隆边界。")?;
     let head = &plan.pair.head;
     let command = || {
-        let mut cmd = transport::isolated(sandbox.directory());
-        cmd.env("GIT_DIR", sandbox.directory())
-            .env("GIT_OBJECT_DIRECTORY", sandbox.directory().join("objects"))
-            .env("GIT_ATTR_NOSYSTEM", "1")
+        let mut cmd = if materialize {
+            // 沿用传输模块仅写入对象的环境，引用和索引仍留在临时裸仓。
+            sandbox.command(sandbox.directory())
+        } else {
+            let mut isolated = transport::isolated(sandbox.directory());
+            isolated
+                .env("GIT_DIR", sandbox.directory())
+                .env("GIT_OBJECT_DIRECTORY", sandbox.directory().join("objects"));
+            isolated
+        };
+        cmd.env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_ATTR_SOURCE", head)
             .args([
                 "-c",
@@ -278,17 +310,17 @@ fn simulate(project: &Path, plan: &Plan) -> Result<(&'static str, Vec<String>), 
         .map_err(|_| INVALID)?;
     let (tree, conflict) = parse(output.status.code(), &output.stdout, head.len())?;
     if let Some(paths) = conflict {
-        return Ok(("conflict", paths));
+        return Ok(Simulation::Conflict(paths));
     }
     if !output.stderr.is_empty() {
         return Err(INVALID.into());
     }
     branches::protect_project_in(project, root, head, tree, command)
         .map_err(|_| "无法确认合并后项目子目录仍可访问，请在仓库根目录核对。")?;
-    Ok((
-        "clean",
-        advance_content::merged_paths(root, head, tree, command)?,
-    ))
+    Ok(Simulation::Clean {
+        tree: tree.to_owned(),
+        paths: advance_content::merged_paths(root, head, tree, command)?,
+    })
 }
 
 /// 只返回安全可辨的完整路径。隐藏字符不会使用户误认两个文件，省略情况由界面明确标记。
@@ -312,13 +344,24 @@ pub fn preview(
     let common = common_dir(&comparison.root(project)?)?;
     let _guard = WriteGuard::repository(&common)?;
     let plan = resolve(project, expected, comparison, &common)?;
-    let result = ready(&plan, comparison).and_then(|_| simulate(project, &plan));
+    let result = ready(&plan, comparison).and_then(|_| simulate(project, &plan, false));
     let latest = resolve(project, expected, comparison, &common)?;
-    let (outcome, mut paths, reason) =
+    let (outcome, mut paths, mut reason, tree) =
         match result.and_then(|value| ready(&latest, comparison).map(|_| value)) {
-            Ok((status, paths)) => (status, paths, None),
-            Err(reason) => ("blocked", Vec::new(), Some(reason)),
+            Ok(Simulation::Clean { tree, paths }) => ("clean", paths, None, Some(tree)),
+            Ok(Simulation::Conflict(paths)) => ("conflict", paths, None, None),
+            Err(reason) => ("blocked", Vec::new(), Some(reason), None),
         };
+    let truncated = display(&mut paths);
+    let confirmation = tree.and_then(|tree| {
+        if truncated {
+            reason = Some("无法展示全部路径，本次只允许预检。".into());
+            return None;
+        }
+        apply::confirm(project, &latest, comparison, &tree, &paths)
+            .map_err(|error| reason = Some(error))
+            .ok()
+    });
     Ok(MergePreview {
         root: latest.snapshot.root,
         branch: latest.snapshot.branch,
@@ -327,7 +370,8 @@ pub fn preview(
         target: latest.pair.target,
         base: comparison.base.clone(),
         outcome,
-        truncated: display(&mut paths),
+        truncated,
+        confirmation,
         paths,
         reason,
     })

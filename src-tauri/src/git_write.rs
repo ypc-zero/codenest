@@ -130,6 +130,7 @@ pub(super) fn git_directory(root: &Path, option: &str) -> Result<PathBuf, String
 
 /// 正常提交不能代替用户结束这些多步骤操作，关联工作树各自检查自己的管理目录。
 const ACTIVE_OPERATIONS: &[(&str, &str)] = &[
+    (super::merge_backup::RECOVERY_DIR, "合并备份核对"),
     ("MERGE_HEAD", "合并"),
     ("CHERRY_PICK_HEAD", "拣选"),
     ("REVERT_HEAD", "还原"),

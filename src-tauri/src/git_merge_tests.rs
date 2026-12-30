@@ -3,6 +3,9 @@ use super::*;
 use advance::merge::{preview, MergePreview};
 use std::collections::BTreeMap;
 
+#[path = "git_merge_apply_tests.rs"]
+mod apply_tests;
+
 /// 从普通快进样本派生分叉，选择互不干涉的编辑或同一行竞争。
 fn diverged(conflict: bool) -> Fixture {
     let fixture = sample();

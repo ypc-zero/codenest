@@ -190,6 +190,21 @@ async fn git_merge_preview(
     .await
 }
 
+/// 只合入用户在分叉预检中明确确认的固定上游，不接受前端指定提交、策略或工作树。
+#[tauri::command]
+async fn git_merge_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    comparison: git::advance::Comparison,
+    token: String,
+) -> Result<git::advance::merge::Receipt, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::merge::apply(&dir, &expected, &comparison, &token)
+    })
+    .await
+}
+
 /// 查询本次预览目标侧独有的提交页。翻页不会访问远端或移动分支。
 #[tauri::command]
 async fn git_incoming_page(
@@ -986,6 +1001,7 @@ pub fn run() {
             git_tracking,
             git_advance_preview,
             git_merge_preview,
+            git_merge_apply,
             git_incoming_page,
             git_incoming_files,
             git_incoming_diff,

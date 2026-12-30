@@ -22,13 +22,24 @@ const SCRATCH_ERROR: &str = "无法建立独立的快进检出环境，请核对
 
 /// 将本地分支、上游跟踪引用和恢复点置于同一事务。使用完整的固定引用名，禁止跟随符号别名。
 /// Git 更新当前分支时会一并锁定 HEAD 以写入日志。此时再要求独立更新 HEAD 会导致重复引用错误。
-fn with_refs(plan: &Plan, checkout: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+pub(super) fn with_refs(
+    plan: &Plan,
+    destination: &str,
+    checkout: impl FnOnce() -> Result<bool, String>,
+) -> Result<bool, String> {
     let root = Path::new(&plan.snapshot.root);
     let branch = &plan.snapshot.branch;
     let pair = &plan.pair;
+    // 分叉合并更新到新双亲提交，但锁定和核对的上游仍是预览时的原始跟踪端点。
+    super::validate_oid(destination)?;
+    let message = if destination == pair.target {
+        "CodeNest: Fast-forward"
+    } else {
+        "CodeNest: Merge"
+    };
     let input = format!(
         "start\noption no-deref\nupdate refs/heads/{branch} {} {}\noption no-deref\nverify {} {}\noption no-deref\nupdate ORIG_HEAD {}\nprepare\n",
-        pair.target, pair.head, pair.reference, pair.target, pair.head,
+        destination, pair.head, pair.reference, pair.target, pair.head,
     );
     let mut child = git_command(root)
         .args([
@@ -36,7 +47,7 @@ fn with_refs(plan: &Plan, checkout: impl FnOnce() -> Result<bool, String>) -> Re
             "update-ref",
             "--stdin",
             "-m",
-            "CodeNest: Fast-forward",
+            message,
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -105,7 +116,11 @@ pub(super) fn check_format(root: &Path) -> Result<(), String> {
 
 /// 关联工作树可单独指定换行、链接及其他检出选项。仅在临时目录写入指向原配置的包含项，
 /// 保留源配置中相对包含路径的解析方式，不复制身份或凭据。Git 自己判断是否启用 worktreeConfig。
-fn include_worktree_config(root: &Path, git_dir: &Path, scratch: &Path) -> Result<(), String> {
+pub(super) fn include_worktree_config(
+    root: &Path,
+    git_dir: &Path,
+    scratch: &Path,
+) -> Result<(), String> {
     let source = git_dir.join("config.worktree");
     if source.try_exists().map_err(|_| SCRATCH_ERROR)? {
         let mut command = git_command(root);
@@ -157,11 +172,12 @@ fn set_split_index(
 
 /// 检出使用临时的独立 HEAD 和真实工作树的索引副本，读取同一对象库、属性和公共配置。
 /// 实际分支由外层引用事务独占，检出期间不会再次根据真实 HEAD 解析写入目标。
-fn checkout_command(
+pub(super) fn checkout_command(
     plan: &Plan,
     edit: &IndexEdit<'_>,
     scratch: &Path,
     common: &Path,
+    destination: &str,
 ) -> Result<Command, String> {
     let root = Path::new(&plan.snapshot.root);
     fs::write(scratch.join("HEAD"), format!("{}\n", plan.pair.head)).map_err(|_| SCRATCH_ERROR)?;
@@ -175,6 +191,15 @@ fn checkout_command(
     command.current_dir(scratch).env("GIT_DIR", ".");
     #[cfg(not(windows))]
     command.env("GIT_DIR", scratch);
+    if destination != plan.pair.target {
+        // 新合并的检出只支持 Git 内置转换，避免条件配置让检出进程意外执行外部过滤器。
+        for option in super::Worktree::filter_options(root)? {
+            if option.matches('=').count() != 1 {
+                return Err(SCRATCH_ERROR.into());
+            }
+            command.arg("-c").arg(option);
+        }
+    }
     command
         .env("GIT_COMMON_DIR", common)
         .env("GIT_WORK_TREE", root)
@@ -208,13 +233,13 @@ fn checkout_command(
             "--quiet",
             "--no-stat",
             "--",
-            &plan.pair.target,
+            destination,
         ]);
     Ok(command)
 }
 
 /// 用索引和固定提交的树直接比较，忽略工作区中允许保留的未暂存文件。查询失败不能判作一致。
-fn same_index(mut command: Command, oid: &str) -> bool {
+pub(super) fn same_index(mut command: Command, oid: &str) -> bool {
     command.args([
         "--no-replace-objects",
         "-c",
@@ -280,13 +305,13 @@ pub(super) fn apply(
         .tempdir_in(&git_dir)
         .map_err(|_| SCRATCH_ERROR)?;
     include_worktree_config(root, &git_dir, scratch.path())?;
-    let command = checkout_command(plan, &edit, scratch.path(), &common)?;
+    let command = checkout_command(plan, &edit, scratch.path(), &common, &plan.pair.target)?;
     let split = tracking::line(root, &["rev-parse", "--shared-index-path"])?
         .is_some_and(|path| !path.is_empty());
     if split {
         set_split_index(root, &edit, scratch.path(), false)?;
     }
-    let checked_out = with_refs(plan, || {
+    let checked_out = with_refs(plan, &plan.pair.target, || {
         recheck(plan, project, expected, token, &git_dir)?;
         let diagnostic = execute(command, None).map_err(|_| INTERRUPTED)?;
         if split {
