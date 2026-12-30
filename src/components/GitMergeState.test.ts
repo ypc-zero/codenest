@@ -55,6 +55,7 @@ describe('改动页的合并现场', () => {
     expect(html).toContain('先备份操作期间的改动')
     expect(html).toContain('无法保证恢复原状')
     expect(html).toContain('git status')
+    expect(html).not.toContain('核对备份')
     expect(html).toContain('部分暂存')
     expect(html).not.toMatch(/class="stage-btn"|取消暂存|class="commit-bar"|git merge --abort/)
     if (phase === 'conflicted') expect(html).toContain('aria-label="未解决"')
@@ -69,6 +70,8 @@ describe('改动页的合并现场', () => {
     expect(html).toContain('工作树管理目录')
     expect(html).toContain('codenest-merge-recovery')
     expect(html).toContain('不要直接重试合并或提交')
+    expect(html).toContain('aria-haspopup="dialog"')
+    expect(html).toContain('核对备份')
     expect(html).not.toMatch(/class="stage-btn"|取消暂存|class="commit-bar"|工作区干净/)
   })
 

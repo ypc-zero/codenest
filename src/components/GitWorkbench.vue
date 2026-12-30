@@ -15,6 +15,7 @@ import GitInitialize from './GitInitialize.vue'
 import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
+import { useGitMergeRecovery } from '@/composables/useGitMergeRecovery'
 import GitBranchMenu from './GitBranchMenu.vue'
 import GitRemoteMenu from './GitRemoteMenu.vue'
 import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
@@ -29,6 +30,8 @@ import type { GitTabStatus } from '@/lib/gitTabs'
 
 /** 首次打开 Git 工作台时加载比较与合并弹窗，避免首页提前解析。弹窗关闭动画期间保留实例以恢复焦点。 */
 const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
+/** 仅发现待核对备份时加载弹窗，普通工作树不需要这个分块。 */
+const GitMergeRecoveryDialog = defineAsyncComponent(() => import('./GitMergeRecoveryDialog.vue'))
 
 /** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
 const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
@@ -96,6 +99,11 @@ const nextAction = computed(() => {
 const identityRejected = computed(() => feedback.value?.error && feedback.value.text.includes('Git 提交身份未配置完整'))
 /** 只使用本次仓库快照，不能从改动数量、上次预览或提交草稿推断合并进度。 */
 const mergeState = computed(() => repository.value?.mergeState)
+/** 警示按钮是弹窗的焦点返回点，切仓或进入历史后不抢焦点。 */
+const recoveryTrigger = ref<HTMLButtonElement>()
+const recovery = useGitMergeRecovery({
+  project: () => props.project, active: () => props.active && currentView.value === 'changes', repository, updating,
+})
 /** 结论限定在索引和操作标记，不承诺内容正确、可继续或能恢复到合并前。 */
 const operationTitles: Record<GitMergeState['phase'], string> = {
   /** 可从未解决组查看冲突详情。 */ conflicted: '普通合并中，仍有未解决的冲突',
@@ -330,6 +338,7 @@ onUnmounted(() => {
   identityState.reset()
   remoteState.reset()
   advanceState.reset()
+  recovery.close()
   dispose()
 })
 </script>
@@ -403,6 +412,8 @@ onUnmounted(() => {
             备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
           <p v-else>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
         </div>
+        <button v-if="mergeState.phase === 'recovery'" ref="recoveryTrigger" type="button" class="btn xs"
+          aria-haspopup="dialog" :disabled="!recovery.ready.value" @click="recovery.inspect()">核对备份</button>
       </div>
       <p v-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
         {{ writing === 'stage' ? '正在暂存文件…' : '正在取消暂存…' }}
@@ -494,6 +505,8 @@ onUnmounted(() => {
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
     <GitIdentityDialog :state="identityState" />
+    <GitMergeRecoveryDialog v-if="mergeState?.phase === 'recovery'" :state="recovery"
+      @restore-focus="active && currentView === 'changes' && recoveryTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
     <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="remoteMenu?.focusTrigger()" />
@@ -527,6 +540,7 @@ onUnmounted(() => {
 .merge-notice .ic { flex: none; margin-top: 2px; }
 .merge-notice p { margin: 1px 0 0; }
 .merge-notice code { white-space: nowrap; }
+.merge-notice button { flex: none; align-self: center; margin-left: auto; }
 .git-split { grid-template-columns: min(var(--git-left), 50%) 5px minmax(0, 1fr); }
 .split-handle { touch-action: none; }
 .split-handle:focus-visible { outline: 1px solid var(--focus); }
