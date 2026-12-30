@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { useGitConflictDraft, type ConflictPreviewProps } from '@/composables/useGitConflictDraft'
 import type { GitConflictDetail, GitConflictStage, GitDiff } from '@/lib/git'
 import GitDiffPreview from './GitDiffPreview.vue'
 
-/** 展示工作台已核对路径和版本的单次查询结果，控件只切换本地视图。 */
-const props = defineProps<{
-  /** 同一路径对应的全部可用版本和历史证据。 */ detail: GitConflictDetail
-}>()
+/** 展示工作台已核对路径和版本的详情，只有预览完整结果需要再次读取。 */
+const props = defineProps<ConflictPreviewProps>()
+/** 所有选择只存在于当前组件实例，销毁后不接收复核响应。 */
+const { draft, index, block, choice, pending, result, checking, error, choose, hideResult, previewResult } = useGitConflictDraft(props)
+onUnmounted(hideResult)
 
 /** Git 未合并状态描述的是当前路径，可能与其他路径的改名有关。 */
 const descriptions: Record<GitConflictDetail['code'], string> = {
@@ -18,10 +20,11 @@ const descriptions: Record<GitConflictDetail['code'], string> = {
   /** 基底和第 2 阶段存在。 */ UD: '第 2 阶段修改，第 3 阶段删除',
   /** 基底和第 3 阶段存在。 */ DU: '第 2 阶段删除，第 3 阶段修改',
 }
-/** 工作区是组合差异，索引阶段是完整版本，编号不依赖数组下标。 */
-type Source = 'working' | GitConflictStage['stage']
+/** 试选使用工作区标记原文，工作区差异使用组合补丁，索引完整版本按阶段编号定位。 */
+type Source = 'working' | 'draft' | GitConflictStage['stage']
 /** 入口文案以 Git 阶段命名，避免暗示固定的本地和远端关系。 */
 const labels: Record<Source, string> = {
+  /** 工作区原文中由标记分隔的片段。 */ draft: '逐块试选',
   /** 工作区相对索引各侧的差异。 */ working: '工作区差异',
   /** 合并所依据的共同祖先版本。 */ 1: '共同基底',
   /** Git 的 ours 侧。 */ 2: '第 2 阶段',
@@ -29,7 +32,12 @@ const labels: Record<Source, string> = {
 }
 
 /** 缺失的阶段不生成选项。工作区即使只有说明，也始终允许用户切回核对。 */
-const sources = computed<Source[]>(() => ['working', ...props.detail.stages.map(item => item.stage)])
+const sources = computed<Source[]>(() => {
+  /** 只在可试选时增加入口，缺失索引版本仍按原顺序跳过。 */
+  const items: Source[] = ['working', ...props.detail.stages.map(item => item.stage)]
+  if (draft.value) items.unshift('draft')
+  return items
+})
 
 /** 不把无内容的补丁或仅指出未合并路径的占位行当作首选内容。 */
 function readable(diff: GitDiff) {
@@ -37,8 +45,9 @@ function readable(diff: GitDiff) {
     && !diff.content.includes('\0') && !(diff.kind === 'patch' && /^\* Unmerged path [^\n]+\n?$/.test(diff.content))
 }
 
-/** 优先看工作区差异。两侧只剩空文件或受限内容时也保留该侧提示，不能让旧基底看起来像现有内容。 */
+/** 可逐块试选时直接展示第一块，否则优先看工作区差异，再回退到实际存在的索引侧。 */
 function initialSource(detail: GitConflictDetail): Source {
+  if (draft.value) return 'draft'
   if (readable(detail.working)) return 'working'
   /** DD 只有基底，其他状态始终从实际存在的两个操作侧中选取。 */
   const sides = detail.stages.filter(item => item.stage !== 1)
@@ -53,6 +62,8 @@ function initialSource(detail: GitConflictDetail): Source {
 /** 切换路径或重读同一路径时重新选择可用的版本。 */
 const source = ref<Source>(initialSource(props.detail))
 watch(() => props.detail, detail => { source.value = initialSource(detail) })
+// 离开试选页后再次查看完整结果需要重新核对，逐块选择仍可用于对照各阶段。
+watch(source, hideResult, { flush: 'sync' })
 /** 选中工作区时没有索引对象，不能沿用上一阶段的模式或标识。 */
 const stage = computed(() => props.detail.stages.find(item => item.stage === source.value))
 /** 对二进制仅展示说明，即使错误载荷包含原始字节也不交给文本渲染器。 */
@@ -65,24 +76,49 @@ const preview = computed<GitDiff>(() => {
   return diff
 })
 
+/** 版本与冲突块共用首尾键及循环方向键，保留修饰键组合和代码区滚动。 */
+function destination(event: KeyboardEvent, current: number, count: number) {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || current < 0
+    || !(event.target instanceof HTMLButtonElement)) return
+  /** 只有识别到导航键才阻止浏览器默认行为。 */
+  let next: number
+  if (event.key === 'Home') next = 0
+  else if (event.key === 'End') next = count - 1
+  else if (event.key === 'ArrowLeft') next = (current + count - 1) % count
+  else if (event.key === 'ArrowRight') next = (current + 1) % count
+  else return
+  event.preventDefault()
+  return next
+}
+
 /** 方向键循环浏览已有选项，首尾键直接定位。普通按钮同时保留 Tab、空格与回车行为。 */
 function navigate(event: KeyboardEvent) {
-  if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
   /** 只处理当前按钮组内的按键，避免劫持下方文件预览的滚动。 */
   const buttons = (event.currentTarget as HTMLElement).querySelectorAll('button')
   /** 从当前焦点而非已选项起算，支持先用 Tab 移动后再按方向键。 */
-  const index = Array.from(buttons).indexOf(event.target as HTMLButtonElement)
-  if (index < 0) return
+  const focused = Array.from(buttons).indexOf(event.target as HTMLButtonElement)
   /** 只有当前快照存在的阶段会出现在按钮组里。 */
-  let next: number
-  if (event.key === 'Home') next = 0
-  else if (event.key === 'End') next = buttons.length - 1
-  else if (event.key === 'ArrowLeft') next = (index + buttons.length - 1) % buttons.length
-  else if (event.key === 'ArrowRight') next = (index + 1) % buttons.length
-  else return
-  event.preventDefault()
+  const next = destination(event, focused, buttons.length)
+  if (next === undefined) return
   source.value = sources.value[next]
   buttons[next].focus()
+}
+
+/** 撤销会禁用当前按钮，切到无基底的块也会移除按钮。先把焦点转到始终存在的上半段。 */
+function focusFirst(event: Event) {
+  (event.target as HTMLElement).closest('.draft-parts')?.querySelector<HTMLButtonElement>('[data-choice="first"]')?.focus()
+}
+
+/** 在当前按钮上切块，焦点所在选项即将消失或禁用时仍允许继续导航。 */
+function navigateBlock(event: KeyboardEvent) {
+  if (!draft.value) return
+  /** 导航以当前块为起点，不以试选按钮的排列次序为起点。 */
+  const next = destination(event, index.value, draft.value.blocks.length)
+  if (next === undefined) return
+  /** 撤销入口没有对应的片段值。 */
+  const side = (event.target as HTMLButtonElement).dataset.choice
+  if (!side || (side === 'base' && draft.value.blocks[next].base === null)) focusFirst(event)
+  index.value = next
 }
 </script>
 
@@ -99,7 +135,9 @@ function navigate(event: KeyboardEvent) {
         <span class="mono">{{ rename.from }}</span> → <span class="mono">{{ rename.to }}</span>
       </p>
       <p v-if="detail.renameNote" class="conflict-note">{{ detail.renameNote }}</p>
-      <p>第 2、3 阶段（ours / theirs）不固定对应本地和远端。合并时分别是当前 HEAD 和并入的一侧，变基时分别是新基线（含已重放的提交）和正在重放的提交。</p>
+      <p v-if="source === 'draft'">上半、下半按工作区标记划分。预览仅对应本次快照，不写入文件或索引。</p>
+      <p v-else>第 2、3 阶段（ours / theirs）不固定对应本地和远端。合并时分别是当前 HEAD 和并入的一侧，变基时分别是新基线（含已重放的提交）和正在重放的提交。</p>
+      <p v-if="!draft && detail.draftNote" class="conflict-note">{{ detail.draftNote }}</p>
     </div>
     <div class="conflict-toolbar">
       <div class="seg" role="group" aria-label="冲突预览版本" title="左右方向键切换版本，Esc 返回文件列表" @keydown="navigate">
@@ -109,9 +147,47 @@ function navigate(event: KeyboardEvent) {
       <span v-if="stage" class="mono conflict-object" :title="'文件模式 ' + stage.mode + ' · 对象 ' + stage.oid">
         {{ stage.mode }} · {{ stage.oid.slice(0, 10) }}
       </span>
-      <span v-else-if="preview.kind === 'patch' && preview.content.includes('@@@ ')" class="conflict-object">前两列分别对照第 2、3 阶段</span>
+      <span v-else-if="source === 'working' && preview.kind === 'patch' && preview.content.includes('@@@ ')" class="conflict-object">前两列分别对照第 2、3 阶段</span>
     </div>
-    <GitDiffPreview :key="source" :diff="preview" />
+    <section v-if="source === 'draft' && draft && block" class="draft" aria-label="逐块试选">
+      <div class="draft-bar">
+        <div class="draft-nav" role="group" aria-label="冲突块导航" title="左右方向键切换冲突块，Home / End 跳到首尾" @keydown="navigateBlock">
+          <button type="button" class="btn xs" :disabled="draft.blocks.length === 1"
+            @click="index = (index + draft.blocks.length - 1) % draft.blocks.length">上一块</button>
+          <b aria-live="polite">{{ index + 1 }} / {{ draft.blocks.length }} · 第 {{ block.line }} 行</b>
+          <button type="button" class="btn xs" :disabled="draft.blocks.length === 1"
+            @click="index = (index + 1) % draft.blocks.length">下一块</button>
+        </div>
+        <span role="status">待选 {{ pending }}</span>
+        <!-- 复核期间保留按钮焦点，重复触发由 previewResult 拦截，Esc 仍可回到文件。 -->
+        <button type="button" class="btn xs primary" :disabled="!!pending" :aria-disabled="!!pending || checking" @click="previewResult">
+          {{ checking ? '核对中…' : result === null ? '预览完整结果' : '重新核对' }}
+        </button>
+      </div>
+      <p v-if="error" class="conflict-note" role="alert">{{ error }}</p>
+      <div class="draft-parts" role="group" aria-label="当前块选择" @keydown="navigateBlock">
+        <template v-for="side in (['first', 'second', 'base'] as const)" :key="side">
+          <template v-if="block[side] !== null">
+            <button type="button" class="btn xs" :data-choice="side" :aria-pressed="choice === side" @click="choose(side)">
+              {{ side === 'first' ? '上半' : side === 'second' ? '下半' : '基底' }}
+            </button>
+            <pre v-if="block[side]" :key="index" tabindex="0" class="mono">{{ block[side] }}</pre>
+            <span v-else class="empty-part">空段</span>
+          </template>
+        </template>
+        <div class="draft-actions">
+          <button type="button" class="btn xs" data-choice="both" :aria-pressed="choice === 'both'" @click="choose('both')">上半 + 下半</button>
+          <button type="button" class="btn xs" data-choice="reverse" :aria-pressed="choice === 'reverse'" @click="choose('reverse')">下半 + 上半</button>
+          <button type="button" class="btn xs ghost" :disabled="!choice" @click="focusFirst($event); choose(null)">撤销选择</button>
+        </div>
+      </div>
+      <template v-if="result !== null">
+        <strong class="result-title" role="status">完整结果 · 仅本次快照</strong>
+        <div v-if="result !== ''" class="diff-view" tabindex="0" aria-label="完整结果"><pre class="mono">{{ result }}</pre></div>
+        <p v-else class="diff-notice">这是一个空文件。</p>
+      </template>
+    </section>
+    <GitDiffPreview v-else :key="source" :diff="preview" />
   </section>
 </template>
 
@@ -134,4 +210,20 @@ function navigate(event: KeyboardEvent) {
 .conflict-object { color: var(--ink-2); font-size: 11px; user-select: text; }
 .conflict-preview :deep(.diff-view) { min-height: min(126px, 60%); }
 .conflict-preview :deep(.diff-notice) { min-height: min-content; }
+/* 试选与结果共用右栏滚动容器。限制单个片段高度，长行仍可独立横向滚动。 */
+.draft { display: flex; flex: 1 0 auto; flex-direction: column; min-width: 0; }
+.draft-bar, .draft-nav, .draft-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; }
+.draft-bar { padding: 8px 11px; color: var(--ink-2); }
+.draft-nav { margin-right: auto; color: var(--ink); }
+.draft-nav b { font-weight: 600; font-variant-numeric: tabular-nums; }
+.draft .conflict-note { margin: 0 11px 6px; overflow-wrap: anywhere; }
+.draft-parts { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 5px 8px; padding: 0 11px 8px; }
+.draft-parts button[aria-pressed="true"] { color: var(--accent-ink); background: var(--accent); }
+.draft pre { margin: 0; padding: 3px 8px; user-select: text; white-space: pre; tab-size: 4; line-height: 1.5; }
+.draft-parts pre { max-height: 15vh; overflow: auto; border-left: 2px solid var(--line); background: var(--island); }
+.draft-parts button[aria-pressed="true"] + pre { border-color: var(--accent); }
+.empty-part { align-self: center; color: var(--ink-2); }
+.draft-actions { grid-column: 1 / -1; margin-top: 2px; }
+.result-title { padding: 6px 11px; border-block: 1px solid var(--line); font-weight: 600; }
+.draft .diff-view { flex: auto; padding: 3px; }
 </style>

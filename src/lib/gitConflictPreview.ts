@@ -19,28 +19,45 @@ const samples: GitConflictDetail[] = [
   {
     path: 'src/layout.css', code: 'UU', renames: [], renameNote: null,
     stages: [
-      stage(1, '54c7bd19', '.panel { gap: 8px; }'),
-      stage(2, 'a303ae4b', '.panel { gap: 6px; }'),
-      stage(3, 'de1d335b', '.panel { gap: 10px; }'),
+      stage(1, '54c7bd19', '.panel {\n  gap: 8px;\n  display: grid;\n  padding: 4px;\n}'),
+      stage(2, 'a303ae4b', '.panel {\n  gap: 6px;\n  display: grid;\n  padding: 6px;\n}'),
+      stage(3, 'de1d335b', '.panel {\n  gap: 10px;\n  display: grid;\n  padding: 8px;\n}'),
     ],
     working: {
       kind: 'patch',
-      content: 'diff --cc src/layout.css\n@@@ -1,1 -1,1 +1,5 @@@\n++<<<<<<< HEAD\n +.panel { gap: 6px; }\n++=======\n+ .panel { gap: 10px; }\n++>>>>>>> feature/layout',
+      content: [
+        'diff --cc src/layout.css', '@@@ -1,5 -1,5 +1,15 @@@', '  .panel {',
+        '++<<<<<<< HEAD', ' +  gap: 6px;', '++||||||| base', '++  gap: 8px;', '++=======',
+        '+   gap: 10px;', '++>>>>>>> feature/layout', '    display: grid;',
+        '++<<<<<<< HEAD', ' +  padding: 6px;', '++=======', '+   padding: 8px;', '++>>>>>>> feature/layout', '  }',
+      ].join('\n'),
+    },
+    // 同一文件含有和不含基底的标记，末行无换行，便于核对两块之间和文件两端的原文。
+    draft: {
+      token: 'layout-demo',
+      blocks: [
+        { line: 2, before: '.panel {\n', first: '  gap: 6px;\n', second: '  gap: 10px;\n', base: '  gap: 8px;\n' },
+        { line: 10, before: '  display: grid;\n', first: '  padding: 6px;\n', second: '  padding: 8px;\n', base: null },
+      ],
+      tail: '}',
     },
   },
   {
     path: renamedPath, code: 'UD', renameNote: null,
+    draftNote: '此路径存在修改与删除冲突，没有可供逐块试选的标记。',
     stages: [stage(1, '5cc7f591', '# 快捷键'), stage(2, '8697f832', '# 快捷键\n\n按 Ctrl + Tab 切换项目。')],
     working: { kind: 'notice', content: '工作区与第 2 阶段相同，当前没有可显示的组合差异。' },
     renames: [{ stage: 2, from: 'docs/快捷键.md', to: renamedPath }],
   },
   {
     path: 'docs/更新记录.md', code: 'AA', renames: [], renameNote: '无法核实两侧历史中的改名。',
+    draftNote: '工作区未找到完整的冲突标记，请查看各阶段内容。',
     stages: [stage(2, 'e69de29b', ''), stage(3, 'be890c31', '# 更新记录')],
     working: { kind: 'notice', content: '当前没有可显示的组合差异。' },
   },
   {
     path: 'assets/图标.png', code: 'UU', renames: [], renameNote: null,
+    draftNote: '二进制文件不支持逐块试选。',
     stages: [stage(1, '9a05a42b', binary), stage(2, '2ccad340', binary), stage(3, '14fd6e3e', binary)],
     working: binary,
   },

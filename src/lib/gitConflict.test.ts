@@ -64,8 +64,16 @@ describe('冲突详情桌面边界与只读预览', () => {
     expect((await import('./gitPreview')).previewRepository().changes.some(item => item.status === 'U')).toBe(false)
     for (const item of conflicts) {
       expect(item.layer).toBe('unstaged')
-      await expect(git.loadGitConflictDetail('样例', item.path, '')).resolves.toMatchObject({ path: item.path })
+      /** 演示中同一路径可重复复核，其他冲突保留具体的限制说明。 */
+      const detail = await git.loadGitConflictDetail('样例', item.path, '')
+      expect(detail.path).toBe(item.path)
+      if (item.path === 'src/layout.css') {
+        expect(detail.draft?.blocks.map(block => block.base)).toEqual(['  gap: 8px;\n', null])
+        expect(detail.draft?.token).toBeTruthy()
+        expect((await git.loadGitConflictDetail('样例', item.path, '')).draft).toEqual(detail.draft)
+      } else expect(detail.draftNote).toBeTruthy()
     }
+    expect(conflicts.some(item => item.path === 'src/layout.css')).toBe(true)
     /** 即使直接调用封装，演示也不能打开磁盘文件、调整暂存或提交。 */
     const ordinary = repo.changes.find(item => item.status === 'M')!
     expect((await git.loadGitDiff('样例', ordinary, '')).kind).toBe('patch')
