@@ -12,7 +12,8 @@ const ENTRIES: &[(&str, &[u8])] = &[
 
 /// 模拟关联工作树，专属管理目录和共享目录都在工作树外。
 fn sample() -> (tempfile::TempDir, Vec<PathBuf>, PathBuf) {
-    let tmp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    // 成功样本必须位于开发仓库之外，避免测试目录本身继承本项目的 .git 标记。
+    let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let protected = vec![
         root.join("tree"),
@@ -106,6 +107,11 @@ fn rejects_repository_ancestors_and_unverifiable_paths() {
         assert!(export(&parent, &[bad.to_owned()], ENTRIES).is_err());
     }
     assert!(export(&parent, &[], ENTRIES).is_err());
+    let unrelated = parent.join("其他工作树");
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join(".git"), "gitdir: external").unwrap();
+    assert!(export(&unrelated, &protected, ENTRIES).is_err());
+    assert_eq!(fs::read_dir(&unrelated).unwrap().count(), 1);
     #[cfg(windows)]
     {
         let upper = protected[0].with_file_name("TREE");
@@ -190,5 +196,5 @@ fn detects_tampering_and_preserves_occupied_entries() {
     fs::write(&file, b"abc").unwrap();
     assert!(verify(&file, b"abc", id).is_err());
     assert_eq!(fs::read(link).unwrap(), b"abc");
-    assert!(check_names(&parent, validate(ENTRIES).unwrap()).is_err());
+    assert!(exact_entries(&parent, ENTRIES.iter().map(|(name, _)| *name)).is_err());
 }

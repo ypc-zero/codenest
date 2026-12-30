@@ -245,17 +245,7 @@ impl Backup {
                 return Err(UNSAFE.into());
             }
         }
-        if paths.len() > MAX_PATHS || paths.iter().any(|s| s.len() > 4096) {
-            return Err(TOO_LARGE.into());
-        }
-        for path in paths {
-            validate_path(path)?;
-            for part in path.split('/') {
-                clone_source::validate_folder(part).map_err(|_| UNSAFE)?;
-            }
-        }
-        advance_guard::protect_target_paths(paths.iter().map(String::as_str).collect())
-            .map_err(|_| UNSAFE)?;
+        validate_paths(paths.iter().map(String::as_str).collect())?;
         let root_id = clone_stage::identity(root).map_err(|_| UNSAFE)?;
         let git_id = clone_stage::identity(git_dir).map_err(|_| UNSAFE)?;
         let _admin = open_checked(git_dir, true, false)?;
@@ -348,17 +338,7 @@ impl Backup {
 
     /// 精确匹配目录项，拒绝额外文件、子目录、非 UTF-8 名称和大小写替换。
     fn check_names(&self, dir: &Path) -> Result<(), String> {
-        let mut names: HashSet<_> = self.copies().map(|copy| copy.name.as_str()).collect();
-        for entry in fs::read_dir(dir).map_err(|_| RECOVERY)? {
-            let name = entry.map_err(|_| RECOVERY)?.file_name();
-            if !names.remove(name.to_str().ok_or(RECOVERY)?) {
-                return Err(RECOVERY.into());
-            }
-        }
-        if !names.is_empty() {
-            return Err(RECOVERY.into());
-        }
-        Ok(())
+        exact_entries(dir, self.copies().map(|copy| copy.name.as_str()))
     }
 
     /// 检出前复核全部副本和工作树原件，包括原缺失路径是否被外部新建。最后复核原索引。
@@ -459,6 +439,41 @@ fn remove_checked(file: File, path: &Path, directory: bool) -> Result<(), String
     }
     .map_err(|_| RECOVERY.into())
 }
+
+/// 创建、核对和导出使用同一份规则。逐项匹配 UTF-8 文件名，拒绝遗漏或多余的目录项。
+pub(super) fn exact_entries<'a>(
+    dir: &Path,
+    expected: impl Iterator<Item = &'a str>,
+) -> Result<(), String> {
+    let mut names: HashSet<_> = expected.collect();
+    for entry in fs::read_dir(dir).map_err(|_| RECOVERY)? {
+        let name = entry.map_err(|_| RECOVERY)?.file_name();
+        if !names.remove(name.to_str().ok_or(RECOVERY)?) {
+            return Err(RECOVERY.into());
+        }
+    }
+    if !names.is_empty() {
+        return Err(RECOVERY.into());
+    }
+    Ok(())
+}
+
+/// 创建和重新打开时使用同一组路径约束，清单不能授权读取任意文件。
+fn validate_paths(paths: Vec<&str>) -> Result<(), String> {
+    if paths.len() > MAX_PATHS || paths.iter().any(|s| s.len() > 4096) {
+        return Err(TOO_LARGE.into());
+    }
+    for path in &paths {
+        validate_path(path)?;
+        for part in path.split('/') {
+            clone_source::validate_folder(part).map_err(|_| UNSAFE)?;
+        }
+    }
+    advance_guard::protect_target_paths(paths).map_err(|_| UNSAFE.into())
+}
+
+#[path = "git_merge_recovery.rs"]
+pub(crate) mod recovery;
 
 #[cfg(test)]
 #[path = "git_merge_backup_tests.rs"]

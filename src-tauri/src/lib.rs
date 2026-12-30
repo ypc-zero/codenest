@@ -205,6 +205,46 @@ async fn git_merge_apply(
     .await
 }
 
+/// 从已登记项目定位专属管理目录，前端不能指定备份来源。
+#[tauri::command]
+async fn git_merge_recovery(
+    state: State<'_, AppState>,
+    project_id: String,
+) -> Result<git::merge_backup::recovery::Overview, String> {
+    run_project_git(&state, &project_id, |dir| {
+        git::merge_backup::recovery::inspect(&dir)
+    })
+    .await
+}
+
+/// 按已核对的路径选择备份差异，任何现场变动均需重新核对。
+#[tauri::command]
+async fn git_merge_recovery_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    token: String,
+    path: String,
+) -> Result<git::GitDiff, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_backup::recovery::diff(&dir, &token, &path)
+    })
+    .await
+}
+
+/// 用户只选择导出父目录，子目录名和全部文件由原生层生成。
+#[tauri::command]
+async fn git_merge_recovery_export(
+    state: State<'_, AppState>,
+    project_id: String,
+    token: String,
+    parent: String,
+) -> Result<String, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_backup::recovery::export(&dir, &token, std::path::Path::new(&parent))
+    })
+    .await
+}
+
 /// 查询本次预览目标侧独有的提交页。翻页不会访问远端或移动分支。
 #[tauri::command]
 async fn git_incoming_page(
@@ -1002,6 +1042,9 @@ pub fn run() {
             git_advance_preview,
             git_merge_preview,
             git_merge_apply,
+            git_merge_recovery,
+            git_merge_recovery_diff,
+            git_merge_recovery_export,
             git_incoming_page,
             git_incoming_files,
             git_incoming_diff,

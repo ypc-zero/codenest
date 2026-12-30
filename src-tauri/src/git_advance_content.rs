@@ -248,6 +248,27 @@ fn raw_changes(mut command: Command, head: &str, target: &str) -> Result<Vec<u8>
     bounded(command, STATUS_LIMIT, "文件对象清单").map_err(|_| INVALID_DIFF.into())
 }
 
+/// 只读重建合并前的路径和缺失状态。检出后磁盘可以不同，不能复用检出前的覆盖检查。
+pub(super) fn recovery_paths(
+    root: &Path,
+    head: &str,
+    commit: &str,
+) -> Result<Vec<(String, bool)>, String> {
+    let raw = raw_changes(super::git_command(root), head, commit)?;
+    let mut paths = Vec::new();
+    visit_changes(&raw, head.len(), |path, old, new| {
+        if [old, new]
+            .iter()
+            .any(|mode| matches!(*mode, "120000" | "160000"))
+        {
+            return Err(INVALID_DIFF.into());
+        }
+        paths.push((path.to_owned(), old == "000000"));
+        Ok(())
+    })?;
+    Ok(paths)
+}
+
 /// 从隔离仓读取合并树及对象，从真实工作树读取被影响的文件。所有路径都检查后才允许裁剪展示清单。
 pub(super) fn merged_paths(
     root: &Path,

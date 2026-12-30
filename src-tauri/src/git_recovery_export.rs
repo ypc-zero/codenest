@@ -3,7 +3,7 @@
 
 use super::{
     clone_stage::{create_directory, handle_identity, Parent},
-    merge_backup::{identity, open_checked},
+    merge_backup::{exact_entries, identity, open_checked},
 };
 use std::{
     collections::HashSet,
@@ -109,20 +109,6 @@ fn verify(path: &Path, expected: &[u8], id: (u64, u64)) -> Result<(), String> {
     Ok(())
 }
 
-/// 除创建时就已验证的名称外不允许出现其他入口，连大小写不同的同名项也拒绝。
-fn check_names(dir: &Path, mut names: HashSet<String>) -> Result<(), String> {
-    for item in fs::read_dir(dir).map_err(|_| INVALID_DIR)? {
-        let name = item.map_err(|_| INVALID_DIR)?.file_name();
-        if !names.remove(name.to_str().ok_or(INVALID_DIR)?) {
-            return Err(INVALID_DIR.into());
-        }
-    }
-    if !names.is_empty() {
-        return Err(INVALID_DIR.into());
-    }
-    Ok(())
-}
-
 /// 写入和读回都限制在本次创建的目录中。Windows 的目录句柄禁止换名，Linux 使用目录描述符；
 /// 其他 Unix 与克隆暂存区一致，访问前重新检查路径和目录标识。
 fn write_entries(
@@ -139,7 +125,7 @@ fn write_entries(
     #[cfg(not(target_os = "linux"))]
     let dir = output.to_owned();
     identity(directory, true)?;
-    check_names(&dir, HashSet::new())?;
+    exact_entries(&dir, std::iter::empty())?;
     let mut copies = Vec::with_capacity(entries.len());
     #[cfg(windows)]
     let mut guards = Vec::with_capacity(entries.len());
@@ -159,7 +145,7 @@ fn write_entries(
     for (path, bytes, id) in copies {
         verify(&path, bytes, id)?;
     }
-    check_names(&dir, names)?;
+    exact_entries(&dir, names.iter().map(String::as_str))?;
     #[cfg(unix)]
     if handle_identity(&Parent::open(output)?.directory)? != handle_identity(directory)? {
         return Err(INVALID_DIR.into());
@@ -175,6 +161,13 @@ fn with_new_directory(
     write: impl FnOnce(&Path, &File) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     let guard = Parent::open(parent).map_err(|_| INVALID_DIR)?;
+    // 其他关联工作树也不能接收明文备份。逐级查看 .git 标记，包含关联工作树的指针文件。
+    for path in parent.ancestors() {
+        if !matches!(fs::symlink_metadata(path.join(".git")), Err(e) if e.kind()==std::io::ErrorKind::NotFound)
+        {
+            return Err(INVALID_DIR.into());
+        }
+    }
     let roots = protected
         .iter()
         .map(|path| protected_directory(path))

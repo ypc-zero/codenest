@@ -22,6 +22,8 @@ mod publish_tests;
 mod push_tests;
 #[path = "git_push_wire_tests.rs"]
 mod push_wire_tests;
+#[path = "git_recovery_tests.rs"]
+mod recovery_tests;
 
 /// 仅在系统临时目录建立测试样本，目录名覆盖 Windows 中文和空格。
 struct Fixture(PathBuf);
