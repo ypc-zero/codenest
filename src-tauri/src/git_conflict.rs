@@ -2,12 +2,18 @@
 //! 不推演合并结果，不接收任意对象、引用或 Git 参数，也不触碰真实索引锁。
 
 use super::{
-    bounded, history, is_link, ordinary_file, parse_status_with, read_status, run, run_with_input,
-    status_bytes, tracking, validate_oid, validate_path, write, GitDiff, Worktree, PATCH_OPTIONS,
-    PREVIEW_LIMIT,
+    bounded, history,
+    merge_state::{conflict_head as merge_head, needs_recovery},
+    ordinary_file, parse_status_with, read_status, run, run_with_input, status_bytes, tracking,
+    validate_oid, validate_path, write, GitDiff, Worktree, PATCH_OPTIONS, PREVIEW_LIMIT,
 };
 use serde::Serialize;
-use std::{fs, io::Read, path::Path, thread};
+use std::{fs, path::Path, thread};
+
+#[path = "git_conflict_blocks.rs"]
+mod blocks;
+#[path = "git_conflict_draft.rs"]
+mod draft;
 
 /// 单次浏览的冲突详情，阶段与工作区分别传输，缺少某个阶段不等于该版本内容为空。
 #[derive(Debug, Serialize)]
@@ -25,6 +31,10 @@ pub struct GitConflictDetail {
     pub renames: Vec<ConflictRename>,
     /// 合并历史不可用或基点不唯一时给出的说明，不影响独立的索引预览。
     pub rename_note: Option<String>,
+    /// 仅由当前未合并普通文本提取的试选材料，不提供任何写入权限。
+    pub draft: Option<draft::Draft>,
+    /// 不支持逐块预览时说明原因。阶段或工作区差异仍单独可查。
+    pub draft_note: Option<String>,
 }
 
 /// 未合并索引中的一个真实版本。阶段号沿用 Git 语义，变基时不能固定解释为本地与远端。
@@ -265,38 +275,6 @@ fn working_diff(
     Ok(GitDiff::new("patch", patch))
 }
 
-/// 只采纳本工作树单个普通合并头。其他操作、链接、多个头或超长数据都不能证明两侧身份。
-fn merge_head(dir: &Path) -> Option<String> {
-    for name in [
-        "CHERRY_PICK_HEAD",
-        "REVERT_HEAD",
-        "rebase-merge",
-        "rebase-apply",
-        "sequencer",
-    ] {
-        if dir.join(name).try_exists().ok()? {
-            return None;
-        }
-    }
-    let marker = dir.join("MERGE_HEAD");
-    let meta = fs::symlink_metadata(&marker).ok()?;
-    if is_link(&meta) || !meta.is_file() || meta.len() > 66 {
-        return None;
-    }
-    let mut text = String::new();
-    fs::File::open(marker)
-        .ok()?
-        .take(67)
-        .read_to_string(&mut text)
-        .ok()?;
-    let oid = text
-        .strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(&text);
-    validate_oid(oid).ok()?;
-    Some(oid.to_owned())
-}
-
 /// 从唯一共同基点比较整棵树。先做全局配对再筛选，保留“同一原名分别改到两个目标”的另一侧。
 fn related_renames(
     root: &Path,
@@ -343,7 +321,8 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
     let entries = parse_stages(&fields)?;
     let dir = write::git_directory(&tree.root, "--absolute-git-dir")?;
     let other = merge_head(&dir);
-    let (stages, working, history) = thread::scope(|scope| {
+    let recovery = needs_recovery(&dir);
+    let (stages, working, history, text) = thread::scope(|scope| {
         let history = scope.spawn(|| {
             let (head, other) = head.as_deref().zip(other.as_deref()).ok_or(NO_HISTORY)?;
             related_renames(&tree.root, path, head, other)
@@ -358,14 +337,37 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
                 oid,
             })
             .collect();
+        // 与组合补丁分开读取，补丁的行前缀及缺省上下文不能用于还原整份工作区文件。
+        let text = draft::capture(&tree.root, path, fields[6], &stages);
         let working = working_diff(&tree, path, fields[6], &stages).unwrap_or_else(|_| {
             GitDiff::new("notice", "无法读取当前工作区的组合差异，请刷新后重试。")
         });
-        (stages, working, history.join().ok().and_then(Result::ok))
+        (
+            stages,
+            working,
+            history.join().ok().and_then(Result::ok),
+            text,
+        )
     });
     if read_status(&tree)?.write_token != expected || merge_head(&dir) != other {
         return Err(STALE.into());
     }
+    // 改名查询成功同时证明两端提交可读取、合并基点唯一。未知操作与恢复现场只保留原有核对入口。
+    let preview = match other.as_deref() {
+        Some(target)
+            if !recovery
+                && !needs_recovery(&dir)
+                && history.is_some()
+                && head.as_deref() != Some(target) =>
+        {
+            text.and_then(|content| draft::prepare(&tree.root, path, expected, target, &content))
+        }
+        _ => Err("仅在可核实双亲和唯一基点、没有待核对备份的普通合并中提供逐块预览。".into()),
+    };
+    let (draft, draft_note) = match preview {
+        Ok(value) => (Some(value), None),
+        Err(reason) => (None, Some(reason)),
+    };
     let (renames, rename_note) = match history {
         Some(pairs) => (pairs, None),
         None => (vec![], Some(NO_HISTORY.into())),
@@ -377,5 +379,7 @@ pub fn detail(project: &Path, path: &str, expected: &str) -> Result<GitConflictD
         working,
         renames,
         rename_note,
+        draft,
+        draft_note,
     })
 }

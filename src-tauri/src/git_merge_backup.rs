@@ -112,7 +112,11 @@ pub(super) fn open_checked(
 }
 
 /// 核对原件的每一级父目录和实际名称。只有明确不存在才记为缺失，空文件仍会生成独立副本。
-fn original(root: &Path, relative: &str, remaining: usize) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn original(
+    root: &Path,
+    relative: &str,
+    remaining: usize,
+) -> Result<Option<Vec<u8>>, String> {
     let mut path = root.to_owned();
     let mut parents = Vec::new();
     let mut parts = relative.split('/').peekable();

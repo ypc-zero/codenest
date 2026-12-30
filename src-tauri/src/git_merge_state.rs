@@ -82,6 +82,24 @@ fn merge_head(dir: &Path) -> Result<Option<String>, ()> {
     Ok(Some(oid.to_owned()))
 }
 
+/// 现场提示与逐块预览共用相同的外层操作集合。无法确认标记时不能推断为普通合并。
+fn other_operation(dir: &Path) -> Result<bool, ()> {
+    for name in OTHER_OPERATIONS {
+        if metadata(&dir.join(name))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// 只供冲突详情检查单一合并标记。提交存在性由调用方的历史查询另行验证。
+pub(super) fn conflict_head(dir: &Path) -> Option<String> {
+    if other_operation(dir).ok()? {
+        return None;
+    }
+    merge_head(dir).ok()?
+}
+
 /// 无合并头时只检查本地标记和已有状态记录。只有普通合并候选才额外调用一次离线批量对象检查。
 fn classify(
     tree: &Worktree,
@@ -89,10 +107,8 @@ fn classify(
     repo: &GitRepository,
     before: Option<String>,
 ) -> Result<Option<MergeState>, ()> {
-    for name in OTHER_OPERATIONS {
-        if metadata(&dir.join(name))?.is_some() {
-            return Ok(Some(MergeState::Other));
-        }
+    if other_operation(dir)? {
+        return Ok(Some(MergeState::Other));
     }
     let conflicted = repo.changes.iter().any(|item| item.status == 'U');
     let Some(target) = before else {
@@ -116,7 +132,7 @@ fn classify(
 }
 
 /// 仅明确缺失才放行。创建中断可以只留下空目录，文件、失效链接、权限错误也不能忽略。
-fn needs_recovery(dir: &Path) -> bool {
+pub(super) fn needs_recovery(dir: &Path) -> bool {
     !matches!(metadata(&dir.join(RECOVERY_DIR)), Ok(None))
 }
 

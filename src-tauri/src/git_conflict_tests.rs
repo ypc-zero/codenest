@@ -132,11 +132,20 @@ fn merge_all_seven_codes_and_related_renames_are_read_only() {
             assert!(item.renames.is_empty());
         }
         if matches!(code, "UU" | "AA") {
+            let draft = item
+                .draft
+                .as_ref()
+                .expect("普通合并的修改和双方新增均可逐块预览");
+            assert!(item.draft_note.is_none());
+            assert_eq!(draft.blocks.len(), 1);
+            assert_eq!(draft.blocks[0].first.trim_end(), "main 版本");
+            assert_eq!(draft.blocks[0].second.trim_end(), "other 版本");
             assert_eq!(item.working.kind, "patch", "{:?}", item.working);
             assert!(item.working.content.contains("\n@@@ "));
             assert!(item.working.content.contains("main 版本"));
             assert!(item.working.content.contains("other 版本"));
         } else {
+            assert!(item.draft.is_none() && item.draft_note.is_some());
             assert_eq!(item.working.kind, "notice");
         }
     }
@@ -167,6 +176,7 @@ fn stale_or_unlisted_conflicts_are_rejected() {
     assert!(conflict::detail(root, CONTENT, "旧令牌").is_err());
     fs::write(root.join(CONTENT), "外部编辑器另存的内容\n").unwrap();
     let edited = conflict::detail(root, CONTENT, token).unwrap();
+    assert!(edited.draft.is_none() && edited.draft_note.is_some());
     assert!(edited.working.content.contains("外部编辑器另存的内容"));
     repo.git(&["add", "--", CONTENT]);
     let refreshed = repository(root).unwrap();
@@ -176,6 +186,54 @@ fn stale_or_unlisted_conflicts_are_rejected() {
         .contains("刷新"));
     assert!(conflict::detail(root, CONTENT, &refreshed.write_token).is_err());
     assert!(conflict::detail(root, "同时新增", &refreshed.write_token).is_ok());
+}
+
+/// 真实冲突后编辑块外区域和块内文字，索引保持原样。复核须绑定整份原文和操作标记。
+#[test]
+fn draft_is_bound_to_exact_working_text_and_normal_merge() {
+    let repo = diverged();
+    merge_conflict(&repo);
+    let root = &repo.0;
+    let path = root.join(CONTENT);
+    let token = repository(root).unwrap().write_token;
+    let read = || conflict::detail(root, CONTENT, &token).unwrap();
+    let body="前文\r\n<<<<<<< HEAD\r\n上\r\n||||||| base\r\n基底\r\n=======\r\n下\r\n>>>>>>> other\r\n中间\n<<<<<<< HEAD\n||||||| base\n原句\n=======\n另一段\n>>>>>>> other\n尾巴";
+    fs::write(&path, body).unwrap();
+    let before = snapshot(root);
+    let first = read().draft.unwrap();
+    assert_eq!(first.blocks.len(), 2);
+    assert_eq!(first.blocks[0].line, 2);
+    assert_eq!(first.blocks[0].before, "前文\r\n");
+    assert_eq!(first.blocks[0].first, "上\r\n");
+    assert_eq!(first.blocks[0].base.as_deref(), Some("基底\r\n"));
+    assert_eq!(first.blocks[0].second, "下\r\n");
+    assert_eq!(first.blocks[1].before, "中间\n");
+    assert_eq!(first.blocks[1].first, "");
+    assert_eq!(first.tail, "尾巴");
+    assert_eq!(first.token, read().draft.unwrap().token);
+    assert_eq!(before, snapshot(root));
+    for (a, b) in [
+        ("前文", "改动"),
+        ("上", "新"),
+        ("尾巴", "结尾"),
+        ("HEAD", "edit"),
+    ] {
+        fs::write(&path, body.replace(a, b)).unwrap();
+        assert_ne!(first.token, read().draft.unwrap().token);
+    }
+    // 已在其他工具处理中途，即使工作区内容完全相同也不能复用普通合并视图。
+    fs::write(&path, body).unwrap();
+    let dir = root.join(".git");
+    for name in ["REBASE_HEAD", "BISECT_START", merge_backup::RECOVERY_DIR] {
+        let marker = dir.join(name);
+        fs::write(&marker, b"").unwrap();
+        let item = read();
+        assert!(item.draft.is_none() && item.draft_note.is_some());
+        assert_eq!(item.stages.len(), 3);
+        fs::remove_file(marker).unwrap();
+    }
+    fs::hard_link(&path, root.join("同一原件")).unwrap();
+    assert!(read().draft.is_none());
 }
 
 /// 工作区可能在不改索引的情况下变大、切换编码或与一侧完全相同。
@@ -189,6 +247,7 @@ fn changing_working_copy_does_not_hide_stages_or_run_external_filters() {
     let token = repository(root).unwrap().write_token;
     let read = || {
         let item = conflict::detail(root, CONTENT, &token).unwrap();
+        assert!(item.draft.is_none());
         assert_eq!(item.stages[1].preview.content, "main 版本\n");
         assert_eq!(item.stages[2].preview.content, "other 版本\n");
         item.working
