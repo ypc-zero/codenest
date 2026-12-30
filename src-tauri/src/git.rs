@@ -45,6 +45,8 @@ pub mod ignore;
 pub mod init;
 #[path = "git_link_upstream.rs"]
 pub mod link_upstream;
+#[path = "git_merge_state.rs"]
+mod merge_state;
 #[path = "git_push.rs"]
 pub mod push;
 #[path = "git_push_target.rs"]
@@ -114,6 +116,9 @@ pub struct GitRepository {
     pub write_token: String,
     /// 各比较层的文件记录，不携带文件内容。
     pub changes: Vec<GitChange>,
+    /// 改动页的只读现场提示。普通仓库省略此字段，不参与写入令牌或操作授权。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merge_state: Option<merge_state::MergeState>,
 }
 
 /// 按需查询的单文件预览。
@@ -346,6 +351,11 @@ struct Worktree {
 impl Worktree {
     /// Git 自己处理嵌套目录和关联工作树。所有文件路径都相对于解析出的工作树。
     fn discover(project: &Path) -> Result<Self, String> {
+        Self::discover_with_dir(project).map(|(tree, _)| tree)
+    }
+
+    /// 同一进程定位两个目录，避免为关联工作树另起 Git 或在 Worktree 中缓存操作状态。
+    fn discover_with_dir(project: &Path) -> Result<(Self, PathBuf), String> {
         let metadata = fs::metadata(project).map_err(|e| format!("项目目录无法访问：{e}"))?;
         if !metadata.is_dir() {
             return Err("项目路径不是目录。".into());
@@ -354,12 +364,15 @@ impl Worktree {
         // 都串行等待两个 Windows 进程启动；差异命令仍在已验证的根目录按字面路径执行。
         thread::scope(|scope| {
             let filters = scope.spawn(|| Self::filter_options(project));
-            let root = Self::find_root(project)?;
+            let config::Location { root, git_dir, .. } = config::Location::discover(project)?;
             let filter_options = filters.join().map_err(|_| "Git 配置查询意外终止")??;
-            Ok(Self {
-                root,
-                filter_options,
-            })
+            Ok((
+                Self {
+                    root,
+                    filter_options,
+                },
+                git_dir,
+            ))
         })
     }
 
@@ -422,7 +435,8 @@ impl Worktree {
 
 /// 读取当前工作树的 HEAD 和状态。启动首页或浏览其他项目时不调用此函数。
 pub fn repository(project_path: &Path) -> Result<GitRepository, String> {
-    read_status(&Worktree::discover(project_path)?)
+    let (tree, dir) = Worktree::discover_with_dir(project_path)?;
+    merge_state::snapshot(&tree, &dir)
 }
 
 /// 复用已定位的工作树与过滤器配置，暂存补丁复核只需一次额外的只读状态查询。
@@ -552,6 +566,7 @@ fn parse_status_with<'a>(
         head_oid: (oid != "(initial)").then(|| oid.to_owned()),
         write_token: format!("{:016x}", version.finish()),
         changes,
+        merge_state: None,
     })
 }
 

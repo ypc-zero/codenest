@@ -24,7 +24,7 @@ import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import GitAdvanceDialog from './GitAdvanceDialog.vue'
 import { useGitAdvance } from '@/composables/useGitAdvance'
 import { useGitRemote } from '@/composables/useGitRemote'
-import { openGitFile, previewGit, type GitChange, type GitLayer } from '@/lib/git'
+import { openGitFile, previewGit, type GitChange, type GitLayer, type GitMergeState } from '@/lib/git'
 import type { Project } from '@/lib/types'
 import type { GitTabStatus } from '@/lib/gitTabs'
 
@@ -92,8 +92,17 @@ const nextAction = computed(() => {
 })
 /** 上一次提交被 Git 以身份缺失拒绝时提供直接恢复入口，避免自动重试提交。 */
 const identityRejected = computed(() => feedback.value?.error && feedback.value.text.includes('Git 提交身份未配置完整'))
-/** 演示允许查看分支和确认页面，但不能写入。 */
-const writeDisabled = computed(() => previewGit || updating.value)
+/** 只使用本次仓库快照，不能从改动数量、上次预览或提交草稿推断合并进度。 */
+const mergeState = computed(() => repository.value?.mergeState)
+/** 结论限定在索引和操作标记，不承诺内容正确、可继续或能恢复到合并前。 */
+const operationTitles: Record<GitMergeState['phase'], string> = {
+  /** 可从未解决组查看冲突详情。 */ conflicted: '普通合并中，仍有未解决的冲突',
+  /** 包含无冲突但暂停的合并。 */ pendingCommit: '普通合并待提交，索引中已无冲突',
+  /** 不对变基、拣选等给出普通合并建议。 */ other: '检测到其他 Git 操作',
+  /** 标记不完整、发生变化或仅有未合并记录。 */ unknown: '无法确认当前 Git 操作',
+}
+/** 现场保留期间暂停改动页的普通写入，刷新后按最新快照恢复，保留原有提交草稿。 */
+const writeDisabled = computed(() => previewGit || updating.value || !!mergeState.value)
 const busy = computed(() => repositoryLoading.value || (currentView.value === 'history' && historyView.value?.busy))
 /** 隐藏时仅登记引用可能改变，等用户查看历史再核对。 */
 let historyDirty = false
@@ -283,7 +292,10 @@ async function fileAction(action: 'copy' | 'stage' | 'reveal' | 'open') {
   dismiss(true)
   if (!change || !props.active || !repository.value?.changes.includes(change)) return
   if (action === 'copy') return copyPath(change.path)
-  if (action === 'stage') return toggleStaged(change)
+  if (action === 'stage') {
+    if (!writeDisabled.value) return toggleStaged(change)
+    return
+  }
   try {
     await openGitFile(props.project.id, repository.value.root, change.path, action === 'reveal')
   } catch (error) {
@@ -363,7 +375,7 @@ onUnmounted(() => {
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
-    <div v-if="repository && (firstCommit || (stagedCount && currentView === 'changes'))" class="identity-row">
+    <div v-if="repository && !mergeState && (firstCommit || (stagedCount && currentView === 'changes'))" class="identity-row">
       <template v-if="firstCommit">
         <strong>首次提交</strong>
         <button v-if="currentView === 'history'" type="button" class="btn xs" @click="currentView = 'changes'">前往改动</button>
@@ -378,6 +390,13 @@ onUnmounted(() => {
     </div>
     <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
     <div v-show="currentView === 'changes'" class="changes-view">
+      <div v-if="mergeState" class="merge-notice" role="status">
+        <TriangleAlert class="ic ic-sm" aria-hidden="true" />
+        <div>
+          <strong>{{ operationTitles[mergeState.phase] }} · 改动只读</strong>
+          <p>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
+        </div>
+      </div>
       <p v-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
         {{ writing === 'stage' ? '正在暂存文件…' : '正在取消暂存…' }}
       </p>
@@ -387,6 +406,9 @@ onUnmounted(() => {
       <div v-else-if="repositoryError" class="empty-state" role="alert">
         <TriangleAlert class="ic" /><h3>无法读取 Git 仓库</h3><p>{{ repositoryError }}</p>
         <button type="button" class="btn primary" @click="refresh">重新读取</button>
+      </div>
+      <div v-else-if="mergeState && !repository?.changes.length" class="empty-state" role="status">
+        <FileText class="ic" /><p>当前没有文件差异，仍需核对操作状态。</p>
       </div>
       <div v-else-if="firstCommit && !repository?.changes.length" class="empty-state" role="status">
         <FolderOpen class="ic" /><h3>仓库还没有提交</h3>
@@ -409,9 +431,10 @@ onUnmounted(() => {
                     :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="inspectFile($event, change)">
                     <span :class="['st-chip', change.status === '?' ? 'Q' : change.status]" :aria-label="statuses[change.status] || change.status">{{ change.status }}</span>
                     <span class="g-file-name">{{ change.path }}</span>
-                    <span v-if="partial.has(change.path)" class="partial-chip" title="该文件另有一层改动，暂存将使用完整的工作区版本">部分</span>
+                    <span v-if="partial.has(change.path)" class="partial-chip"
+                      :title="mergeState ? '该文件同时有已暂存和未暂存改动' : '该文件另有一层改动，暂存将使用完整的工作区版本'">部分</span>
                   </button>
-                  <button v-if="change.status !== 'U'" type="button" class="stage-btn" :disabled="writeDisabled"
+                  <button v-if="!mergeState && change.status !== 'U'" type="button" class="stage-btn" :disabled="writeDisabled"
                     :aria-label="(change.layer === 'staged' ? '取消暂存 ' : '暂存 ') + change.path"
                     @click="toggleStaged(change)">{{ change.layer === 'staged' ? '取消' : '暂存' }}</button>
                 </div>
@@ -435,7 +458,7 @@ onUnmounted(() => {
               <span :key="selected.path" class="mono" :title="selected.path" :tabindex="selected.status === 'U' ? 0 : undefined">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
               <span v-if="partial.has(selected.path)" class="tag warn">部分暂存</span>
               <span class="tag" :class="{ warn: selected.status === 'U' }">{{ fileState }}</span>
-              <button v-if="selected.status !== 'U'" type="button" class="btn xs" :disabled="writeDisabled"
+              <button v-if="!mergeState && selected.status !== 'U'" type="button" class="btn xs" :disabled="writeDisabled"
                 @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
             </header>
             <div v-if="diffLoading" class="empty-state" role="status">{{ selected.status === 'U' ? '正在读取冲突详情…' : '正在读取文件…' }}</div>
@@ -449,7 +472,7 @@ onUnmounted(() => {
           </template>
         </section>
       </div>
-      <form v-if="repository?.changes.length" class="commit-bar" @submit.prevent="submit">
+      <form v-if="!mergeState && repository?.changes.length" class="commit-bar" @submit.prevent="submit">
         <div class="commit-wrap">
           <textarea v-model="message" rows="1" aria-label="提交说明" :title="commitHint"
             placeholder="提交标题（Ctrl+Enter 直接提交），换行可补充说明…" :disabled="writing === 'commit'"
@@ -471,7 +494,7 @@ onUnmounted(() => {
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"
           aria-label="改动文件操作" @focusout="!menu?.contains($event.relatedTarget as Node | null) && dismiss()">
-          <button v-if="context.change.status !== 'U'" type="button" class="ctx-item" :disabled="writeDisabled" @click="fileAction('stage')">
+          <button v-if="!mergeState && context.change.status !== 'U'" type="button" class="ctx-item" :disabled="writeDisabled" @click="fileAction('stage')">
             <span class="ctx-l"><GitBranch class="ic ic-xs" />{{ context.change.layer === 'staged' ? '取消暂存' : '暂存此文件' }}</span>
           </button>
           <button type="button" class="ctx-item" :disabled="previewGit || context.change.status === 'D'" @click="fileAction('open')">
@@ -493,6 +516,10 @@ onUnmounted(() => {
 .git-bar-l { flex: 1; min-width: 0; }
 .git-bar-l strong, .diff-hd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .changes-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.merge-notice { display: flex; align-items: flex-start; gap: 7px; flex: none; padding: 7px 11px; background: var(--warn-bg); color: var(--warn-ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.merge-notice .ic { flex: none; margin-top: 2px; }
+.merge-notice p { margin: 1px 0 0; }
+.merge-notice code { white-space: nowrap; }
 .git-split { grid-template-columns: min(var(--git-left), 50%) 5px minmax(0, 1fr); }
 .split-handle { touch-action: none; }
 .split-handle:focus-visible { outline: 1px solid var(--focus); }
