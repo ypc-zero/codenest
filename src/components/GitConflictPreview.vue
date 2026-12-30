@@ -2,13 +2,28 @@
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useGitConflictDraft, type ConflictPreviewProps } from '@/composables/useGitConflictDraft'
 import type { GitConflictDetail, GitConflictStage, GitDiff } from '@/lib/git'
+import { supportsConflictWrite, type GitConflictChoice } from '@/lib/gitConflictWrite'
 import GitDiffPreview from './GitDiffPreview.vue'
 
-/** 展示工作台已核对路径和版本的详情，只有预览完整结果需要再次读取。 */
-const props = defineProps<ConflictPreviewProps>()
+/** 工作台明确开放核对时才提供入口，独立预览默认只读。 */
+const props = defineProps<ConflictPreviewProps & {
+  /** 当前为可交互的桌面普通合并现场。 */ writable?: boolean
+  /** 桌面正在读取当前文件的写回或还原差异。 */ reviewing?: boolean
+}>()
+/** 交给父级的只有原详情身份和选择，无需传递拼接后的正文。 */
+const emit = defineEmits<{
+  /** null 表示检查原件，写回只能传复核成功的选项。 */ review: [detail: GitConflictDetail, choices: GitConflictChoice[] | null]
+  /** 改选或离开当前版本时撤回在途核对。 */ cancelReview: []
+  /** 原文复核失败，要求工作台撤下失效详情。 */ stale: [detail: GitConflictDetail, reason: string]
+}>()
+/** 受限阶段和非文本文件始终保留只读预览。 */
+const canReview = computed(() => props.writable && !!props.expected && supportsConflictWrite(props.detail))
 /** 所有选择只存在于当前组件实例，销毁后不接收复核响应。 */
-const { draft, index, block, choice, pending, result, checking, error, choose, hideResult, previewResult } = useGitConflictDraft(props)
+const { draft, index, block, choice, pending, result, verifiedChoices, checking, error, choose, hideResult, previewResult } = useGitConflictDraft(props)
 onUnmounted(hideResult)
+// 改选后即使立刻选回相同结果也不得复用旧票据。原文失效时重读整份详情。
+watch(result, () => emit('cancelReview'), { flush: 'sync' })
+watch(error, reason => { if (reason) emit('stale', props.detail, reason) }, { flush: 'sync' })
 
 /** Git 未合并状态描述的是当前路径，可能与其他路径的改名有关。 */
 const descriptions: Record<GitConflictDetail['code'], string> = {
@@ -63,7 +78,10 @@ function initialSource(detail: GitConflictDetail): Source {
 const source = ref<Source>(initialSource(props.detail))
 watch(() => props.detail, detail => { source.value = initialSource(detail) })
 // 离开试选页后再次查看完整结果需要重新核对，逐块选择仍可用于对照各阶段。
-watch(source, hideResult, { flush: 'sync' })
+watch(source, () => {
+  emit('cancelReview')
+  hideResult()
+}, { flush: 'sync' })
 /** 选中工作区时没有索引对象，不能沿用上一阶段的模式或标识。 */
 const stage = computed(() => props.detail.stages.find(item => item.stage === source.value))
 /** 对二进制仅展示说明，即使错误载荷包含原始字节也不交给文本渲染器。 */
@@ -128,7 +146,7 @@ function navigateBlock(event: KeyboardEvent) {
       <div class="conflict-kind">
         <strong class="mono">{{ detail.code }}</strong>
         <b>{{ descriptions[detail.code] }}</b>
-        <span class="tag">只读</span>
+        <span class="tag">{{ canReview ? '索引未合并' : '只读' }}</span>
       </div>
       <p v-for="rename in detail.renames" :key="JSON.stringify([rename.stage, rename.from, rename.to])" class="conflict-rename">
         {{ labels[rename.stage] }}改名
@@ -138,6 +156,13 @@ function navigateBlock(event: KeyboardEvent) {
       <p v-if="source === 'draft'">上半、下半按工作区标记划分。预览仅对应本次快照，不写入文件或索引。</p>
       <p v-else>第 2、3 阶段（ours / theirs）不固定对应本地和远端。合并时分别是当前 HEAD 和并入的一侧，变基时分别是新基线（含已重放的提交）和正在重放的提交。</p>
       <p v-if="!draft && detail.draftNote" class="conflict-note">{{ detail.draftNote }}</p>
+      <div v-if="canReview && !detail.draft" class="restore-action">
+        <button type="button" class="btn xs" data-conflict-review="restore" aria-haspopup="dialog"
+          :aria-disabled="reviewing" @click="!reviewing && emit('review', detail, null)">
+          {{ reviewing ? '检查原件中…' : '检查并还原写回前原件' }}
+        </button>
+        <span>先检查备份并核对差异，确认后才还原。</span>
+      </div>
     </div>
     <div class="conflict-toolbar">
       <div class="seg" role="group" aria-label="冲突预览版本" title="左右方向键切换版本，Esc 返回文件列表" @keydown="navigate">
@@ -182,7 +207,13 @@ function navigateBlock(event: KeyboardEvent) {
         </div>
       </div>
       <template v-if="result !== null">
-        <strong class="result-title" role="status">完整结果 · 仅本次快照</strong>
+        <div class="result-title">
+          <strong role="status">完整结果 · 仅本次快照</strong>
+          <button v-if="canReview && verifiedChoices" type="button" class="btn xs primary" data-conflict-review="write"
+            aria-haspopup="dialog" :aria-disabled="reviewing" @click="!reviewing && verifiedChoices && emit('review', detail, verifiedChoices)">
+            {{ reviewing ? '核对中…' : '查看写回差异' }}
+          </button>
+        </div>
         <div v-if="result !== ''" class="diff-view" tabindex="0" aria-label="完整结果"><pre class="mono">{{ result }}</pre></div>
         <p v-else class="diff-notice">这是一个空文件。</p>
       </template>
@@ -224,6 +255,9 @@ function navigateBlock(event: KeyboardEvent) {
 .draft-parts button[aria-pressed="true"] + pre { border-color: var(--accent); }
 .empty-part { align-self: center; color: var(--ink-2); }
 .draft-actions { grid-column: 1 / -1; margin-top: 2px; }
-.result-title { padding: 6px 11px; border-block: 1px solid var(--line); font-weight: 600; }
+.result-title, .restore-action { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 9px; }
+.restore-action { margin-top: 7px; }
+.result-title { padding: 6px 11px; border-block: 1px solid var(--line); }
+.result-title strong { margin-right: auto; font-weight: 600; }
 .draft .diff-view { flex: auto; padding: 3px; }
 </style>

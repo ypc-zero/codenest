@@ -35,6 +35,24 @@ function render(overrides: Partial<GitConflictDetail> = {}) {
 }
 
 describe('冲突预览版本与说明', () => {
+  it.each(['UU', 'AA'] as const)('%s 仅显式开放的无草稿文本可检查还原，组合差异为空也可用', async code => {
+    /** 通过工作台属性模拟普通合并现场，独立渲染默认只读。 */
+    const props = { projectId: '临时项目', expected: '列表', writable: true }
+    /** 不能因标记消失即承诺存在备份，也不能直接确认。 */
+    const file = detail({ code, draft: null, stages: [stage(2, ''), stage(3, '乙')] })
+    const html = await renderToString(h(GitConflictPreview, { ...props, detail: file }))
+    expect(html).toContain('检查并还原写回前原件')
+    expect(html).not.toMatch(/确认还原原件|查看写回差异/)
+    for (const overrides of [
+      { writable: false }, { expected: '' }, { detail: detail({ code: 'DU' }) },
+      { detail: detail({ working: { kind: 'binary', content: '不可用' } }) },
+      { detail: detail({ stages: [stage(2, ''), stage(3, { kind: 'large', content: '超限' })] }) },
+      { detail: detail({ draft: { token: '原文版本', blocks: [{ line: 1, before: '', first: '', second: '乙', base: null }], tail: '' } }) },
+    ]) {
+      expect(await renderToString(h(GitConflictPreview, { ...props, detail: file, ...overrides }))).not.toContain('data-conflict-review')
+    }
+  })
+
   it('逐块试选只展示当前块，转义原文并区分空基底与缺失基底，保留阶段入口', async () => {
     /** 首块的上半段为空，第二块在导航前不渲染。 */
     const first = { line: 4, before: '未核对前缀', first: '', second: '<script>内容</script>', base: '' }
