@@ -447,7 +447,7 @@ pub(super) fn exact_entries<'a>(
 }
 
 /// 创建和重新打开时使用同一组路径约束，清单不能授权读取任意文件。
-fn validate_paths(paths: Vec<&str>) -> Result<(), String> {
+pub(super) fn validate_paths(paths: Vec<&str>) -> Result<(), String> {
     if paths.len() > MAX_PATHS || paths.iter().any(|s| s.len() > 4096) {
         return Err(TOO_LARGE.into());
     }
