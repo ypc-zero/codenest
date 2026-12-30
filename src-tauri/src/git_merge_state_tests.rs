@@ -140,6 +140,15 @@ fn linked_worktree_and_other_operations_are_distinct() {
         repository(&sub).unwrap().merge_state,
         Some(MergeState::Other)
     );
+    // 即使创建过程中断、没有清单，恢复目录也优先于已有的冲突及变基标记，且只影响本工作树。
+    let recovery = dir.join(RECOVERY_DIR);
+    fs::create_dir(&recovery).unwrap();
+    assert_eq!(
+        serde_json::to_value(repository(&sub).unwrap()).unwrap()["mergeState"],
+        json!({"phase": "recovery"})
+    );
+    assert!(repository(repo.path()).unwrap().merge_state.is_none());
+    fs::remove_dir(&recovery).unwrap();
     fs::remove_dir(dir.join("rebase-merge")).unwrap();
     fs::remove_file(dir.join("MERGE_HEAD")).unwrap();
     assert_eq!(
@@ -216,4 +225,39 @@ fn pending_merge_rejects_both_index_directions() {
         assert!(reason.contains("只读"), "{reason}");
         assert_eq!(contents(root), before);
     }
+}
+
+/// 模拟应用退出后重新读取，已有副本、未知内容和异常入口都不能被刷新改写或当作正常状态。
+#[test]
+fn recovery_survives_drop_and_abnormal_entries() {
+    let repo = diverged("sha1");
+    let root = repo.path();
+    let git_dir = root.join(".git");
+    let dir = git_dir.join(RECOVERY_DIR);
+    let head = sample(root, &["rev-parse", "HEAD"], 0);
+    let target = sample(root, &["rev-parse", "side"], 0);
+    let backup = crate::git::merge_backup::Backup::create(
+        root,
+        &git_dir,
+        &head,
+        &target,
+        &"c".repeat(40),
+        &["file".into()],
+    )
+    .unwrap();
+    drop(backup);
+    fs::write(root.join("file"), "new external edit").unwrap();
+    let before = contents(root);
+    assert_eq!(
+        repository(root).unwrap().merge_state,
+        Some(MergeState::Recovery)
+    );
+    assert_eq!(contents(root), before);
+    fs::rename(&dir, git_dir.join("saved")).unwrap();
+    fs::write(&dir, "private").unwrap();
+    fs::write(git_dir.join("MERGE_HEAD"), "broken").unwrap();
+    let wire = serde_json::to_value(repository(root).unwrap()).unwrap();
+    assert_eq!(wire["mergeState"], json!({"phase": "recovery"}));
+    assert!(!wire.to_string().contains("private"));
+    assert_eq!(fs::read(&dir).unwrap(), b"private");
 }

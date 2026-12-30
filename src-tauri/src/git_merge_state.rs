@@ -1,8 +1,8 @@
 //! 改动页只读识别普通双头合并。每次从本工作树重建提示，不推断发起者或可恢复性。
 
 use super::{
-    history::incoming::validate_commits, is_link, read_status, validate_oid, GitRepository,
-    Worktree,
+    history::incoming::validate_commits, is_link, merge_backup::RECOVERY_DIR, read_status,
+    validate_oid, GitRepository, Worktree,
 };
 use serde::Serialize;
 use std::{
@@ -15,6 +15,8 @@ use std::{
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum MergeState {
+    /// 本工作树有未清理的合并备份或无法确认其缺失。只提示人工核对，不表示可以自动恢复。
+    Recovery,
     /// 单一合并头已核实，索引仍含未合并路径。
     Conflicted,
     /// 合并头仍在，索引没有未合并路径。包括无冲突的 --no-commit 和结果与 HEAD 相同的情况。
@@ -113,13 +115,23 @@ fn classify(
     }))
 }
 
-/// 标记失效不妨碍浏览真实改动。状态解析失败仍沿用原错误路径，绝不按空索引推断冲突已解决。
+/// 仅明确缺失才放行。创建中断可以只留下空目录，文件、失效链接、权限错误也不能忽略。
+fn needs_recovery(dir: &Path) -> bool {
+    !matches!(metadata(&dir.join(RECOVERY_DIR)), Ok(None))
+}
+
+/// 优先保留读取前后任一次观察到的恢复现场。仍需读取真实改动，不能用空索引掩盖状态解析错误。
 pub(super) fn snapshot(tree: &Worktree, dir: &Path) -> Result<GitRepository, String> {
+    let recovery = needs_recovery(dir);
     let before = merge_head(dir);
     let mut repo = read_status(tree)?;
-    repo.merge_state = before
-        .and_then(|target| classify(tree, dir, &repo, target))
-        .unwrap_or(Some(MergeState::Unknown));
+    repo.merge_state = if recovery || needs_recovery(dir) {
+        Some(MergeState::Recovery)
+    } else {
+        before
+            .and_then(|target| classify(tree, dir, &repo, target))
+            .unwrap_or(Some(MergeState::Unknown))
+    };
     Ok(repo)
 }
 
