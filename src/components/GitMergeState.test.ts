@@ -61,6 +61,17 @@ describe('改动页的合并现场', () => {
     if (phase === 'other' || phase === 'unknown') expect(html).not.toContain('普通合并')
   })
 
+  it.each([true, false])('有待核对的合并备份时保全编辑并禁止普通写入，有差异 %s', async changed => {
+    /** 即便本次操作没有文件净变化，备份仍需用户核对。 */
+    const html = await render({ phase: 'recovery' }, changed ? changes : [])
+    expect(html).toContain('CodeNest 有待核对的合并备份 · 改动只读')
+    expect(html).toContain('先保全当前编辑')
+    expect(html).toContain('工作树管理目录')
+    expect(html).toContain('codenest-merge-recovery')
+    expect(html).toContain('不要直接重试合并或提交')
+    expect(html).not.toMatch(/class="stage-btn"|取消暂存|class="commit-bar"|工作区干净/)
+  })
+
   it('没有文件差异时仍提示待提交，避免误报工作区干净', async () => {
     /** 合并结果等于当前侧时，Git 可以没有任何路径记录。 */
     const html = await render({ phase: 'pendingCommit' }, [])

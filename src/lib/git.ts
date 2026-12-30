@@ -25,8 +25,8 @@ export interface GitChange {
 
 /** 工作树操作的只读分类，不包含合并说明、对象标识或任何写入授权。 */
 export interface GitMergeState {
-  /** conflicted 仍有未合并路径，pendingCommit 只说明索引已无冲突，other 为其他操作，unknown 表示证据不足。 */
-  phase: 'conflicted' | 'pendingCommit' | 'other' | 'unknown'
+  /** conflicted 仍有未合并路径，pendingCommit 仅指索引已无冲突，recovery 有待核对的合并备份，other 为其他操作，unknown 表示证据不足。 */
+  phase: 'conflicted' | 'pendingCommit' | 'recovery' | 'other' | 'unknown'
 }
 
 /** 仅在用户打开或刷新某个仓库时生成的状态。 */

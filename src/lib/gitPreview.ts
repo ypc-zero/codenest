@@ -43,6 +43,8 @@ export function previewDirectory(): GitDirectory | null {
 export function previewRepository(): GitRepository {
   if (previewDirectory()) throw new Error('当前目录没有可用的工作树。')
   if (setup === 'detached') return { ...repository, headState: 'detached', branch: commits[0].oid }
+  // 保留各层示例改动，便于确认备份待核对时仍能浏览文件，但不能暂存或提交。
+  if (setup === 'recovery') return { ...repository, mergeState: { phase: 'recovery' } }
   if (setup !== 'unborn' && setup !== 'empty') return repository
   return { ...repository, headState: 'unborn', changes: setup === 'empty' ? [] : repository.changes.slice(-1) }
 }

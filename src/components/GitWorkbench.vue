@@ -98,6 +98,7 @@ const mergeState = computed(() => repository.value?.mergeState)
 const operationTitles: Record<GitMergeState['phase'], string> = {
   /** 可从未解决组查看冲突详情。 */ conflicted: '普通合并中，仍有未解决的冲突',
   /** 包含无冲突但暂停的合并。 */ pendingCommit: '普通合并待提交，索引中已无冲突',
+  /** 备份属于当前工作树，不能据此推断合并是否已完成。 */ recovery: 'CodeNest 有待核对的合并备份',
   /** 不对变基、拣选等给出普通合并建议。 */ other: '检测到其他 Git 操作',
   /** 标记不完整、发生变化或仅有未合并记录。 */ unknown: '无法确认当前 Git 操作',
 }
@@ -390,11 +391,14 @@ onUnmounted(() => {
     </div>
     <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
     <div v-show="currentView === 'changes'" class="changes-view">
-      <div v-if="mergeState" class="merge-notice" role="status">
+      <div v-if="mergeState" class="merge-notice" :class="{ recovery: mergeState.phase === 'recovery' }"
+        :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
         <div>
           <strong>{{ operationTitles[mergeState.phase] }} · 改动只读</strong>
-          <p>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
+          <p v-if="mergeState.phase === 'recovery'">请先保全当前编辑和未跟踪文件，不要直接重试合并或提交。
+            备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
+          <p v-else>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
         </div>
       </div>
       <p v-if="writing === 'stage' || writing === 'unstage'" class="write-result" role="status">
