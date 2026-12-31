@@ -1,10 +1,18 @@
-//! Git 统一补丁的行映射。保留每行的 CR 与 LF，反向操作仅交换索引侧和目标侧。
-//! 选中删除行即删除该行，选中新增行即插入该行，替换需要同时选中两侧。
+//! Git 统一补丁的行映射。所有方向都使用原始预览坐标，替换需要同时选中两侧。
 
-use super::{GitLayer, Hunk, Preview, Range};
+use super::{Hunk, Preview, Range};
+
+/// 比较层决定补丁来自哪里，合成方向则决定基底位于补丁哪一侧。丢弃与取消暂存共用反向逻辑。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Direction {
+    /// 以旧侧为基底，删除选中的减号行，插入选中的加号行。
+    Forward,
+    /// 以新侧为基底，移除选中的加号行，恢复选中的减号行。
+    Reverse,
+}
 
 /// 不能确定原文坐标时必须停止，不能像普通补丁工具一样搜索相似行。
-const INVALID: &str = "无法核对统一补丁与索引原文，请刷新后重试。";
+const INVALID: &str = "无法核对统一补丁与文件原文，请刷新后重试。";
 /// Git 在无换行的行后补一个展示用 LF，并紧随这个独立标记。命令环境固定为 C。
 const NO_EOL: &str = "\\ No newline at end of file\n";
 
@@ -132,17 +140,17 @@ fn append(result: &mut Vec<u8>, line: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 以当前索引为唯一基底，逐行验证块中的原文。所有跳过的块间内容直接来自原索引，
-/// 不依赖此前选择造成的行号增减，也不会把尚未暂存的磁盘内容带入取消暂存结果。
+/// 逐行验证基底侧的原文。所有跳过的块间内容直接来自基底，不依赖此前选区造成的行号增减。
+/// 暂存及取消暂存始终传入真实索引；丢弃传入已核实的工作区在 Git 中对应的文本。
 pub(super) fn compose(
     preview: &Preview,
-    layer: GitLayer,
+    direction: Direction,
     ranges: &[Range],
     base: &str,
 ) -> Result<Vec<u8>, String> {
     let rows: Vec<_> = preview.diff.content.split_inclusive('\n').collect();
     let selected = selection(&preview.hunks, ranges, &rows)?;
-    let reverse = layer == GitLayer::Staged;
+    let reverse = direction == Direction::Reverse;
     let remove = if reverse { '+' } else { '-' };
     let mut original = base.split_inclusive('\n');
     let mut cursor = 0;
@@ -170,15 +178,15 @@ pub(super) fn compose(
                 line = line.strip_suffix('\n').ok_or(INVALID)?;
             }
             let context = row.starts_with(' ');
-            let from_index = context || row.starts_with(remove);
-            if from_index {
+            let from_base = context || row.starts_with(remove);
+            if from_base {
                 if original.next() != Some(line) {
                     return Err(INVALID.into());
                 }
                 cursor += 1;
             }
             // 保留上下文、未选中的原文和选中的目标行，其他行仅参与坐标核对。
-            if context || selected[i] != from_index {
+            if context || selected[i] != from_base {
                 append(&mut result, line)?;
             }
         }
@@ -187,7 +195,7 @@ pub(super) fn compose(
         append(&mut result, line)?;
     }
     if result == base.as_bytes() {
-        return Err("选中内容不会改变暂存区，请重新选择。".into());
+        return Err("选中内容不会产生变化，请重新选择。".into());
     }
     Ok(result)
 }
@@ -232,13 +240,13 @@ mod tests {
         };
         let tail = [Range { start: 3, end: 4 }];
         assert_eq!(
-            compose(&view, GitLayer::Unstaged, &tail, "a\nb\n").unwrap(),
+            compose(&view, Direction::Forward, &tail, "a\nb\n").unwrap(),
             b"a\n"
         );
         assert_eq!(
-            compose(&view, GitLayer::Staged, &tail, "head\na\n").unwrap(),
+            compose(&view, Direction::Reverse, &tail, "head\na\n").unwrap(),
             b"head\na\nb\n"
         );
-        assert!(compose(&view, GitLayer::Unstaged, &tail, "a\nwrong\n").is_err());
+        assert!(compose(&view, Direction::Forward, &tail, "a\nwrong\n").is_err());
     }
 }

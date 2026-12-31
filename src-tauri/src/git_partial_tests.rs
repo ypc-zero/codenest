@@ -1,8 +1,8 @@
-//! 临时仓库中的精细暂存回归。通过真实 Git 对象和磁盘原文分别核对两层内容。
+//! 临时仓库中的精细暂存和丢弃重建回归。通过真实 Git 对象和磁盘原文分别核对两层内容。
 
 use super::{
     local_write_tests::writable_fixture,
-    partial::{apply, preview, Range},
+    partial::{apply, discard_content, preview, Range},
     *,
 };
 use GitLayer::{Staged, Unstaged};
@@ -329,4 +329,207 @@ fn hunk_round_trip_preserves_both_layers_and_other_entries() {
         assert_eq!(fixture.git(&["show", ":a, 中文.txt"]), "keep\n");
         assert_eq!(fs::read(root.join(FILE)).unwrap(), disk.as_bytes());
     }
+}
+
+/// 使用与前端相同的未暂存预览取得行号和令牌，不能用测试构造的补丁替代实际 Git 差异。
+fn discard_preview(root: &Path) -> (Worktree, String, partial::Preview) {
+    let tree = Worktree::discover(root).unwrap();
+    let expected = repository(root).unwrap().write_token;
+    let view = preview(root, &expected, FILE, Unstaged).unwrap();
+    (tree, expected, view)
+}
+
+/// 索引、HEAD、工作区分别不同。只选一侧、乱序跨块和末行替换都使用原始补丁行号。
+#[test]
+fn discard_uses_the_new_side_without_touching_either_layer() {
+    let gap = "相同\n".repeat(12);
+    let index = format!("staged\n{gap}last");
+    let disk = format!("working\nextra\n{gap}new");
+    let fixture = sample("head\n", &index);
+    let root = &fixture.0;
+    fixture.git(&["add", "."]);
+    fs::write(root.join(FILE), &disk).unwrap();
+    fs::write(root.join("a, 中文.txt"), "other\n").unwrap();
+    let before = fs::read(root.join(".git/index")).unwrap();
+    let (tree, expected, view) = discard_preview(root);
+    assert_eq!(view.hunks.len(), 2);
+    let discard = |ranges: &[Range]| {
+        let (original, result) =
+            discard_content(&tree, &expected, FILE, &view.token, ranges).unwrap();
+        assert_eq!(original, disk.as_bytes());
+        String::from_utf8(result).unwrap()
+    };
+    let plus = row(&view, "+working");
+    let minus = row(&view, "-staged");
+    assert_eq!(discard(&[plus]), format!("extra\n{gap}new"));
+    assert_eq!(discard(&[minus]), format!("staged\n{disk}"));
+    let tail = &view.hunks[1];
+    let block = Range {
+        start: tail.start,
+        end: tail.end,
+    };
+    assert_eq!(discard(&[block]), format!("working\nextra\n{gap}last"));
+    assert_eq!(
+        discard(&[block, plus, minus]),
+        format!("staged\nextra\n{gap}last")
+    );
+    // 只插回没有换行的旧末行会粘到新末行，必须拒绝，不能擅自补 LF。
+    let err =
+        discard_content(&tree, &expected, FILE, &view.token, &[row(&view, "-last")]).unwrap_err();
+    assert!(err.contains("末尾换行"), "{err}");
+    let staged_view = preview(root, &expected, FILE, Staged).unwrap();
+    assert!(discard_content(&tree, &expected, FILE, &staged_view.token, &[plus]).is_err());
+    assert!(discard_content(&tree, &expected, "a, 中文.txt", &view.token, &[plus]).is_err());
+    assert!(discard_content(&tree, &expected, FILE, &view.token, &[plus, plus]).is_err());
+    unchanged(root, &before);
+    assert_eq!(staged(&fixture), index);
+    assert_eq!(fs::read(root.join(FILE)).unwrap(), disk.as_bytes());
+    assert_eq!(fs::read(root.join("a, 中文.txt")).unwrap(), b"other\n");
+}
+
+/// Windows 的自动换行可以让两种磁盘原文显示同一份 LF 补丁。既要保留未选字节，
+/// 也要用本次原件的换行插回旧行，不能按运行平台重新格式化或复用上次令牌。
+#[test]
+fn discard_round_trips_crlf_lf_and_rejects_ambiguous_normalization() {
+    let fixture = sample("one\nold\nend", "one\r\nnew\r\nextra\r\nend");
+    fixture.git(&["config", "core.autocrlf", "true"]);
+    let root = &fixture.0;
+    let before = fs::read(root.join(".git/index")).unwrap();
+    let (tree, expected, view) = discard_preview(root);
+    let ranges = [row(&view, "-old"), row(&view, "+new")];
+    let discard = |token: &str| discard_content(&tree, &expected, FILE, token, &ranges);
+    let (original, result) = discard(&view.token).unwrap();
+    assert_eq!(original, b"one\r\nnew\r\nextra\r\nend");
+    assert_eq!(result, b"one\r\nold\r\nextra\r\nend");
+    assert_eq!(fs::read(root.join(FILE)).unwrap(), original);
+
+    fs::write(root.join(FILE), "one\nnew\nextra\nend").unwrap();
+    let lf = preview(root, &expected, FILE, Unstaged).unwrap();
+    assert_eq!(view.diff.content, lf.diff.content);
+    assert!(discard(&view.token).unwrap_err().contains("已变化"));
+    let (original, result) = discard(&lf.token).unwrap();
+    assert_eq!(original, b"one\nnew\nextra\nend");
+    assert_eq!(result, b"one\nold\nextra\nend");
+
+    fs::write(root.join(FILE), "one\r\nnew\nextra\r\nend").unwrap();
+    let mixed = preview(root, &expected, FILE, Unstaged).unwrap();
+    assert!(discard(&mixed.token).unwrap_err().contains("换行"));
+    assert_eq!(
+        fs::read(root.join(FILE)).unwrap(),
+        b"one\r\nnew\nextra\r\nend"
+    );
+    unchanged(root, &before);
+}
+
+/// 未做 Git 换行转换的文本允许混合行尾，原样保留。清空文件则没有行尾证据，
+/// 此时恢复含换行的行应遵守 Git 的内建检出策略，不能给末行追加换行。
+#[test]
+fn discard_handles_literal_crlf_and_empty_worktree_files() {
+    let fixture = sample("a\r\nold\r\nb\nend", "a\r\nnew\r\nb\nend");
+    let root = &fixture.0;
+    let (tree, expected, view) = discard_preview(root);
+    let ranges = [row(&view, "-old\r"), row(&view, "+new\r")];
+    let (original, result) = discard_content(&tree, &expected, FILE, &view.token, &ranges).unwrap();
+    assert_eq!(original, b"a\r\nnew\r\nb\nend");
+    assert_eq!(result, b"a\r\nold\r\nb\nend");
+
+    let fixture = sample("first\nlast", "");
+    fixture.git(&["config", "core.autocrlf", "true"]);
+    let root = &fixture.0;
+    let (tree, expected, view) = discard_preview(root);
+    let ranges = [row(&view, "-last"), row(&view, "-first")];
+    let (original, result) = discard_content(&tree, &expected, FILE, &view.token, &ranges).unwrap();
+    assert!(original.is_empty());
+    assert_eq!(result, b"first\r\nlast");
+    assert!(fs::read(root.join(FILE)).unwrap().is_empty());
+}
+
+/// 不让工作区属性覆盖索引里的风险属性，也不能沿用过滤器列表已经过期的 Worktree。
+/// 探针命令仅登记在临时样本中，任何路径启动它都会留下可检查的标记。
+#[test]
+fn discard_rejects_ident_encodings_and_drivers_before_conversion() {
+    let fixture = sample("old\n$Id$\n", "new\n$Id$\n");
+    let root = &fixture.0;
+    let attrs = root.join(".gitattributes");
+    let (tree, expected, view) = discard_preview(root);
+    let ranges = [row(&view, "-old")];
+    let reject =
+        |tree: &Worktree| discard_content(tree, &expected, FILE, &view.token, &ranges).unwrap_err();
+    for rule in ["ident", "working-tree-encoding=UTF-8", "filter=probe"] {
+        fs::write(&attrs, format!("*.txt {rule}\n")).unwrap();
+        assert!(reject(&tree).contains("无法安全丢弃"), "{rule}");
+    }
+    for name in ["clean", "smudge", "process"] {
+        fixture.git(&[
+            "config",
+            &format!("filter.probe.{name}"),
+            "echo called > filter-called; cat",
+        ]);
+    }
+    assert!(reject(&tree).contains("过滤器配置已变化"));
+    let fresh = Worktree::discover(root).unwrap();
+    assert!(reject(&fresh).contains("无法安全丢弃"));
+    assert!(!root.join("filter-called").exists());
+
+    fs::write(&attrs, "*.txt ident\n").unwrap();
+    fixture.git(&["add", ".gitattributes"]);
+    fs::write(&attrs, "").unwrap();
+    let before = fs::read(root.join(".git/index")).unwrap();
+    let (tree, expected, view) = discard_preview(root);
+    let error = discard_content(&tree, &expected, FILE, &view.token, &ranges).unwrap_err();
+    assert!(error.contains("ident"), "{error}");
+    unchanged(root, &before);
+    assert_eq!(fs::read(root.join(FILE)).unwrap(), b"new\n$Id$\n");
+    assert!(!root.join("filter-called").exists());
+}
+
+/// 两份文件均有独立上限。大部分字节在补丁上下文之外，不能只检查差异大小。
+#[test]
+fn discard_bounds_original_and_rebuilt_bytes_separately() {
+    let head = "new\n1\n2\n3\n4\n";
+    let tail = "x".repeat(PREVIEW_LIMIT - head.len());
+    let disk = format!("{head}{tail}");
+    let fixture = sample(&disk.replacen("new", "old", 1), &disk);
+    let root = &fixture.0;
+    let before = fs::read(root.join(".git/index")).unwrap();
+    let (tree, expected, view) = discard_preview(root);
+    let plus = row(&view, "+new");
+    let minus = row(&view, "-old");
+    let discard = |ranges: &[Range]| discard_content(&tree, &expected, FILE, &view.token, ranges);
+    let (original, result) = discard(&[plus, minus]).unwrap();
+    assert_eq!(original.len(), PREVIEW_LIMIT);
+    assert_eq!(result, staged(&fixture).as_bytes());
+    assert!(discard(&[minus]).unwrap_err().contains("256 KiB"));
+
+    let larger = format!("+{disk}");
+    fs::write(root.join(FILE), &larger).unwrap();
+    let view = preview(root, &expected, FILE, Unstaged).unwrap();
+    let err =
+        discard_content(&tree, &expected, FILE, &view.token, &[row(&view, "++new")]).unwrap_err();
+    assert!(err.contains("256 KiB"), "{err}");
+    assert_eq!(fs::read(root.join(FILE)).unwrap(), larger.as_bytes());
+    unchanged(root, &before);
+}
+
+/// 仓库快照、改动类型与路径在预览后都可能变化。即便仍持有旧行号，也不能回退到整文件处理。
+#[test]
+fn discard_rejects_stale_index_and_non_modified_paths() {
+    let fixture = sample("index\n", "worktree\n");
+    let root = &fixture.0;
+    let (tree, expected, view) = discard_preview(root);
+    let ranges = [row(&view, "-index")];
+    let reject = |expected: &str, path: &str| {
+        discard_content(&tree, expected, path, &view.token, &ranges).unwrap_err()
+    };
+    fs::write(root.join("new"), "untracked\n").unwrap();
+    assert!(reject(&expected, "new").contains("已变化"));
+    assert!(reject(&expected, "../outside").contains("路径无效"));
+    fixture.git(&["add", "new"]);
+    assert!(reject(&expected, FILE).contains("暂存内容已变化"));
+    let current = repository(root).unwrap().write_token;
+    fs::remove_file(root.join(FILE)).unwrap();
+    let before = fs::read(root.join(".git/index")).unwrap();
+    assert!(reject(&current, FILE).contains("已删除"));
+    assert!(!root.join(FILE).exists());
+    unchanged(root, &before);
 }
