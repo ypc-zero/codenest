@@ -200,20 +200,12 @@ function browseResource(name: string) {
   void historyView.value?.browse(name)
 }
 
-/** 两个入口共用工作树写锁及读回，只有真实检出成功后才恢复历史到当前分支。 */
-async function checkout(request: BranchRequest) {
-  if (!props.active || updating.value || !request.expected || request.expected !== repository.value?.writeToken) return false
-  const ok = await switchBranch(request)
-  if (ok && repository.value?.branch === request.name) {
-    browsing.value = ''
-    if (historyVisited.value) void historyView.value?.browse('')
-  }
-  return ok
-}
-
-/** 资源树的确认只提交一次请求，工作台统一展示命令反馈。 */
+/** 与顶栏共用工作树写锁和读回。检出不改变独立的浏览范围，历史由引用版本触发同步。 */
 async function checkoutResource(request: BranchRequest) {
-  if (!await checkout(request)) throw new Error(feedback.value?.text || '仓库已变化，请刷新后重新确认。')
+  if (!props.active || updating.value || !request.expected || request.expected !== repository.value?.writeToken) {
+    throw new Error('仓库已变化，请刷新后重新确认。')
+  }
+  if (!await switchBranch(request)) throw new Error(feedback.value?.text || '仓库已变化，请刷新后重新确认。')
 }
 
 /** 历史页只改变可见范围，实际检出必须从明确确认的分支操作进入。 */
@@ -454,7 +446,7 @@ onUnmounted(() => {
         <button type="button" class="btn ghost xs" @click="emit('back')"><ArrowLeft class="ic ic-sm" />返回</button>
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
-          :active="active" :disabled="updating" :switch-branch="checkout" @refresh="refresh" />
+          :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
           :can-link="linkState.canOpen.value"
           :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')"
