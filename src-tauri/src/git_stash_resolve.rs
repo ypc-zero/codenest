@@ -420,7 +420,7 @@ pub fn apply(project: &Path, expected: &str, path: &str, token: &str) -> Result<
     let (tree, session) = locate(project, path)?;
     let evidence = {
         let mut pending = session.pending.lock().map_err(|_| STALE)?;
-        if !pending.as_ref().is_some_and(|(key, _)| key == token) {
+        if pending.as_ref().is_none_or(|(key, _)| key != token) {
             return Err(STALE.into());
         }
         pending.take().ok_or(STALE)?.1

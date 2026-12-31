@@ -43,10 +43,10 @@ function confirm(event: MouseEvent) {
       @open-auto-focus.prevent="focusSafe" @escape-key-down="$event.isComposing && $event.preventDefault()"
       @keydown.enter.capture="($event.repeat || $event.isComposing || $event.keyCode === 229) && $event.preventDefault()">
       <DialogHeader>
-        <DialogTitle><Archive class="ic ic-sm" /> {{ heading }}</DialogTitle>
+        <DialogTitle class="stash-title"><Archive class="ic ic-sm" /> {{ heading }}</DialogTitle>
         <DialogDescription v-if="entry" class="stash-heading">
           <bdi>{{ entry.subject }}</bdi>
-          <code>stash@{{ '{' + entry.index + '}' }} · {{ entry.oid }}</code>
+          <code>stash@{{ '{' + entry.index + '}' }} · {{ entry.oid }} · {{ entry.date }}</code>
         </DialogDescription>
         <DialogDescription v-else-if="target.kind === 'save'">选中的文件将从当前工作树移入本地搁置，同一文件的已暂存和未暂存改动一起保存。</DialogDescription>
         <DialogDescription v-else>仅暂存当前磁盘上的处理结果，不创建提交，不删除原搁置。</DialogDescription>
@@ -80,7 +80,7 @@ function confirm(event: MouseEvent) {
       <template v-else>
         <template v-if="target.kind === 'save'">
           <label for="stash-message">说明（可选）</label>
-          <input id="stash-message" ref="input" v-model="message" class="f-input" placeholder="例如 暂存导航改版进度" maxlength="160" :disabled="loading" />
+          <input id="stash-message" ref="input" v-model="message" class="f-input" placeholder="例如 导航改版进度" maxlength="160" :disabled="loading" />
           <div class="selection">
             <strong>已选 {{ paths.length }} / {{ choices.length }}</strong>
             <button class="btn ghost xs" type="button" :disabled="loading" @click="paths = choices.map(item => item.path)">全选（含未跟踪）</button>
@@ -131,11 +131,13 @@ function confirm(event: MouseEvent) {
 </template>
 
 <style scoped>
-.stash-dialog[data-slot="dialog-content"] { display: flex; flex-direction: column; width: min(540px, calc(100vw - 32px)); max-width: none; max-height: calc(100vh - 40px); gap: 12px; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
-.stash-dialog.wide[data-slot="dialog-content"] { width: min(940px, calc(100vw - 32px)); }
-.stash-heading, .review { display: grid; gap: 7px; user-select: text; }
-.stash-heading { max-height: 16vh; overflow: auto; }
-.stash-heading code, small { font-size: 11px; color: var(--ink-2); }
+/* DialogContent 由 Portal 挂在 body 下，尺寸与标题样式需限定到实际传送后的节点。 */
+:global(.stash-dialog[data-slot="dialog-content"]) { display: flex; flex-direction: column; width: min(540px, calc(100vw - 32px)); max-width: none; max-height: calc(100vh - 40px); gap: 12px; overflow: auto; font-size: 13px; overflow-wrap: anywhere; }
+:global(.stash-dialog.wide[data-slot="dialog-content"]) { width: min(940px, calc(100vw - 32px)); }
+:global(.stash-dialog .stash-title) { display: flex; gap: 7px; align-items: center; }
+:global(.stash-dialog .stash-heading), .review { display: grid; gap: 7px; user-select: text; }
+:global(.stash-dialog .stash-heading) { max-height: 16vh; overflow: auto; }
+:global(.stash-dialog .stash-heading code), small { font-size: 11px; color: var(--ink-2); }
 .selection, .paths label { display: flex; align-items: center; gap: 8px; }
 .selection strong, .paths bdi { flex: 1; }
 .paths, .files { overflow: auto; overscroll-behavior: contain; }
