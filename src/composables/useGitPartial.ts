@@ -35,6 +35,10 @@ export function useGitPartial(context: () => PartialContext | null) {
   /** 预览与选择分开存放，按钮切换时复用原始补丁和行映射。 */
   const diff = shallowRef<GitDiff>()
   const selection = shallowRef<PartialSelection>()
+  /** 全选只覆盖通过原生块边界核验的增删行。方向键移动和逐行选择都不必重算所有坐标。 */
+  const selectable = shallowRef<number[]>([])
+  /** 所有入口都只允许从可选行中增删，因此可按数量判断是否已覆盖整个文件。 */
+  const allSelected = computed(() => !!selection.value?.selected.size && selection.value.selected.size === selectable.value.length)
   /** 以对象身份识别本次确认，取消后再打开也不接受旧弹窗的事件。 */
   const review = shallowRef<PartialReview>()
   /** 通过缓存的计算属性固定上下文身份，任何依赖变化都触发同步撤销。 */
@@ -52,6 +56,7 @@ export function useGitPartial(context: () => PartialContext | null) {
     loading.value = false
     diff.value = undefined
     selection.value = undefined
+    selectable.value = []
     review.value = undefined
     error.value = ''
   }
@@ -82,6 +87,7 @@ export function useGitPartial(context: () => PartialContext | null) {
       })) throw new Error('预览块与文件差异不一致，请重新读取。')
       source = { ...target, token: preview.token }
       diff.value = preview.diff
+      selectable.value = headers.flatMap(header => controls.get(header)!.lines)
       selection.value = { rows, controls, selected: new Set(), focus: headers[0] }
     } catch (cause) {
       if (request === sequence) error.value = partialError(cause)
@@ -108,6 +114,22 @@ export function useGitPartial(context: () => PartialContext | null) {
       else selected.add(line)
     }
     selection.value = { ...state, selected, focus: index }
+  }
+
+  /** 全选和单选走完全相同的行范围转换，不允许绕过完整预览或夹带上下文。 */
+  function toggleAll() {
+    const state = selection.value
+    if (review.value || !state || source?.layer !== 'unstaged') return
+    selection.value = { ...state, selected: new Set(allSelected.value ? [] : selectable.value) }
+  }
+
+  /** 为丢弃核对固定原始令牌与范围，取消后保留选择，不借用或消费暂存确认。 */
+  function discardSelection() {
+    const view = current.value
+    if (!view || !source || review.value || !selection.value?.selected.size || source.layer !== 'unstaged'
+      || view.change.layer !== source.layer || view.change.status !== 'M' || view.change.originalPath
+      || source.expected !== view.repo.writeToken || source.path !== view.change.path) return
+    return { expected: source.expected, path: source.path, token: source.token, ranges: partialRanges(selection.value.selected) }
   }
 
   /** 确认框打开后固定选区。取消核对仅退回编辑，退出模式才丢弃所有选择。 */
@@ -137,5 +159,6 @@ export function useGitPartial(context: () => PartialContext | null) {
     reset()
   }
 
-  return { loading, error, unavailable, diff, selection, review, start, focus, toggle, inspect, consume, reset, dispose }
+  return { loading, error, unavailable, diff, selection, review, start, focus, toggle, toggleAll, allSelected,
+    discardSelection, inspect, consume, reset, dispose }
 }

@@ -122,15 +122,20 @@ export async function previewGitPartial(projectId: string, target: PartialTarget
   return invoke<PartialPreview>('git_partial_preview', parameters(projectId, target))
 }
 
-/** 确认只发一次专用命令，拒绝时绝不改用整文件暂存。 */
-export async function applyGitPartial(projectId: string, request: PartialRequest) {
-  const { token, ranges } = request
+/** 暂存与丢弃共用同一套非空选区检查，只允许行边界通过 IPC，不透传额外属性。 */
+export function checkedPartialRanges({ token, ranges }: Pick<PartialRequest, 'token' | 'ranges'>) {
   if (!token.trim() || !ranges.length || ranges.some(({ start, end }, i) =>
     !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end <= start
     || (i > 0 && start < ranges[i - 1].end))) throw new Error('选区或预览令牌无效，请重新预览。')
+  return ranges.map(({ start, end }) => ({ start, end }))
+}
+
+/** 确认只发一次专用命令，拒绝时绝不改用整文件暂存。 */
+export async function applyGitPartial(projectId: string, request: PartialRequest) {
+  const ranges = checkedPartialRanges(request)
   try {
     await invoke<void>('git_partial_apply', {
-      ...parameters(projectId, request), token, ranges: ranges.map(({ start, end }) => ({ start, end })),
+      ...parameters(projectId, request), token: request.token, ranges,
     })
   } catch (error) {
     throw partialError(error)
