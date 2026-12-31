@@ -71,6 +71,8 @@ pub(super) mod recovery_diff;
 pub(super) mod recovery_export;
 #[path = "git_recovery_rebuild.rs"]
 pub(super) mod recovery_rebuild;
+#[path = "git_tags.rs"]
+pub mod tags;
 #[path = "git_tracking.rs"]
 pub mod tracking;
 #[path = "git_transfer.rs"]
