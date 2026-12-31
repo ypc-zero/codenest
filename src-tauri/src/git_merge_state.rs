@@ -101,6 +101,7 @@ pub(super) fn no_operation(dir: &Path) -> bool {
             "MERGE_MSG",
             "MERGE_MODE",
             "MERGE_AUTOSTASH",
+            "SQUASH_MSG",
             "HEAD.lock",
             "MERGE_HEAD.lock",
             "MERGE_MSG.lock",

@@ -145,12 +145,21 @@ impl Session {
 
     /// 不比较工作区正文或冲突行的工作区模式，允许用户在外部编辑器中保存、删除文件。
     fn matches(&self, repo: &GitRepository) -> bool {
-        self.branch == repo.branch
+        matches!(
+            repo.merge_state,
+            None | Some(merge_state::MergeState::Unknown)
+        ) && self.branch == repo.branch
             && self.head_state == repo.head_state
             && repo.head_oid.as_ref() == Some(&self.head)
             && self.paths == conflicts(repo)
             && merge_state::no_operation(&self.dir)
             && index_stamp(&self.dir.join("index")).is_ok_and(|index| index == self.index)
+    }
+
+    /// 仅在明确没有外部索引锁时开放预检。确认阶段自行持有 index.lock，另行核对其身份。
+    fn unlocked(&self) -> bool {
+        matches!(std::fs::symlink_metadata(self.dir.join("index.lock")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound)
     }
 }
 
@@ -160,7 +169,7 @@ pub fn available(repo: &GitRepository) -> bool {
         .lock()
         .ok()
         .and_then(|map| map.get(&repo.root).cloned());
-    session.is_some_and(|s| s.matches(repo))
+    session.is_some_and(|s| s.unlocked() && s.matches(repo))
 }
 
 /// 确认同时绑定原始字节和 Git 的转换结果，CRLF 等转换不能掩盖外部再次编辑。
@@ -315,21 +324,21 @@ fn read_file(tree: &Worktree, path: &str) -> Result<Option<Vec<u8>>, String> {
 fn locate(project: &Path, path: &str) -> Result<(Worktree, Arc<Session>), String> {
     merge_backup::validate_paths(vec![path]).map_err(|_| UNSUPPORTED)?;
     let location = Location::discover(project)?;
-    let root = location.root;
+    let root = &location.root;
     let session = SESSIONS
         .lock()
         .map_err(|_| READ_ONLY)?
         .get(root.to_str().ok_or(READ_ONLY)?)
         .cloned()
         .ok_or(READ_ONLY)?;
-    if !session.paths.contains(path) || session.dir != location.git_dir {
+    if !session.paths.contains(path) {
         return Err(READ_ONLY.into());
     }
-    Location::discover(&root)?.verify_checkout(&root, &session.dir)?;
-    let filter_options = Worktree::filter_options(&root)?;
+    location.verify_checkout(root, &session.dir)?;
+    let filter_options = Worktree::filter_options(root)?;
     Ok((
         Worktree {
-            root,
+            root: location.root,
             filter_options,
         },
         session,
@@ -340,6 +349,9 @@ fn locate(project: &Path, path: &str) -> Result<(Worktree, Arc<Session>), String
 pub fn preview(project: &Path, expected: &str, path: &str) -> Result<Preview, String> {
     let (tree, session) = locate(project, path)?;
     let _guard = WriteGuard::worktree(&session.dir)?;
+    if !session.unlocked() {
+        return Err("Git 暂存区正被其他操作锁定，请稍后再预检。".into());
+    }
     let evidence = inspect(&tree, &session, expected, path)?;
     let token = uuid::Uuid::new_v4().to_string();
     let preview = Preview {
