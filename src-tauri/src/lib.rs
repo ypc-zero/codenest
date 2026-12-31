@@ -140,6 +140,38 @@ async fn git_set_staged(
     .await
 }
 
+/// 在项目实际工作树中读取可选差异，返回行坐标和绑定此次预览的令牌。
+#[tauri::command]
+async fn git_partial_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    path: String,
+    layer: git::GitLayer,
+) -> Result<git::partial::Preview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::partial::preview(&dir, &expected, &path, layer)
+    })
+    .await
+}
+
+/// 仅接收用户确认的行范围，内容由后端在索引锁内重新读取并校验。
+#[tauri::command]
+async fn git_partial_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    path: String,
+    layer: git::GitLayer,
+    token: String,
+    ranges: Vec<git::partial::Range>,
+) -> Result<(), String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::partial::apply(&dir, &expected, &path, layer, &token, &ranges)
+    })
+    .await
+}
+
 /// 普通本地提交只使用现有暂存内容。已创建提交的情况下，返回可选的索引恢复提示供界面显示。
 #[tauri::command]
 async fn git_commit_staged(
@@ -1493,6 +1525,8 @@ pub fn run() {
             git_file_diff,
             git_open_file,
             git_set_staged,
+            git_partial_preview,
+            git_partial_apply,
             git_commit_staged,
             git_tracking,
             git_advance_preview,
