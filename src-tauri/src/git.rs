@@ -84,6 +84,34 @@ mod upstream_setup;
 #[path = "git_write.rs"]
 pub mod write;
 
+/// 列表位置可能在外部搁置后移动。每次查询与操作必须同时携带列表版本和原始对象号。
+#[derive(Deserialize)]
+pub struct StashKey {
+    /// 与工作树写入令牌独立的完整列表版本。
+    pub token: String,
+    /// 用户看到的零基序号，不能单独用于寻址。
+    pub index: u32,
+    /// 本次选择的原始搁置提交。
+    pub oid: String,
+}
+
+/// 校验当前工作树和列表再按固定提交读取，不让前端传入任意修订表达式。
+fn stash_root(project: &Path, expected: &str, source: &StashKey) -> Result<std::path::PathBuf, String> {
+    let root = std::path::PathBuf::from(write::checked_snapshot(project, expected)?.root);
+    stash::verify(&root, &source.token, source.index, &source.oid)?;
+    Ok(root)
+}
+
+/// 查看完整搁置的分层清单，不允许通过序号读取已移动的记录。
+pub fn stash_files(project: &Path, expected: &str, source: &StashKey) -> Result<Vec<GitChange>, String> {
+    stash_view::files(&stash_root(project, expected, source)?, &source.oid)
+}
+
+/// 读取一项只读差异。路径、改动层和原名在生成补丁前再次按树核对。
+pub fn stash_diff(project: &Path, expected: &str, source: &StashKey, change: &GitChange) -> Result<GitDiff, String> {
+    stash_view::diff(&stash_root(project, expected, source)?, &source.oid, change)
+}
+
 /// 单次预览允许发送到桌面的最大字节数，超过后提示用户用编辑器查看。
 const PREVIEW_LIMIT: usize = 256 * 1024;
 /// 状态清单单独设置上限，正常的大仓库可返回数万个文件名。
@@ -139,6 +167,8 @@ pub struct GitRepository {
     /// 改动页的只读现场提示。普通仓库省略此字段，不参与写入令牌或操作授权。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub merge_state: Option<merge_state::MergeState>,
+    /// 仅本进程产生且索引仍匹配的搁置冲突可以走单文件处理入口。
+    pub stash_conflict: bool,
 }
 
 /// 按需查询的单文件预览。
@@ -456,7 +486,9 @@ impl Worktree {
 /// 读取当前工作树的 HEAD 和状态。启动首页或浏览其他项目时不调用此函数。
 pub fn repository(project_path: &Path) -> Result<GitRepository, String> {
     let (tree, dir) = Worktree::discover_with_dir(project_path)?;
-    merge_state::snapshot(&tree, &dir)
+    let mut repo = merge_state::snapshot(&tree, &dir)?;
+    repo.stash_conflict = stash_resolve::available(&repo);
+    Ok(repo)
 }
 
 /// 复用已定位的工作树与过滤器配置，暂存补丁复核只需一次额外的只读状态查询。
@@ -580,6 +612,7 @@ fn parse_status_with<'a>(
     };
     (head, oid).hash(&mut version);
     Ok(GitRepository {
+        stash_conflict: false,
         root: root.display().to_string(),
         branch,
         head_state,

@@ -493,6 +493,138 @@ async fn git_push_current(
     .await
 }
 
+/// 读取公共搁置栈和列表版本，不自动恢复记录。
+#[tauri::command]
+async fn git_stash_list(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::stash::StashList, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash::list(&dir, &expected)
+    })
+    .await
+}
+
+/// 按索引、工作区和未跟踪三层读取选中记录。
+#[tauri::command]
+async fn git_stash_files(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    source: git::StashKey,
+) -> Result<Vec<git::GitChange>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_files(&dir, &expected, &source)
+    })
+    .await
+}
+
+/// 只显示已存在于固定记录的对应层和路径。
+#[tauri::command]
+async fn git_stash_diff(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    source: git::StashKey,
+    change: git::GitChange,
+) -> Result<git::GitDiff, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_diff(&dir, &expected, &source, &change)
+    })
+    .await
+}
+
+/// 只读预检要保存的完整路径和文件内容。
+#[tauri::command]
+async fn git_stash_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    paths: Vec<String>,
+    message: String,
+) -> Result<git::stash_save::Preview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_save::preview(&dir, &expected, &paths, &message)
+    })
+    .await
+}
+
+/// 只在确认版本仍然匹配时保存所选改动。
+#[tauri::command]
+async fn git_stash_save(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    paths: Vec<String>,
+    message: String,
+    token: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_save::apply(&dir, &expected, &paths, &message, &token)
+    })
+    .await
+}
+
+/// 只恢复固定对象，是否还原暂存层和成功后删除由用户明确指定。
+#[tauri::command]
+async fn git_stash_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    source: git::StashKey,
+    drop_after: bool,
+    restore_index: bool,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash::apply(&dir, &expected, &source.token, source.index, &source.oid, drop_after, restore_index)
+    })
+    .await
+}
+
+/// 仅删除单条已确认搁置，不提供清空栈命令。
+#[tauri::command]
+async fn git_stash_drop(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    source: git::StashKey,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash::drop_entry(&dir, &expected, &source.token, source.index, &source.oid)
+    })
+    .await
+}
+
+/// 只读核对本进程恢复冲突的当前文件。
+#[tauri::command]
+async fn git_stash_resolve_preview(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    path: String,
+) -> Result<git::stash_resolve::Preview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_resolve::preview(&dir, &expected, &path)
+    })
+    .await
+}
+
+/// 单文件确认仅安装临时索引，不创建提交。
+#[tauri::command]
+async fn git_stash_resolve(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    path: String,
+    token: String,
+) -> Result<(), String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::stash_resolve::apply(&dir, &expected, &path, &token)
+    })
+    .await
+}
+
 /// 读取工作树所在仓库的本地标签，不从远端获取。
 #[tauri::command]
 async fn git_tags(
@@ -1377,6 +1509,15 @@ pub fn run() {
             git_fast_forward,
             git_push_preview,
             git_push_current,
+            git_stash_list,
+            git_stash_files,
+            git_stash_diff,
+            git_stash_preview,
+            git_stash_save,
+            git_stash_apply,
+            git_stash_drop,
+            git_stash_resolve_preview,
+            git_stash_resolve,
             git_tags,
             git_create_tag,
             git_delete_tag,
