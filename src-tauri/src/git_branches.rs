@@ -4,6 +4,9 @@
 mod management;
 pub use management::manage;
 
+#[path = "git_branches/worktree_add.rs"]
+pub mod worktree_add;
+
 #[path = "git_remote_branches.rs"]
 mod remote;
 pub use remote::{remote_list, switch_tracking, RemoteBranch};
