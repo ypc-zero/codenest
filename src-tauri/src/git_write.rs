@@ -209,6 +209,11 @@ impl<'a> IndexEdit<'a> {
         cmd
     }
 
+    /// 只读核对待安装索引的身份和内容，避免安装后将外部新索引误认成本次结果。
+    pub(super) fn draft(&self) -> &Path {
+        &self.draft
+    }
+
     /// 用户确认的目标已检出，真实分支的最终状态却无法复核。保留这份索引，不向新的分支安装。
     pub(super) fn preserve(&mut self) -> &Path {
         self.preserve_draft = true;
@@ -311,7 +316,11 @@ pub(super) fn execute(mut cmd: Command, input: Option<&str>) -> Result<String, S
 }
 
 /// 只保留目标文件以外的暂存条目。按原始新增/删除分开比较，重命名配对变化不会误判为额外修改。
-fn other_staged(edit: &IndexEdit, root: &Path, paths: &[&str]) -> Result<Vec<u8>, String> {
+pub(super) fn other_staged(
+    edit: &IndexEdit,
+    root: &Path,
+    paths: &[&str],
+) -> Result<Vec<u8>, String> {
     let cmd = edit.command(
         root,
         &[
@@ -349,7 +358,7 @@ fn other_staged(edit: &IndexEdit, root: &Path, paths: &[&str]) -> Result<Vec<u8>
 }
 
 /// 阻止文件变成目录后被 Git 递归暂存；跟踪的子模块指针仍交由 Git 按单个条目处理。
-fn check_add_path(edit: &IndexEdit, root: &Path, path: &str) -> Result<(), String> {
+pub(super) fn check_add_path(edit: &IndexEdit, root: &Path, path: &str) -> Result<(), String> {
     let mut current = root.to_owned();
     let mut parts = Path::new(path).components().peekable();
     while let Some(part) = parts.next() {

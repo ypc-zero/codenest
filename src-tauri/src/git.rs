@@ -29,6 +29,10 @@ mod clone_source;
 mod clone_stage;
 #[path = "git_config.rs"]
 mod config;
+
+#[path = "git_stash_resolve.rs"]
+pub mod stash_resolve;
+
 #[path = "git_conflict.rs"]
 pub mod conflict;
 #[path = "git_conflict_backup.rs"]

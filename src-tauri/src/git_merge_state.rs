@@ -92,6 +92,23 @@ fn other_operation(dir: &Path) -> Result<bool, ()> {
     Ok(false)
 }
 
+/// 搁置恢复不会写普通合并头。必须证明确实没有其他操作，不能凭 Unknown 推断来源。
+pub(super) fn no_operation(dir: &Path) -> bool {
+    matches!(other_operation(dir), Ok(false))
+        && !needs_recovery(dir)
+        && [
+            "MERGE_HEAD",
+            "MERGE_MSG",
+            "MERGE_MODE",
+            "MERGE_AUTOSTASH",
+            "HEAD.lock",
+            "MERGE_HEAD.lock",
+            "MERGE_MSG.lock",
+        ]
+        .iter()
+        .all(|name| matches!(metadata(&dir.join(name)), Ok(None)))
+}
+
 /// 只供冲突详情检查单一合并标记。提交存在性由调用方的历史查询另行验证。
 pub(super) fn conflict_head(dir: &Path) -> Option<String> {
     if other_operation(dir).ok()? {
