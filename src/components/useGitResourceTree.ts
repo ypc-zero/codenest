@@ -1,6 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useGitBranches } from '@/composables/useGitBranches'
 import type { GitRepository } from '@/lib/git'
+import { loadGitTags, type GitTag } from '@/lib/gitTags'
 import { loadGitRemoteBranches, resourcePreferences as preferences, saveResourcePreferences,
   type BranchRequest, type LocalBranch, type RemoteBranch } from '@/lib/gitBranches'
 
@@ -12,6 +13,9 @@ export interface ResourceProps {
   /** 工作台刷新或写入中。 */ busy: boolean
   /** 历史正在浏览的完整引用。 */ browsing: string
   /** 窄窗覆盖模式。 */ overlay: boolean
+  /** 沿用工作台的本机远端清单，不重复请求或向侧栏传递真实地址。 */ remotes?: readonly string[]
+  /** 上游状态正在重新读取，旧清单不可用于发起操作。 */ remoteLoading?: boolean
+  /** 上游查询失败时不能显示为无远端。 */ remoteFailure?: string
   /** 已确认操作的统一入口。 */ switchBranch: (request: BranchRequest) => Promise<void>
 }
 
@@ -246,6 +250,31 @@ export function useGitResourceTree(props: ResourceProps) {
     })
   })
 
-  return { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate, create,
+  /** 标签只按需读取，搜索时临时展开。输入关键词不应让同一个仓库反复发起查询。 */
+  const tagsOpen = computed(() => expanded('tags', false))
+  const configsOpen = computed(() => expanded('configs', false))
+  const tags = shallowRef<GitTag[]>()
+  const tagError = ref('')
+  const retryTags = ref(0)
+  watch([tagsOpen, () => props.projectId, () => props.repo, () => props.repo.writeToken,
+    () => props.busy, () => props.revision, retryTags], async (_, __, onCleanup) => {
+    tags.value = undefined
+    tagError.value = ''
+    if (props.busy || !tagsOpen.value) return
+    let stale = false
+    onCleanup(() => { stale = true })
+    try {
+      const result = await loadGitTags(props.projectId, props.repo.writeToken)
+      if (!stale) tags.value = result
+    } catch {
+      if (!stale) tagError.value = '读取标签失败，请刷新后重试。'
+    }
+  }, { immediate: true })
+  /** 保留原始标签对象，过滤只影响可见性，不参与构造删除目标。 */
+  const tagRows = computed(() => tags.value?.filter(item => item.name.toLowerCase().includes(keyword.value)))
+  const configRows = computed(() => (props.remotes ?? []).filter(name => name.toLowerCase().includes(keyword.value)))
+
+  return { tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
+    local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate, create,
     reading, remoteError, readRemote, refresh, failure }
 }

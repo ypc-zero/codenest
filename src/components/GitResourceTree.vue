@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
-import { Check, ChevronDown, ChevronRight, Ellipsis, Plus, Search, Star, X } from '@lucide/vue'
+import { Check, ChevronDown, ChevronRight, CloudDownload, Ellipsis, Pencil, Plus, Search, Star, Tag, Trash2, X } from '@lucide/vue'
+import type { TagTarget } from '@/lib/gitTags'
 import { previewGit } from '@/lib/git'
 import { branchNameError } from '@/composables/useGitBranches'
 import type { ManageBranchRequest } from '@/lib/gitBranches'
@@ -14,9 +15,14 @@ const emit = defineEmits<{
   compare: [reference: string, oid: string]
   /** 只发送本次确认时冻结的本地目标。 */
   manage: [request: ManageBranchRequest]
+  /** 只发起确认或预览，实际写入与联网入口由当前工作台统一控制。 */
+  tag: [target: TagTarget]
+  configure: [remote?: string]
+  fetch: [remote: string]
 }>()
 /** 本地确认与顶栏共用状态机，输入框只编辑本次确认。 */
 const { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate,
+  tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
   create, reading, remoteError, readRemote, refresh, failure } = useGitResourceTree(props)
 const { choice, newName, invalidName, canConfirm, blockedReason, summary, headLabel, isCurrent, loading, error } = local
 /** 菜单与确认页覆盖列表，返回时保留原滚动位置。 */
@@ -99,7 +105,7 @@ function keyboard(event: KeyboardEvent) {
   // 仍在侧栏内部冒泡，由覆盖面板处理并归还焦点到外层触发器。
   if (handleResourceKey(event, panel.value, focusSearch)) return
   if (panel.value || !['ArrowDown', 'ArrowUp'].includes(event.key)) return
-  const buttons = Array.from(list.value?.querySelectorAll<HTMLButtonElement>('button[data-row]') ?? [])
+  const buttons = Array.from(list.value?.querySelectorAll<HTMLButtonElement>('button[data-row]:enabled') ?? [])
   const current = buttons.indexOf(event.target as HTMLButtonElement)
   const down = event.key === 'ArrowDown'
   const index = current < 0 ? (down ? 0 : buttons.length - 1) : current + (down ? 1 : -1)
@@ -122,7 +128,7 @@ onBeforeUnmount(clearPending)
     <div v-show="!panel" class="explorer">
       <label class="search-box">
         <Search class="ic ic-xs" />
-        <input ref="input" v-model="search" placeholder="搜索分支" aria-label="搜索分支" spellcheck="false" />
+        <input ref="input" v-model="search" placeholder="搜索分支、标签或远端" aria-label="搜索分支" aria-description="同时搜索标签与远端" spellcheck="false" />
         <button v-if="search" type="button" aria-label="清空搜索" @click="search = ''; focusSearch()"><X class="ic ic-xs" /></button>
       </label>
       <button v-if="browsing" class="btn xs ghost" type="button" @click="browse('')">回到当前分支</button>
@@ -167,6 +173,59 @@ onBeforeUnmount(clearPending)
                   <Ellipsis v-else class="ic ic-xs" />
                 </button>
               </template>
+            </div>
+          </template>
+        </div>
+        <div role="group" aria-label="标签">
+          <div class="heading">
+            <button type="button" data-row :aria-expanded="tagsOpen" :aria-disabled="!!keyword" @click="!keyword && toggle('tags', tagsOpen)">
+              <component :is="tagsOpen ? ChevronDown : ChevronRight" class="ic ic-xs" />标签 <small>{{ tagRows?.length }}</small>
+            </button>
+            <button type="button" aria-label="新建本地标签" title="从当前提交创建轻量标签"
+              :disabled="busy || previewGit || !!repo.mergeState || repo.headState === 'unborn'" @click="emit('tag', { action: 'create' })">
+              <Plus class="ic ic-sm" />
+            </button>
+          </div>
+          <template v-if="tagsOpen">
+            <p v-if="tagError" role="alert">{{ tagError }} <button class="btn xs" @click="retryTags++">重试</button></p>
+            <p v-else-if="!tagRows">正在读取…</p>
+            <p v-else-if="!tagRows.length">{{ keyword ? '没有匹配的标签' : '暂无本地标签' }}</p>
+            <div v-for="item in tagRows" :key="item.name" class="entry extra" :class="{ active: browsing === 'refs/tags/' + item.name }">
+              <button type="button" data-row :aria-label="'refs/tags/' + item.name" :disabled="!item.commit || busy"
+                :aria-pressed="browsing === 'refs/tags/' + item.name" :title="item.name + '\n' + (item.commit ?? item.oid)"
+                @click="browse('refs/tags/' + item.name)">
+                <Tag class="ic ic-xs" /><bdi class="mono">{{ item.name }}</bdi>
+                <small v-if="!item.commit">非提交</small><small v-else-if="item.annotated">附注</small>
+              </button>
+              <button type="button" :aria-label="'删除本地标签 ' + item.name" title="删除本地标签…"
+                :disabled="busy || previewGit || !!repo.mergeState" @click="emit('tag', { action: 'delete', tag: item })">
+                <Trash2 class="ic ic-xs" />
+              </button>
+            </div>
+          </template>
+        </div>
+        <div role="group" aria-label="远端管理">
+          <div class="heading">
+            <button type="button" data-row :aria-expanded="configsOpen" :aria-disabled="!!keyword" @click="!keyword && toggle('configs', configsOpen)">
+              <component :is="configsOpen ? ChevronDown : ChevronRight" class="ic ic-xs" />远端管理
+              <small v-if="!remoteLoading && !remoteFailure">{{ configRows.length }}</small>
+            </button>
+            <button type="button" aria-label="添加远端" title="添加远端…" :disabled="busy || remoteLoading || !!remoteFailure" @click="emit('configure')">
+              <Plus class="ic ic-sm" />
+            </button>
+          </div>
+          <template v-if="configsOpen">
+            <p v-if="remoteLoading || busy">正在读取…</p>
+            <p v-else-if="remoteFailure" role="alert">读取远端失败，请刷新仓库。</p>
+            <p v-else-if="!configRows.length">{{ keyword ? '没有匹配的远端' : '尚未添加远端' }}</p>
+            <div v-for="name in configRows" v-else :key="name" class="entry extra">
+              <button type="button" data-row :aria-label="'编辑远端 ' + name" :title="name + ' · 编辑地址…'"
+                :disabled="previewGit" @click="emit('configure', name)">
+                <bdi class="mono">{{ name }}</bdi><Pencil class="ic ic-xs" />
+              </button>
+              <button type="button" :aria-label="'获取远端 ' + name" title="预览获取范围…" @click="emit('fetch', name)">
+                <CloudDownload class="ic ic-xs" />
+              </button>
             </div>
           </template>
         </div>
@@ -253,6 +312,8 @@ onBeforeUnmount(clearPending)
 .heading, .entry, [data-row] { display: flex; align-items: center; min-width: 0; }
 .heading { margin-top: 4px; border-top: 1px solid var(--line); font-weight: 600; }
 .entry, .heading button { border-radius: var(--r-ctl); }
+.extra { padding-left: 12px; }
+.extra button:disabled { opacity: .65; cursor: default; }
 .heading button, .entry button { padding: 5px; min-height: 27px; }
 [data-row] { flex: 1; gap: 5px; text-align: left; }
 [data-row] bdi { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { changeGitTag, tagProblem } from '@/lib/gitTags'
 import { manageGitBranch, resourcePreferences, saveResourcePreferences } from '@/lib/gitBranches'
 import { switchGitBranch, type BranchRequest, type RemoteBranch } from '@/lib/gitBranches'
 import { fullRef, handleResourceKey, resourceClicks, useGitResourceTree, type ResourceProps } from './useGitResourceTree'
@@ -67,6 +68,41 @@ async function setup() {
 }
 
 describe('Git 资源树', () => {
+  it('按需加载标签，搜索不重复读取，外部刷新后丢弃迟到的标签', async () => {
+    const { tree, props } = await setup()
+    props.remotes = ['backup', 'origin']
+    expect(invoke).not.toHaveBeenCalledWith('git_tags', expect.anything())
+    let finish!: (rows: unknown[]) => void
+    const slow = new Promise<unknown[]>(resolve => { finish = resolve })
+    const tag = { name: 'backup/中文', commit: current.oid, oid: target.oid, annotated: true }
+    vi.mocked(invoke).mockImplementation(async command =>
+      command === 'git_tags' ? (props.revision === 1 ? slow : [tag]) : command === 'git_local_branches' ? locals : [])
+    tree.search.value = 'back'
+    await settle()
+    props.revision++
+    await settle()
+    finish([])
+    tree.search.value = 'backup'
+    await settle()
+    expect(tree.tagRows.value).toEqual([tag])
+    expect(tree.configRows.value).toEqual(['backup'])
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'git_tags')).toHaveLength(2)
+    tree.search.value = ''
+    await settle()
+    expect(tree.tagsOpen.value).toBe(false)
+  })
+
+  it('删除附注标签必须传原始对象，拒绝不完整的创建和未知操作', async () => {
+    const request = { name: '版本/一', expected: 'v', oid: target.oid, action: 'delete' as const }
+    await changeGitTag('P', request)
+    expect(invoke).toHaveBeenCalledWith('git_delete_tag', { projectId: 'P', name: request.name, expected: 'v', oid: target.oid })
+    await expect(changeGitTag('P', { ...request, action: 'create', oid: 'abc' })).rejects.toThrow()
+    await expect(changeGitTag('P', { ...request, action: undefined as never })).rejects.toThrow()
+    expect(invoke).toHaveBeenCalledTimes(1)
+    for (const invalid of ['..', '.x', 'v /a', 'v//x', 'v.lock', '-f', 'x[', 'x\\y']) expect(tagProblem(invalid)).toBeTruthy()
+    expect(tagProblem('发布/v1.0')).toBe('')
+  })
+
   it('仅收藏远端且折叠时，重开仍有展开入口，点击前不读取远端', async () => {
     const first = await setup()
     first.tree.toggle('refs/remotes/origin/dev')

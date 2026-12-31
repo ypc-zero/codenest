@@ -493,6 +493,80 @@ async fn git_push_current(
     .await
 }
 
+/// 读取工作树所在仓库的本地标签，不从远端获取。
+#[tauri::command]
+async fn git_tags(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<Vec<git::tags::Tag>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::tags::list(&dir, &expected)
+    })
+    .await
+}
+
+/// 在明确选中的现有提交创建本地轻量标签，不覆盖同名引用。
+#[tauri::command]
+async fn git_create_tag(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    oid: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::tags::create(&dir, &expected, &name, &oid)
+    })
+    .await
+}
+
+/// 删除前匹配未解引用的标签对象，避免误删被替换的附注标签。
+#[tauri::command]
+async fn git_delete_tag(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    oid: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::tags::delete(&dir, &expected, &name, &oid)
+    })
+    .await
+}
+
+/// 只读核对单个远端，原地址不会传给页面。
+#[tauri::command]
+async fn git_preview_edit_remote(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    address: String,
+) -> Result<git::add_remote::EditPreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::add_remote::preview_edit(&dir, &expected, &remote, &address)
+    })
+    .await
+}
+
+/// 凭本轮预检令牌只更新地址，不连接远端或改动上游。
+#[tauri::command]
+async fn git_edit_remote(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    remote: String,
+    address: String,
+    token: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::add_remote::apply_edit(&dir, &expected, &remote, &address, &token)
+    })
+    .await
+}
+
 /// 预览新增的远端名、连接摘要和获取范围。只执行离线检查，不创建配置或跟踪引用。
 #[tauri::command]
 async fn git_add_remote_preview(
@@ -1303,6 +1377,11 @@ pub fn run() {
             git_fast_forward,
             git_push_preview,
             git_push_current,
+            git_tags,
+            git_create_tag,
+            git_delete_tag,
+            git_preview_edit_remote,
+            git_edit_remote,
             git_add_remote_preview,
             git_add_remote,
             git_upstream_choices,

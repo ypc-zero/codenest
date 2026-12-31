@@ -4,6 +4,7 @@ import {
   type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
 } from '@/lib/git'
 import { switchGitBranch, manageGitBranch, type ManageBranchRequest, type BranchRequest } from '@/lib/gitBranches'
+import { changeGitTag, type TagRequest } from '@/lib/gitTags'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { applyGitMerge, startGitMerge, type MergeRequest } from '@/lib/gitMerge'
@@ -34,7 +35,7 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'tag' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
 const previewLabels = { advance: '快进', merge: '合并', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
@@ -308,7 +309,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        completedWithWarning = updatesTracking || kind === 'merge'
+        completedWithWarning = updatesTracking || kind === 'merge' || kind === 'tag'
         // 首次发布的原生警告已说明成功，原样呈现即可，避免让用户误以为发生了第二次推送。
         result = kind === 'merge' ? result + warning + ' ' + verifyMerge
           : kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
@@ -326,7 +327,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     const outcome: WriteFeedback = completedWithWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
     if (version !== contextVersion && (attention || kind === 'merge' || kind === 'conflict')) unreadWriteFeedback.set(key, outcome)
     /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
-    const trackingOnly = kind === 'fetch' || updatesTracking
+    const trackingOnly = kind === 'fetch' || kind === 'tag' || updatesTracking
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly
       || kind === 'advance' || kind === 'merge' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
@@ -548,11 +549,20 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       '已将“' + repository.value?.branch + '”关联到“' + request.remote + '/' + request.remoteBranch + '”，未同步提交。')
   }
 
-  /** 地址仅交给新增命令，不能出现在工作台反馈、草稿、项目列表或后续自动获取中。 */
+  /** 地址仅交给远端命令，不能出现在工作台反馈、草稿、项目列表或后续自动获取中。 */
   async function addRemote(request: AddRemoteRequest) {
     if (!request.remote?.trim() || !request.address?.trim()) throw new Error('请填写远端名称和仓库地址。')
     await applyPreview('addRemote', request, id => addGitRemote(id, request),
-      '已添加远端“' + request.remote + '”。需要更新跟踪分支时，请单独获取。')
+      (request.edit ? '已更新远端地址“' : '已添加远端“') + request.remote + '”。需要更新跟踪分支时，请单独获取。')
+  }
+
+  /** 复用统一仓库写入与读回，保留当前文件、索引及未提交草稿。 */
+  async function changeTag(request: TagRequest) {
+    const repo = repository.value
+    if ((isVisible && !isVisible()) || !repo || repo.mergeState || request.expected !== repo.writeToken) return false
+    const id = projectId
+    const label = request.action === 'create' ? '已创建本地标签' : '已删除本地标签'
+    return write('tag', () => changeGitTag(id, request), label + '“' + request.name + '”。')
   }
 
   /** 分支操作沿用列表读取时的令牌和用户确认的目标，不能用刷新后的状态替换这两项。 */
@@ -661,6 +671,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-    addRemote, switchBranch, manageBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
+    addRemote, switchBranch, manageBranch, changeTag, select, toggleStaged, commit, dispose, finishMerge, aborting,
   }
 }

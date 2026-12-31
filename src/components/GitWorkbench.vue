@@ -24,6 +24,8 @@ import GitBranchMenu from './GitBranchMenu.vue'
 import GitRemoteMenu from './GitRemoteMenu.vue'
 import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
 import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
+import GitTagDialog from './GitTagDialog.vue'
+import type { TagRequest, TagTarget } from '@/lib/gitTags'
 import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import { useGitAdvance } from '@/composables/useGitAdvance'
@@ -62,7 +64,7 @@ const {
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-  addRemote, switchBranch, manageBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
+  addRemote, switchBranch, manageBranch, changeTag, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 watch(() => [props.active, props.project.id, repository.value?.root], () => { enterMerge.value = false })
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
@@ -107,7 +109,7 @@ const linkState = useGitLinkUpstream({
 const addRemoteState = useGitAddRemote({
   projectId: () => props.project.id, active: () => props.active, repository, revision, updating,
   remotes: computed(() => remoteState.tracking.value?.remotes ?? []), readingRemotes: remoteState.loading, addRemote,
-  restoreFocus: () => remoteMenu.value?.focusTrigger(),
+  restoreFocus: restoreCompareFocus,
 })
 const identityState = useGitIdentity({
   project: () => props.project, active: () => props.active, repository, updating,
@@ -224,6 +226,56 @@ function restoreCompareFocus() {
   if (tree.value) tree.value.focusSearch()
   else document.querySelector<HTMLButtonElement>('[aria-controls="git-resource-host"]')?.focus()
 }
+
+/** 侧栏入口只选定远端并展示预检。配置保存与联网仍分别由两个原有确认流程执行。 */
+function configureRemote(name?: string) {
+  if (!props.active || updating.value || remoteState.loading.value) return
+  if (resourceDock.overlay) resourceDock.close()
+  fromResources = true
+  addRemoteState.open(name)
+}
+
+/** 选中已知远端后交给顶栏刷新本机状态，失效时不可自动切换目标。 */
+function previewFetch(name: string) {
+  if (!props.active || updating.value || !remoteState.tracking.value?.remotes.includes(name)) return
+  if (resourceDock.overlay) resourceDock.close()
+  remoteState.open(name)
+}
+
+/** 标签确认仅属于打开时的项目和快照，外部刷新、切仓与并发写入都会撤销它。 */
+const tagTarget = ref<TagTarget>()
+let tagTrigger: HTMLElement | null = null
+function openTag(target: TagTarget) {
+  if (!props.active || !repository.value || writeDisabled.value || tagTarget.value) return
+  tagTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (resourceDock.overlay) resourceDock.close()
+  tagTarget.value = target
+}
+
+/** 关闭后焦点回到可用入口。窄窗已卸载资源树时使用外层触发器。 */
+function closeTag() {
+  tagTarget.value = undefined
+  const trigger = tagTrigger
+  tagTrigger = null
+  void nextTick(() => {
+    if (!props.active || tagTarget.value) return
+    if (trigger?.isConnected && trigger.offsetHeight) trigger.focus()
+    else document.querySelector<HTMLButtonElement>('[aria-controls="git-resource-host"]')?.focus()
+  })
+}
+
+/** 确认在调用前同步消费，避免重复点击覆盖前一次处理结果。 */
+function applyTag(request: TagRequest) {
+  if (!tagTarget.value || !props.active || writeDisabled.value || tagTarget.value.action !== request.action) return
+  closeTag()
+  void changeTag(request)
+}
+
+watch([revision, repository, updating, () => props.active, () => props.project.id], () => {
+  tagTarget.value = undefined
+  tagTrigger = null
+  if (!props.active) fromResources = false
+}, { flush: 'sync' })
 
 /** 历史页只改变可见范围，实际检出必须从明确确认的分支操作进入。 */
 function showHistory() {
@@ -457,7 +509,8 @@ onUnmounted(() => {
       <GitResourceTree ref="tree" :key="repository.root" :repo="repository" :project-id="project.id"
         :revision="revision" :busy="updating" :browsing="browsing" :overlay="resourceDock.overlay"
         :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()"
-        @compare="compareBranch" @manage="manageBranch" />
+        :remotes="remoteState.tracking.value?.remotes" :remote-loading="remoteState.loading.value" :remote-failure="remoteState.error.value"
+        @compare="compareBranch" @manage="manageBranch" @tag="openTag" @configure="configureRemote" @fetch="previewFetch" />
     </Teleport>
     <header class="git-bar">
       <div class="git-bar-l">
@@ -501,7 +554,8 @@ onUnmounted(() => {
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>
-    <p v-else-if="writing === 'addRemote' && !feedback" class="write-result" role="status">正在添加远端…</p>
+    <p v-else-if="writing === 'addRemote' && !feedback" class="write-result" role="status">正在保存远端配置…</p>
+    <p v-else-if="writing === 'tag' && !feedback" class="write-result" role="status">正在更新本地标签…</p>
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
@@ -629,6 +683,7 @@ onUnmounted(() => {
       </form>
     </div>
     <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id"
+      :allow-tag="!!repository && !writeDisabled" @tag="openTag({ action: 'create', commit: $event })"
       :initial-resource="browsing" @scope="browsing = $event === 'current' ? '' : $event" />
     <GitIdentityDialog :state="identityState" />
     <GitConflictWriteDialog v-if="conflictActive && conflictReview" :review="conflictReview"
@@ -641,6 +696,8 @@ onUnmounted(() => {
       @restore-focus="active && !recovery.opened.value && previewTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
+    <GitTagDialog v-if="tagTarget && repository" :project-id="project.id" :expected="repository.writeToken"
+      :target="tagTarget" @close="closeTag" @apply="applyTag" />
     <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="restoreCompareFocus" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
