@@ -1,8 +1,8 @@
 import { computed, getCurrentScope, onScopeDispose, reactive, ref, shallowRef, watch, type Ref } from 'vue'
 import { previewGit, type GitRepository } from '@/lib/git'
 import {
-  addRemoteProblem, canAddGitRemote, exampleAddress, previewGitAddRemote, remoteAddressProblem, remoteNameProblem,
-  type AddRemoteRequest, type AddRemoteSummary,
+  addRemoteProblem, canAddGitRemote, exampleAddress, previewGitAddRemote, previewGitEditRemote, remoteAddressProblem, remoteNameProblem,
+  type AddRemoteRequest, type AddRemoteSummary, type EditRemoteSummary,
 } from '@/lib/gitAddRemote'
 
 /** 工作台持有仓库数据和写入互斥，弹窗只在本次会话里管理输入、预览与用户确认。 */
@@ -12,7 +12,7 @@ interface AddRemoteContext {
   /** 当前工作树快照，分离 HEAD 和没有首次提交的工作树也可以新增配置。 */ repository: Readonly<Ref<GitRepository | null>>
   /** 工作台手动刷新、切回窗口或读回引用时变化的版本号。 */ revision: Readonly<Ref<number>>
   /** 本标签或其他标签正在写入或重新查询时禁止发起新操作。 */ updating: Readonly<Ref<boolean>>
-  /** 已配置的远端名，仅用来提示重名和选择默认名称，不含连接地址。 */ remotes: Readonly<Ref<readonly string[]>>
+  /** 已配置的远端名，仅用来核对编辑目标、提示重名和选择默认名称，不含连接地址。 */ remotes: Readonly<Ref<readonly string[]>>
   /** 仓库读回后远端清单可能仍未返回。允许编辑，清单就绪前不能发起下一次预检。 */ readingRemotes: Readonly<Ref<boolean>>
   /** 经用户确认后交给原工作台串行写入并读回，不由弹窗发起获取。 */ addRemote: (request: AddRemoteRequest) => Promise<void>
   /** 退出动画完成后将键盘焦点交还给仍可见的「远端与上游」入口。 */ restoreFocus: () => void
@@ -35,13 +35,17 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   const opened = ref(false)
   /** 独立步骤保证表单提交只能预览，写入必须另行确认。 */
   const phase = ref<AddRemotePhase>('edit')
+  /** 只有打开时可指定要修改的名称。不能依赖可变的输入框来选择操作或切换目标。 */
+  const editTarget = ref<string>()
+  /** 编辑目标不对外暴露写权限，未指定时保留原有新增流程。 */
+  const editing = computed(() => editTarget.value !== undefined)
   /** 输入值是地址在弹窗中的唯一来源，确认时直接转交工作台并立即清空。 */
   const input = reactive({
-    /** 用户计划新增的名称，已有 origin 时留空等待填写。 */ remote: '',
+    /** 编辑时固定为选中的名称。新增时若已有 origin 则留空等待填写。 */ remote: '',
     /** 未经修剪或重写的地址，只在编辑页绑定到输入框。 */ address: '',
   })
   /** 界面只拿到经过核对的脱敏摘要，不能修改任何实际写入参数。 */
-  const preview = shallowRef<Readonly<AddRemoteSummary> | null>(null)
+  const preview = shallowRef<Readonly<AddRemoteSummary | EditRemoteSummary> | null>(null)
   /** 只保存固定中文指导，不保存异常对象、地址或原生输出。 */
   const problem = ref('')
   /** 演示页和普通浏览器都不能编辑真实地址，只有演示页提供固定示例。 */
@@ -50,8 +54,8 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   const originTaken = computed(() => ctx.remotes.value.some(name => name.toLowerCase() === 'origin'))
   /** 写入期间包括工作台互斥检查与读回，所有关闭方式共用这一条件。 */
   const busy = computed(() => phase.value === 'writing')
-  /** 只对已输入的内容即时提示，必填项留空时由提交入口统一说明。 */
-  const nameError = computed(() => input.remote ? remoteNameProblem(input.remote, ctx.remotes.value) : '')
+  /** 新增时允许暂留空白，已有远端则必须始终与打开时的目标一致。 */
+  const nameError = computed(() => input.remote || editing.value ? nameProblem() : '')
   /** 提示中不能包含用户可能误贴的账号、口令或仓库目录。 */
   const addressError = computed(() => input.address ? remoteAddressProblem(input.address) : '')
   /** 预览与写入共用失效序号，关闭后即便重新打开同一仓库也不能复用旧响应。 */
@@ -63,7 +67,18 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   /** 只有用户主动退出或同一工作树写入成功时才恢复焦点，切换标签时不能抢焦点。 */
   let focusProject = ''
 
-  /** 只比较仓库归属、版本和工作台互斥状态，新增远端不依赖 HEAD 是否指向分支。 */
+  /** 仅豁免正在修改的那个精确名称，仍拦截大小写冲突、重复名称和重叠的跟踪引用。 */
+  function nameProblem() {
+    /** 远端消失或同名异形时不能自动选择其他远端，也不能降级成新增。 */
+    const names = ctx.remotes.value
+    if (!editing.value) return remoteNameProblem(input.remote, names)
+    const index = names.indexOf(input.remote)
+    if (input.remote !== editTarget.value || index < 0) return '远端名称已变化，请刷新后重新选择远端。'
+    if (remoteNameProblem(input.remote, names.filter((_, i) => i !== index))) return '远端名称或跟踪引用存在冲突，请先核对远端配置。'
+    return ''
+  }
+
+  /** 只比较仓库归属、版本和工作台互斥状态，配置远端不依赖 HEAD 是否指向分支。 */
   function available() {
     return opened.value && ctx.active() && !!ctx.projectId() && !!openedRoot && ctx.repository.value?.root === openedRoot
       && !ctx.updating.value && !ctx.readingRemotes.value
@@ -71,10 +86,10 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   }
 
   /** 二次确认时重新核对预检身份与实际名称，不能只依靠按钮上一次渲染的禁用状态。 */
-  function matches(ticket: Confirmation, summary: AddRemoteSummary) {
+  function matches(ticket: Confirmation, summary: AddRemoteSummary | EditRemoteSummary) {
     return available() && ticket.projectId === ctx.projectId() && ticket.revision === ctx.revision.value
       && ticket.expected === ctx.repository.value?.writeToken && summary.root === ctx.repository.value.root
-      && summary.remote === input.remote && !remoteNameProblem(input.remote, ctx.remotes.value)
+      && editing.value === ('previousEndpoint' in summary) && summary.remote === input.remote && !nameProblem()
   }
 
   /** 缺少输入或有明显错误时禁用预览，但仍允许用户修改并立即看到提示。 */
@@ -99,18 +114,22 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
     opened.value = false
     openedRoot = ''
     edit()
+    editTarget.value = undefined
     input.remote = input.address = ''
   }
 
-  /** 默认仅在 origin 可用时填入；只读演示中使用与预览接口一致的固定名称。 */
-  function open() {
+  /** 无参时新增，传入名称时固定修改该远端。编辑只收集新地址，永远不查询或预填原始地址。 */
+  function open(remote?: string) {
     if (opened.value || busy.value || !ctx.active() || ctx.updating.value || ctx.readingRemotes.value || !ctx.projectId() || !ctx.repository.value) return
+    // 不把疑似地址、凭据或其他不受支持的名称带进只读名称框。
+    if (remote !== undefined && remoteNameProblem(remote, [])) return
     focusProject = ''
     openedRoot = ctx.repository.value.root
-    input.remote = originTaken.value ? (previewGit ? 'mirror' : '') : 'origin'
+    editTarget.value = remote
+    input.remote = remote ?? (originTaken.value ? (previewGit ? 'mirror' : '') : 'origin')
     input.address = previewGit ? exampleAddress : ''
     opened.value = true
-    if (!previewGit && !native) problem.value = '请在桌面应用中添加远端。'
+    if (!previewGit && !native) problem.value = addRemoteProblem('桌面应用', editing.value)
     else if (!available()) problem.value = '工作树状态不可用，请刷新仓库后再试。'
   }
 
@@ -128,7 +147,7 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   /** 表单提交只发起只读预览，固定本轮版本，只有最新请求的完整响应可以进入核对页。 */
   async function inspect() {
     if (phase.value !== 'edit' || !available()) return
-    problem.value = remoteNameProblem(input.remote, ctx.remotes.value) || remoteAddressProblem(input.address)
+    problem.value = nameProblem() || remoteAddressProblem(input.address)
     if (problem.value) return
     /** 只捕获必要的身份字段，避免持有可被原地修改的仓库对象。 */
     const stamp = { projectId: ctx.projectId(), expected: ctx.repository.value!.writeToken, revision: ctx.revision.value }
@@ -136,21 +155,20 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
     const current = ++sequence
     phase.value = 'checking'
     try {
-      /** 返回结果不包含原始地址，令牌也要和用于展示的四个字段分离。 */
-      const { root, remote, endpoint, fetchSpec, token } = await previewGitAddRemote(stamp.projectId, {
+      /** 两个入口只返回核对过的摘要和令牌。展示前单独取走令牌，不能从新增预览推断编辑目标。 */
+      const inspectRemote = editing.value ? previewGitEditRemote : previewGitAddRemote
+      const { token, ...summary } = await inspectRemote(stamp.projectId, {
         expected: stamp.expected, remote: input.remote, address: input.address,
       })
       if (current !== sequence) return
-      /** 浅冻结足以保护这四个字符串，确认页不允许替换预检返回的规则。 */
-      const summary = Object.freeze({ root, remote, endpoint, fetchSpec })
       /** 演示页没有令牌，核对摘要后仍不可能进入写入阶段。 */
       const ticket = { ...stamp, token }
       if (!matches(ticket, summary)) return edit('工作树或远端名称已变化，请重新预览。')
       confirmation = ticket
-      preview.value = summary
+      preview.value = Object.freeze(summary)
       phase.value = 'review'
     } catch (error) {
-      if (current === sequence) edit(addRemoteProblem(error))
+      if (current === sequence) edit(addRemoteProblem(error, editing.value))
     }
   }
 
@@ -159,11 +177,13 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
     if (phase.value === 'review') edit()
   }
 
-  /** 同步消费确认并锁定弹窗，整个流程只有这里能调用工作台的新增入口。 */
+  /** 同步消费确认并锁定弹窗，两种操作都只通过同一工作台入口串行写入。 */
   async function confirm() {
     if (!canConfirm.value || !confirmation || !preview.value || !canAddGitRemote() || !matches(confirmation, preview.value)) return
     /** 保留用户确认的原始值，不从已刷新过的工作树或脱敏摘要反推地址。 */
-    const request = { expected: confirmation.expected, token: confirmation.token, remote: input.remote, address: input.address }
+    const request: AddRemoteRequest = { expected: confirmation.expected, token: confirmation.token, remote: input.remote, address: input.address }
+    // 新增请求保留原有字段集合，修改地址必须已有对应的双端摘要。
+    if (editing.value) request.edit = true
     /** 切换项目或卸载后，原请求完成不能关闭新弹窗或覆盖新输入。 */
     const current = ++sequence
     confirmation = null
@@ -173,7 +193,7 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
       await ctx.addRemote(request)
       if (current === sequence) reset(true)
     } catch (error) {
-      if (current === sequence) edit(addRemoteProblem(error) + ' 不会自动重试。')
+      if (current === sequence) edit(addRemoteProblem(error, editing.value) + ' 不会自动重试。')
     }
   }
 
@@ -219,7 +239,7 @@ export function useGitAddRemote(ctx: AddRemoteContext) {
   if (getCurrentScope()) onScopeDispose(() => reset())
 
   return {
-    opened, phase, input, preview, problem, native, demo: previewGit, originTaken, nameError, addressError, readingRemotes: ctx.readingRemotes,
+    opened, editing, phase, input, preview, problem, native, demo: previewGit, originTaken, nameError, addressError, readingRemotes: ctx.readingRemotes,
     busy, canInspect, canConfirm, open, close, restoreFocus, inspect, back, confirm,
   }
 }

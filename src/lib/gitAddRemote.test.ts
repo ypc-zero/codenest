@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { addGitRemote, addRemoteProblem, previewGitAddRemote, remoteNameProblem, type AddRemotePreview, type AddRemoteRequest } from './gitAddRemote'
+import {
+  addGitRemote, addRemoteProblem, previewGitAddRemote, previewGitEditRemote, remoteNameProblem,
+  type AddRemotePreview, type AddRemoteRequest, type EditRemotePreview,
+} from './gitAddRemote'
 
 /** 仅替换原生桥接，所有地址使用保留域名或虚构目录，不调用本机 Git 和真实仓库。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
@@ -13,6 +16,10 @@ const request: AddRemoteRequest = {
 const checked: AddRemotePreview = {
   root: 'D:/示例项目', remote: request.remote, endpoint: 'HTTPS · git.example.invalid:8443',
   fetchSpec: '+refs/heads/*:refs/remotes/备份_2.a-b/*', token: request.token,
+}
+/** 编辑预检只增加旧目标的脱敏摘要，不需要原始地址或获取规则。 */
+const edited: EditRemotePreview = {
+  root: checked.root, remote: checked.remote, previousEndpoint: 'SSH · old.invalid:2222', endpoint: checked.endpoint, token: checked.token,
 }
 
 beforeEach(() => {
@@ -135,11 +142,71 @@ describe('添加远端的原生命令边界', () => {
   })
 })
 
+describe('修改远端地址的原生命令边界', () => {
+  it('预检和保存均只投影允许字段，编辑标记只供选择命令，原地址不进入结果', async () => {
+    /** 多余字段模拟不可直接信任的调用方和响应。 */
+    const extra = { ...request, edit: true, previousAddress: 'ssh://old.invalid/private', push: true, fetchSpec: checked.fetchSpec }
+    vi.mocked(invoke).mockResolvedValueOnce({ ...extra, ...edited }).mockResolvedValueOnce(null)
+    expect(await previewGitEditRemote('甲', extra)).toEqual(edited)
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_preview_edit_remote', {
+      projectId: '甲', expected: request.expected, remote: request.remote, address: request.address,
+    })
+    expect(await addGitRemote('甲', extra)).toBeNull()
+    expect(invoke).toHaveBeenCalledTimes(2)
+    expect(invoke).toHaveBeenLastCalledWith('git_edit_remote', { projectId: '甲', ...request })
+  })
+
+  it('拒绝夹带路径或凭据的旧摘要、与输入不符的新摘要和无效预检身份', async () => {
+    for (const previousEndpoint of [undefined, '', request.address, 'HTTPS · user@old.invalid', 'SSH · old.invalid/private',
+      'HTTPS · ghp_sample.invalid', '文件仓库（D:/private）', 'HTTPS · old.invalid\n诊断']) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...edited, previousEndpoint })
+      await expect(previewGitEditRemote('甲', request)).rejects.toThrow('重新预览')
+    }
+    for (const change of [{ endpoint: '文件仓库（路径已隐藏）' }, { endpoint: 'HTTPS · other.invalid:8443' },
+      { endpoint: request.address }, { token: ' ' }, { remote: '其他' }, { root: '' }]) {
+      vi.mocked(invoke).mockResolvedValueOnce({ ...edited, ...change })
+      await expect(previewGitEditRemote('甲', request)).rejects.toThrow('重新预览')
+    }
+    expect(vi.mocked(invoke).mock.calls.every(([command]) => command === 'git_preview_edit_remote')).toBe(true)
+  })
+
+  it('支持已隐藏路径的本机仓库，两个摘要相同也应由原生端核对完整地址', async () => {
+    /** 替换本机仓库路径时两个摘要均为固定说明，不凭摘要判定相同地址。 */
+    const endpoint = '文件仓库（路径已隐藏）'
+    const view = { ...edited, previousEndpoint: endpoint, endpoint }
+    vi.mocked(invoke).mockResolvedValueOnce(view)
+    expect(await previewGitEditRemote('甲', { ...request, address: 'D:/新仓库' })).toEqual(view)
+  })
+
+  it('拦截敏感输入、空令牌及错误的编辑标志，不尝试改走新增', async () => {
+    /** 编辑同样禁止向桌面端发送明显夹带账号或查询参数的地址。 */
+    const unsafe = { ...request, edit: true, address: 'https://user:pass@example.invalid/private' }
+    await expect(previewGitEditRemote('甲', unsafe)).rejects.toThrow('请移除')
+    await expect(addGitRemote('甲', unsafe)).rejects.toThrow('请移除')
+    await expect(addGitRemote('甲', { ...request, edit: true, token: '' })).rejects.toThrow('重新预览')
+    await expect(addGitRemote('甲', { ...request, edit: 'true' as unknown as boolean })).rejects.toThrow('重新预览')
+    expect(invoke).not.toHaveBeenCalled()
+  })
+
+  it('预检拒绝、写入失败和写后警告仅提供固定建议，不泄露地址或令牌，不自动重试', async () => {
+    /** 模拟复杂远端、令牌过期以及写后无法确认的结果。 */
+    const diagnostic = request.address + ' ' + request.token
+    vi.mocked(invoke).mockRejectedValueOnce('配置含 pushurl ' + diagnostic)
+      .mockRejectedValueOnce('预检令牌已过期 ' + diagnostic).mockResolvedValueOnce(diagnostic)
+    await expect(previewGitEditRemote('甲', request)).rejects.toThrow(/^仅支持单一地址的普通远端.*规则。$/)
+    await expect(addGitRemote('甲', { ...request, edit: true })).rejects.toThrow(/^工作树或远端配置已变化，请刷新后重新预览。$/)
+    expect(await addGitRemote('甲', { ...request, edit: true })).toBe('请刷新「远端与上游」核对地址修改结果，避免重复保存。')
+    expect(invoke).toHaveBeenCalledTimes(3)
+  })
+})
+
 describe('普通浏览器与固定演示隔离', () => {
   it('普通浏览器和误带演示参数的桌面窗口都不能执行原生预检或写入', async () => {
     vi.mocked(isTauri).mockReturnValue(false)
     await expect(previewGitAddRemote('甲', request)).rejects.toThrow('桌面')
     await expect(addGitRemote('甲', request)).rejects.toThrow('桌面')
+    await expect(previewGitEditRemote('甲', request)).rejects.toThrow('桌面')
+    await expect(addGitRemote('甲', { ...request, edit: true })).rejects.toThrow('桌面')
     vi.mocked(isTauri).mockReturnValue(true)
     vi.stubGlobal('window', { location: { search: '?previewGit=1&setup=empty' } })
     await expect(previewGitAddRemote('甲', request)).rejects.toThrow('桌面')
@@ -159,6 +226,13 @@ describe('普通浏览器与固定演示隔离', () => {
       root: '演示工作树', remote, endpoint: 'HTTPS · git.example.com', fetchSpec: '+refs/heads/*:refs/remotes/' + remote + '/*', token: '',
     })
     await expect(api.addGitRemote('甲', request)).rejects.toThrow('桌面')
+    await expect(api.previewGitEditRemote('甲', request)).rejects.toThrow('重新预览')
+    if (setup !== 'noRemote') {
+      expect(await api.previewGitEditRemote('甲', { ...request, remote: 'backup' })).toEqual({
+        root: '演示工作树', remote: 'backup', previousEndpoint: 'SSH · backup.example', endpoint: 'HTTPS · git.example.com', token: '',
+      })
+    }
+    await expect(api.addGitRemote('甲', { ...request, edit: true })).rejects.toThrow('桌面')
     vi.mocked(isTauri).mockReturnValue(true)
     await expect(api.addGitRemote('甲', request)).rejects.toThrow('桌面')
     expect(invoke).not.toHaveBeenCalled()

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, ref, type EffectScope } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import type { GitRepository } from '@/lib/git'
-import type { AddRemotePreview, AddRemoteRequest } from '@/lib/gitAddRemote'
+import type { AddRemotePreview, AddRemoteRequest, EditRemotePreview } from '@/lib/gitAddRemote'
 import { useGitAddRemote } from './useGitAddRemote'
 
 /** 模拟预检桥接；最终写入只经过测试注入的工作台函数，不启动 Git 或接触磁盘。 */
@@ -14,6 +14,10 @@ const address = 'git@git.example.invalid:私有路径/样例.git'
 const checked: AddRemotePreview = {
   root: 'D:/工作树', remote: 'origin', endpoint: 'SSH · git.example.invalid',
   fetchSpec: '+refs/heads/*:refs/remotes/origin/*', token: '确认甲',
+}
+/** 使用与默认名称不同的既有远端，确保不会把目标改回 origin。 */
+const edited: EditRemotePreview = {
+  root: checked.root, remote: '备份', previousEndpoint: 'HTTPS · old.invalid', endpoint: checked.endpoint, token: '编辑确认',
 }
 /** 每次构造的工作台均独占一个侦听作用域，避免模拟窗口事件跨测试传播。 */
 const scopes: EffectScope[] = []
@@ -45,6 +49,8 @@ function workbench(headState: GitRepository['headState'] = 'branch') {
   const updating = ref(false)
   /** 可通过原地追加名称来模拟另一个工作树刚保存的配置。 */
   const remotes = ref<string[]>([])
+  /** 仓库快照可能先于远端清单就绪，在此期间不能预览或确认。 */
+  const readingRemotes = ref(false)
   /** 工作台接收完整请求，但测试不实际向桌面端写入。 */
   const addRemote = vi.fn<(request: AddRemoteRequest) => Promise<void>>().mockResolvedValue(undefined)
   /** 只允许同一标签的退出事件恢复原有入口焦点。 */
@@ -54,9 +60,9 @@ function workbench(headState: GitRepository['headState'] = 'branch') {
   scopes.push(scope)
   /** 直接走正式控制器，避免把待校验的业务逻辑放入模拟实现。 */
   const state = scope.run(() => useGitAddRemote({
-    projectId: () => id.value, active: () => active.value, repository, revision, updating, remotes, readingRemotes: ref(false), addRemote, restoreFocus,
+    projectId: () => id.value, active: () => active.value, repository, revision, updating, remotes, readingRemotes, addRemote, restoreFocus,
   }))!
-  return { state, id, active, repository, revision, updating, remotes, addRemote, restoreFocus, scope }
+  return { state, id, active, repository, revision, updating, remotes, readingRemotes, addRemote, restoreFocus, scope }
 }
 
 /** 用固定样本进入独立确认页，明确预检本身尚未触发任何写入。 */
@@ -149,6 +155,106 @@ describe('新增名称与可操作条件', () => {
     state.restoreFocus()
     state.restoreFocus()
     expect(restoreFocus).toHaveBeenCalledOnce()
+  })
+})
+
+describe('只修改所选远端的地址', () => {
+  it('仅明确确认后提交一次编辑请求，关闭后无参重新打开仍为新增', async () => {
+    /** 在分离 HEAD 上选择已有远端，预检前没有任何旧地址读取。 */
+    const { state, remotes, addRemote } = workbench('detached')
+    remotes.value = ['origin', edited.remote]
+    state.open(edited.remote)
+    expect(state.input).toEqual({ remote: edited.remote, address: '' })
+    expect(state.editing.value).toBe(true)
+    expect(state.canInspect.value).toBe(false)
+    expect(invoke).not.toHaveBeenCalled()
+    state.input.address = address
+    vi.mocked(invoke).mockResolvedValueOnce({ ...edited, previousAddress: '不应显示' })
+    await state.inspect()
+    expect(invoke).toHaveBeenCalledExactlyOnceWith('git_preview_edit_remote', {
+      projectId: '甲', expected: '版本甲', remote: edited.remote, address,
+    })
+    expect(state.preview.value).toEqual({
+      root: checked.root, remote: edited.remote, endpoint: checked.endpoint, previousEndpoint: edited.previousEndpoint,
+    })
+    expect(state.canConfirm.value).toBe(true)
+    expect(addRemote).not.toHaveBeenCalled()
+    await Promise.all([state.confirm(), state.confirm()])
+    expect(addRemote).toHaveBeenCalledExactlyOnceWith({
+      edit: true, expected: '版本甲', remote: edited.remote, address, token: edited.token,
+    })
+    state.open()
+    expect(state.editing.value).toBe(false)
+    expect(state.input).toEqual({ remote: '', address: '' })
+  })
+
+  it('远端不存在、仅大小写匹配、引用重叠和替换只读名称均不能发起任何命令', async () => {
+    /** 即使绕开组件直接修改响应式输入，也不能改选另一个有效远端。 */
+    const { state, remotes, addRemote } = workbench()
+    state.open('')
+    expect(state.opened.value).toBe(false)
+    remotes.value = ['origin', 'backup']
+    state.open('origin')
+    state.input.address = address
+    state.input.remote = 'backup'
+    await state.inspect()
+    expect(state.canInspect.value).toBe(false)
+    state.input.remote = 'origin'
+    for (const names of [[], ['ORIGIN'], ['origin', 'ORIGIN'], ['origin', 'origin/sub']]) {
+      remotes.value = names
+      expect(state.canInspect.value).toBe(false)
+      await state.inspect()
+      await state.confirm()
+      expect(state.nameError.value).toBeTruthy()
+    }
+    expect(invoke).not.toHaveBeenCalled()
+    expect(addRemote).not.toHaveBeenCalled()
+  })
+
+  it('清单重读撤销在途预检，目标删除后再出现也不能复用已显示的确认', async () => {
+    /** 两轮预检使用同一个目标，模拟工作台重新读取同一份远端清单。 */
+    const { state, remotes, readingRemotes, addRemote } = workbench()
+    remotes.value = [edited.remote]
+    state.open(edited.remote)
+    state.input.address = address
+    const pending = delayed<EditRemotePreview>()
+    vi.mocked(invoke).mockReturnValueOnce(pending.promise).mockResolvedValueOnce(edited)
+    const old = state.inspect()
+    readingRemotes.value = true
+    expect(state.canInspect.value).toBe(false)
+    readingRemotes.value = false
+    pending.finish(edited)
+    await old
+    expect(state.preview.value).toBeNull()
+    await state.inspect()
+    expect(state.canConfirm.value).toBe(true)
+    remotes.value = []
+    remotes.value = [edited.remote]
+    await state.confirm()
+    expect(state.preview.value).toBeNull()
+    expect(addRemote).not.toHaveBeenCalled()
+  })
+
+  it('编辑预检被拒时保留目标，写入过期后销毁令牌与地址，提示不会变成新增指引', async () => {
+    /** 显式模拟复杂配置、令牌过期两条互不依赖的错误路径。 */
+    const { state, remotes, addRemote } = workbench()
+    remotes.value = [edited.remote]
+    state.open(edited.remote)
+    state.input.address = address
+    vi.mocked(invoke).mockRejectedValueOnce('有独立推送地址 ' + address).mockResolvedValueOnce(edited)
+    await state.inspect()
+    expect(state.problem.value).toContain('普通远端')
+    expect(state.problem.value).not.toContain('私有路径')
+    await state.inspect()
+    addRemote.mockRejectedValueOnce(new Error('预检令牌已过期 ' + address))
+    await state.confirm()
+    expect(state.problem.value).toContain('重新预览')
+    expect(state.problem.value).not.toMatch(/私有路径|添加/)
+    expect(state.input).toEqual({ remote: edited.remote, address: '' })
+    expect(state.preview.value).toBeNull()
+    expect(state.editing.value).toBe(true)
+    await state.confirm()
+    expect(addRemote).toHaveBeenCalledOnce()
   })
 })
 
