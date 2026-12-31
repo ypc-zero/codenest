@@ -25,7 +25,7 @@ const STALE: &str = "冲突现场或确认已变化，请刷新改动后重新�
 /// 不能按可信的普通双头合并处理时，保留原有只读入口。
 const UNSUPPORTED: &str = "仅支持本机普通合并中双方都有完整文本的修改或同时新增冲突。";
 /// Git 自身的锁或其他程序的独占访问不应被接管。
-const BUSY: &str = "无法固定 Git 索引或合并标记，请等其他 Git 操作结束后刷新。";
+const BUSY: &str = "无法固定 Git 索引或操作标记，请等其他 Git 操作结束后刷新。";
 /// 限制检查索引的内存。只读预览和外部编辑器不受此写入预算限制。
 const MAX_INDEX: u64 = 128 * 1024 * 1024;
 /// 仅存短票据和快照摘要，不持有用户正文。关闭进程后必须重新查看差异。
@@ -83,19 +83,45 @@ pub struct Applied {
 }
 
 /// 对结构化数据使用固定序列化顺序，避免路径、对象和原文之间存在拼接歧义。
-fn digest(value: impl Serialize) -> Result<String, String> {
+pub(super) fn digest(value: impl Serialize) -> Result<String, String> {
     let bytes = serde_json::to_vec(&value).map_err(|_| STALE)?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
 
 /// 一次已展示的差异。后续同一文件的确认取代旧票据。
-struct Confirmation {
+pub(super) struct Confirmation {
     /// 由系统随机生成，不接受列表或试选令牌代替。
     ticket: String,
     /// 实际文件身份，避免不同入口给同一目标留下多张票据。
     file: (u64, u64),
     /// 请求、两端、文件身份、索引和前后原文的合并摘要。
     stamp: String,
+}
+
+impl Confirmation {
+    /// 两类写回共用票据表。重新预览同一文件时，较早的确认全部失效。
+    pub(super) fn issue(file: &LockedFile, stamp: String) -> Result<String, String> {
+        let ticket = uuid::Uuid::new_v4().to_string();
+        let mut active = TICKETS.lock().map_err(|_| STALE)?;
+        active.retain(|c| c.file != file.id());
+        // 仅保留最近 32 个文件，关闭页面无需另行保存或回收正文。
+        if active.len() >= 32 {
+            active.remove(0);
+        }
+        active.push(Self {
+            ticket: ticket.clone(),
+            file: file.id(),
+            stamp,
+        });
+        Ok(ticket)
+    }
+
+    /// 校验前即移除；过期、占用和写入失败均须重新查看差异。
+    pub(super) fn consume(ticket: &str) -> Option<String> {
+        let mut active = TICKETS.lock().ok()?;
+        let at = active.iter().position(|c| c.ticket == ticket)?;
+        Some(active.remove(at).stamp)
+    }
 }
 
 /// 从头按序重建，保留 BOM、换行、无末尾换行和已编辑公共段；空基底与没有基底严格区分。
@@ -164,7 +190,7 @@ fn pin(path: &Path, limit: u64) -> Result<(File, String), String> {
 }
 
 /// 只有明确缺失的锁才放行，绝不清理外部锁文件。
-fn check_locks(dir: &Path) -> Result<(), String> {
+pub(super) fn check_locks(dir: &Path) -> Result<(), String> {
     for name in ["index.lock", "HEAD.lock", "MERGE_HEAD.lock"] {
         if !matches!(fs::symlink_metadata(dir.join(name)),Err(e) if e.kind()==std::io::ErrorKind::NotFound)
         {
@@ -172,6 +198,63 @@ fn check_locks(dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// 按真实工作树互斥，持有根目录、管理目录、索引、HEAD 和关联指针直至文件核验完成。
+pub(super) struct FileGuard {
+    /// 供跨重启备份绑定真实目录身份。
+    pub(super) parents: [Parent; 2],
+    /// 仅供当前确认比较，Git 刷新索引缓存后不应永久禁止恢复。
+    pub(super) stamps: Vec<String>,
+    /// 固定 Git 操作文件和工作树指针。
+    _pins: Vec<File>,
+    /// 保护本进程内其他项目入口。
+    _guard: WriteGuard,
+}
+
+impl FileGuard {
+    /// 普通改动只固定 HEAD 与索引，冲突写回还必须保护实际合并头。
+    pub(super) fn acquire(
+        project: &Path,
+        merging: bool,
+    ) -> Result<(Worktree, PathBuf, Self), String> {
+        let (tree, dir) = Worktree::discover_with_dir(project)?;
+        let guard = WriteGuard::worktree(&dir)?;
+        let root = Parent::open(&tree.root)?;
+        let admin = Parent::open(&dir)?;
+        check_locks(&dir)?;
+        let mut paths = vec![(dir.join("index"), MAX_INDEX), (dir.join("HEAD"), 8192)];
+        if merging {
+            paths.push((dir.join("MERGE_HEAD"), 66));
+        }
+        if dir != tree.root.join(".git") {
+            for path in [
+                tree.root.join(".git"),
+                dir.join("gitdir"),
+                dir.join("commondir"),
+            ] {
+                paths.push((path, 8192));
+            }
+        }
+        let mut pins = Vec::new();
+        let mut stamps = Vec::new();
+        for (path, limit) in paths {
+            let (file, stamp) = pin(&path, limit)?;
+            pins.push(file);
+            stamps.push(stamp);
+        }
+        Location::discover(project)?.verify_checkout(&tree.root, &dir)?;
+        Ok((
+            tree,
+            dir,
+            Self {
+                parents: [root, admin],
+                stamps,
+                _pins: pins,
+                _guard: guard,
+            },
+        ))
+    }
 }
 
 /// 两次请求各自独立获取的现场，持有所有保护直到操作完成。
@@ -182,12 +265,8 @@ struct Plan {
     dir: PathBuf,
     /// 确认时使用的合并目标。
     target: String,
-    /// 工作树根与 Git 目录及祖先句柄。
-    _parents: [Parent; 2],
-    /// Git 操作文件和可能存在的工作树指针。
-    _pins: Vec<File>,
-    /// 工作树互斥，防止程序内并发写入。
-    _guard: WriteGuard,
+    /// 整个写回期间均固定目录、索引和合并现场。
+    _guard: FileGuard,
     /// 只在最终确认后才修改的文件句柄。
     file: LockedFile,
     /// 写前完整原文。
@@ -210,48 +289,8 @@ impl Plan {
         if req.choices.len() > 200 || (req.draft_token.is_none() && !req.choices.is_empty()) {
             return Err(STALE.into());
         }
-        let (tree, dir) = Worktree::discover_with_dir(project)?;
-        let guard = WriteGuard::worktree(&dir)?;
-        let root = Parent::open(&tree.root)?;
-        let admin = Parent::open(&dir)?;
-        let location = Location::discover(project)?;
-        if location.root != tree.root || location.git_dir != dir {
-            return Err(STALE.into());
-        }
-        check_locks(&dir)?;
-        let mut paths = vec![
-            (dir.join("index"), MAX_INDEX),
-            (dir.join("HEAD"), 8192),
-            (dir.join("MERGE_HEAD"), 66),
-        ];
-        if dir != tree.root.join(".git") {
-            // 只接受可双向验证的关联工作树。分离管理目录与未核实的指针保持只读。
-            for path in [
-                tree.root.join(".git"),
-                dir.join("gitdir"),
-                dir.join("commondir"),
-            ] {
-                paths.push((path, 8192));
-            }
-        } else if location.common != dir {
-            return Err(UNSUPPORTED.into());
-        }
-        let mut pins = Vec::new();
-        let mut stamps = Vec::new();
-        for (path, limit) in paths {
-            let (file, stamp) = pin(&path, limit)?;
-            pins.push(file);
-            stamps.push(stamp);
-        }
-        if dir != tree.root.join(".git")
-            && location
-                .linked_checkout(&dir)?
-                .canonicalize()
-                .map_err(|_| STALE)?
-                != tree.root.canonicalize().map_err(|_| STALE)?
-        {
-            return Err(STALE.into());
-        }
+        let (tree, dir, guard) = FileGuard::acquire(project, true)?;
+        let [root, admin] = &guard.parents;
         let mut snap = conflict::inspect(&tree, &dir, &req.path, &req.expected)?;
         if snap.item.rename_note.is_some()
             || !matches!(snap.item.code.as_str(), "UU" | "AA")
@@ -302,7 +341,7 @@ impl Plan {
             &dir,
             req,
             &context,
-            stamps,
+            &guard.stamps,
             format!("{:x}", Sha256::digest(&before)),
             format!("{:x}", Sha256::digest(&after)),
         ))?;
@@ -310,8 +349,6 @@ impl Plan {
             tree,
             dir,
             target: target.to_owned(),
-            _parents: [root, admin],
-            _pins: pins,
             _guard: guard,
             file,
             before,
@@ -350,18 +387,7 @@ pub fn review(project: &Path, req: &Request) -> Result<Review, String> {
         return Err("无法展示完整差异，已停止确认，请在编辑器中核对。".into());
     }
     plan.recheck(project, req)?;
-    let ticket = uuid::Uuid::new_v4().to_string();
-    let mut active = TICKETS.lock().map_err(|_| STALE)?;
-    active.retain(|c| c.file != plan.file.id());
-    // 最多保留最近 32 个文件的确认，用户取消或关闭页面时也不会无限积累。
-    if active.len() >= 32 {
-        active.remove(0);
-    }
-    active.push(Confirmation {
-        ticket: ticket.clone(),
-        file: plan.file.id(),
-        stamp: plan.stamp,
-    });
+    let ticket = Confirmation::issue(&plan.file, plan.stamp)?;
     Ok(Review {
         ticket,
         root: plan.tree.root,
@@ -376,16 +402,9 @@ pub fn review(project: &Path, req: &Request) -> Result<Review, String> {
 
 /// 先消费票据，再重新读取全部输入。即使本次失败也不能重放之前的确认。
 pub fn apply(project: &Path, req: &Request, ticket: &str) -> Result<Applied, String> {
-    let confirmed = {
-        let mut active = TICKETS.lock().map_err(|_| STALE)?;
-        let at = active
-            .iter()
-            .position(|c| c.ticket == ticket)
-            .ok_or(STALE)?;
-        active.remove(at)
-    };
+    let confirmed = Confirmation::consume(ticket).ok_or(STALE)?;
     let mut plan = Plan::read(project, req)?;
-    if confirmed.stamp != plan.stamp {
+    if confirmed != plan.stamp {
         return Err(STALE.into());
     }
     let backup = conflict_backup::location(&plan.dir, &plan.key)?;

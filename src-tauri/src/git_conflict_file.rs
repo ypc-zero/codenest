@@ -1,4 +1,4 @@
-//! 单个冲突文件的原位写回。调用方负责固定 Git 快照和持久备份，本层只认本机文件句柄和原始字节。
+//! 单个工作区文件的原位写回。调用方负责固定 Git 快照和持久备份，本层只认本机文件句柄和原始字节。
 //! 原位写入不具备断电原子性。未能证明现场仍是本次写入的结果时，禁止再写或按路径恢复。
 
 use std::path::Path;
@@ -19,16 +19,16 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 /// 不向页面泄露工作树绝对路径、原文和底层系统错误。
 #[cfg(windows)]
-const UNSAFE: &str = "无法安全打开冲突文件，请检查本机路径、文件占用、链接和写入权限。";
+const UNSAFE: &str = "无法安全打开工作区文件，请检查本机路径、文件占用、链接和写入权限。";
 /// 写前或读回不再匹配，不能把外部编辑当成本次写入的一部分。
 #[cfg(windows)]
-const CHANGED: &str = "冲突文件的名称、身份或内容已变化，请刷新后重新核对。";
+const CHANGED: &str = "文件的名称、身份或内容已变化，请刷新后重新核对。";
 /// 回退证据不足或回退未成功同步时，交给调用方保留持久备份。
 #[cfg(windows)]
 const RECOVERY: &str = "写回失败，无法确认原文已恢复。请保留现场并核对备份。";
 /// 其他平台尚无与 Windows 共享模式等价的保护，不降级为普通路径写入。
 #[cfg(not(windows))]
-const UNSUPPORTED: &str = "冲突文件写回仅支持 Windows 本机文件。";
+const UNSUPPORTED: &str = "文件写回仅支持 Windows 本机文件。";
 
 /// 持有同一个读写句柄直到调用方完成核对。释放对象只关闭句柄，不执行恢复或删除。
 pub(super) struct LockedFile {
