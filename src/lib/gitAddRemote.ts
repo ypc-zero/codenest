@@ -121,14 +121,15 @@ export function addRemoteProblem(error: unknown, edit = false): string {
   if (/本机仓库|绝对目录|共享路径|设备路径|目录联接|裸仓库/.test(reason)) return '请使用其他本机仓库的工作树根目录或裸仓库绝对目录，不能指向当前仓库。'
   if (/HTTP、HTTPS 或 SSH 仓库地址|地址、协议和主机/.test(reason)) return '请检查仓库地址、协议和主机，移除凭据、查询和片段。'
   if (edit) {
-    if (/相同|未改变|未变化|没有变化|无需修改/.test(reason)) return '新地址与当前地址相同，无需修改。'
-    if (/普通远端|多个地址|多地址|多个 URL|推送地址|pushurl|镜像|获取规则|映射|refspec/i.test(reason)) return complexRemote
-    if (/不存在|未配置|已删除|名称|远端名|重名|大小写|已存在|已配置|already exists/i.test(reason)) return changed
+    // 编辑的名称固定。先识别配置冲突，避免将“相同名称”误判成新旧地址相同。
+    if (/普通远端|多个地址|多地址|多个 URL|推送地址|pushurl|镜像/i.test(reason)) return complexRemote
+    if (/不存在|未配置|已删除|名称|远端名/.test(reason)) return changed
+    if (/地址.*(?:相同|未改变|未变化|没有变化|无需修改)/.test(reason)) return '新地址与当前地址相同，无需修改。'
   }
-  if (/同名|重名|大小写|名称.*占用|已存在|已配置|already exists/i.test(reason)) return '远端名称已存在，请填写新名称，已有地址不会被覆盖。'
+  if (/同名|重名|大小写|名称.*占用|已存在|已配置|already exists/i.test(reason)) return edit ? changed : '远端名称已存在，请填写新名称，已有地址不会被覆盖。'
   if (/占用|锁定|配置锁|正在更新|忙碌|config\.lock/i.test(reason)) return '配置正在被占用，请等待其他 Git 操作结束后重新检查。'
   if (/权限|只读|拒绝访问|permission denied/i.test(reason)) return '请检查仓库共享配置文件的读写权限。'
-  if (/引用|映射|获取规则|refspec/i.test(reason)) return '跟踪引用或获取规则存在冲突，请核对仓库配置并更换名称。'
+  if (/引用|映射|获取规则|refspec/i.test(reason)) return edit ? complexRemote : '跟踪引用或获取规则存在冲突，请核对仓库配置并更换名称。'
   if (/名称|远端名/.test(reason)) return '请换用符合规则的新远端名称。'
   if (/账号|口令|密码|凭据|访问令牌|查询|片段/.test(reason)) return unsafeAddress
   if (/地址|协议/.test(reason)) return '请检查仓库地址、协议和主机，移除凭据、查询和片段。'
