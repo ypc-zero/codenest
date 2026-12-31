@@ -9,6 +9,7 @@ import ProjectList from '@/components/ProjectList.vue'
 import SettingsDialog from '@/components/SettingsDialog.vue'
 import WindowBar from '@/components/WindowBar.vue'
 import WorkspaceDock from '@/components/WorkspaceDock.vue'
+import { resourceDock } from '@/composables/useGitResourceDock'
 import { appearance, useAppearance } from '@/composables/useAppearance'
 import { useGitClone } from '@/composables/useGitClone'
 import { act, data, initialize, notice, notify } from '@/composables/useWorkspace'
@@ -148,7 +149,9 @@ onUnmounted(() => { unlisten?.(); window.removeEventListener('keydown', shortcut
       <template v-if="loading"><LoaderCircle class="ic animate-spin"/><p>正在加载项目工作台…</p></template>
       <template v-else><CircleAlert class="ic"/><h3>工作台暂时无法加载</h3><button class="btn primary" @click="load">重新加载</button></template>
     </div>
-    <main v-else class="shell" :class="{ 'dock-collapsed': appearance.collapsed }">
+    <main v-else class="shell" :class="{ 'dock-collapsed': appearance.collapsed && !resourceDock.shown,
+      'project-rail': appearance.collapsed, 'resource-inline': resourceDock.shown && !resourceDock.overlay,
+      'resource-overlay': resourceDock.overlay && resourceDock.shown }">
       <WorkspaceDock :active="active" :view="view" @show="view = $event; selectTab('')" @jump="jump"
         @group="editGroup" @palette="palette = ''" @settings="settings = 'sources'" />
       <ProjectList v-show="!active" ref="projectList" :view="view" @show-all="view = 'all'" @open-git="selectTab"

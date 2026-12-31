@@ -308,11 +308,44 @@ button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--dock-w) minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr);
   gap: var(--shell-gap);
   padding: var(--shell-pad);
 }
-.shell.dock-collapsed { --dock-w: 48px; }
+.shell.project-rail { --dock-w: 48px; }
+
+/* 占位宽度不随临时覆盖改变，右侧差异和历史无需重新分栏。 */
+.dock-slot { position: relative; width: var(--dock-w); min-height: 0; }
+.resource-inline .dock-slot { width: var(--resource-width); }
+.dock-slot > .dock { height: 100%; }
+.dock-modes {
+  display: flex; flex: none; padding: 2px; gap: 2px;
+  background: var(--hover-s); border-radius: 5px;
+}
+.dock-modes button {
+  flex: 1; display: grid; place-items: center; min-height: 26px;
+  color: var(--ink-2); border-radius: 4px; font-size: 12px;
+}
+.dock-modes button:hover { background: var(--hover); }
+.dock-modes :is([aria-pressed=true], [aria-expanded=true]) {
+  background: var(--island); color: var(--ink); box-shadow: var(--shadow-xs); font-weight: 600;
+}
+#git-resource-host { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.resource-resize {
+  position: absolute; inset: 0 -5px 0 auto; width: 8px;
+  cursor: col-resize; touch-action: none; user-select: none;
+}
+.resource-resize:is(:hover, :focus-visible, :active)::after {
+  content: ''; position: absolute; inset: 6px 3px; background: var(--ink-3); border-radius: 2px;
+}
+/* 遮罩止于工作区，保留标题栏标签和窗口控制。 */
+.resource-overlay { position: relative; }
+.resource-overlay .dock-slot { position: static; }
+.resource-shade { position: absolute; inset: 0; z-index: 30; background: rgb(20 24 20 / 16%); }
+.resource-overlay .dock {
+  position: absolute; z-index: 31; inset: var(--shell-pad) auto var(--shell-pad) var(--shell-pad);
+  width: min(var(--resource-width), 94%); height: auto; box-shadow: var(--shadow-lg);
+}
 
 .island {
   background: var(--island);
