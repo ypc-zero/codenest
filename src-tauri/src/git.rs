@@ -41,6 +41,10 @@ pub mod conflict_save;
 pub mod fetch;
 #[path = "git_fetch_process.rs"]
 mod fetch_process;
+
+#[path = "git_stash_view.rs"]
+pub mod stash_view;
+
 #[path = "git_history.rs"]
 pub mod history;
 #[path = "git_identity.rs"]
