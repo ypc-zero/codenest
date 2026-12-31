@@ -3,6 +3,7 @@ mod launcher;
 mod model;
 mod scanner;
 mod store;
+mod worktree_commands;
 
 use model::{now, Snapshot};
 use std::{
@@ -1526,6 +1527,15 @@ pub fn run() {
             git_stash_drop,
             git_stash_resolve_preview,
             git_stash_resolve,
+            worktree_commands::git_worktrees,
+            worktree_commands::git_worktree_detail,
+            worktree_commands::git_worktree_open,
+            worktree_commands::git_worktree_launch,
+            worktree_commands::git_worktree_lock,
+            worktree_commands::git_worktree_add_preview,
+            worktree_commands::git_worktree_add,
+            worktree_commands::git_worktree_remove_preview,
+            worktree_commands::git_worktree_remove,
             git_tags,
             git_create_tag,
             git_delete_tag,

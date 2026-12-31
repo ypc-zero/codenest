@@ -176,7 +176,7 @@ fn pointer(root: &Path, name: &str, prefix: &str) -> Result<PathBuf, String> {
 }
 
 /// 保留检出目录、管理目录及其祖先句柄直至本次复核或锁命令结束。
-struct Checkout {
+pub(crate) struct Checkout {
     /// 真实管理路径，供 Git 独立核对。
     dir: PathBuf,
     /// 固定检出根及其祖先，拒绝 Windows 联接和符号链接。
@@ -334,8 +334,18 @@ fn confirmed(
 
 /// 定位、打开或移除前的共同复核。允许打开已锁定的工作树；移除方另行检查锁、改动和确认范围。
 pub fn verify(project: &Path, expected: &str, path: &str, token: &str) -> Result<Entry, String> {
+    pin(project, expected, path, token).map(|(entry, _)| entry)
+}
+
+/// 需要读取、打开或登记目标时，调用方持有句柄直至本次操作结束，避免验证后目录被换走。
+pub(crate) fn pin(
+    project: &Path,
+    expected: &str,
+    path: &str,
+    token: &str,
+) -> Result<(Entry, Checkout), String> {
     let location = Location::discover(project)?;
-    confirmed(project, expected, &location, path, token).map(|(entry, _)| entry)
+    confirmed(project, expected, &location, path, token)
 }
 
 /// 调用方确认锁定或解锁后提交期望的新状态。仓库级互斥覆盖重新定位和 Git 命令，
