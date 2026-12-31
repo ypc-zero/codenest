@@ -21,6 +21,99 @@ fn head(fixture: &Fixture) -> String {
     fixture.git(&["rev-parse", "HEAD"]).trim().to_owned()
 }
 
+/// 离线构造远端引用和符号别名，地址不可访问，确保读取不依赖服务器。
+fn remote_fixture() -> Fixture {
+    let fixture = branch_fixture();
+    fixture.git(&["remote", "add", "origin", "https://example.invalid/offline"]);
+    fixture.git(&["update-ref", REMOTE, "HEAD"]);
+    fixture.git(&["symbolic-ref", "refs/remotes/origin/HEAD", REMOTE]);
+    fixture
+}
+
+/// 固定多层级远端引用，所有写入请求均使用完整名称。
+const REMOTE: &str = "refs/remotes/origin/feature/x";
+
+/// 同名未关联分支不能误绑。异名新建从远端起步，已有分支切换保留本地独有提交。
+#[test]
+fn remote_switch_preserves_local_tip() {
+    let f = remote_fixture();
+    let root = &f.0;
+    let oid = head(&f);
+    f.git(&["branch", "feature/x"]);
+    f.git(&["commit", "--allow-empty", "-m", "前进"]);
+    let expected = token(root);
+    let rows = branches::remote_list(root, &expected).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].branch, "feature/x");
+    assert!(rows[0].tracking.is_empty());
+    assert!(branches::switch_tracking(
+        root,
+        &expected,
+        "feature/x",
+        false,
+        Some(&oid),
+        REMOTE,
+        &oid
+    )
+    .is_err());
+    assert_eq!(
+        branches::switch_tracking(root, &expected, "mine", true, None, REMOTE, &oid).unwrap(),
+        None
+    );
+    assert_eq!(head(&f), oid);
+    assert_eq!(
+        f.git(&["rev-parse", "--symbolic-full-name", "@{u}"]).trim(),
+        REMOTE
+    );
+    f.git(&["commit", "--allow-empty", "-m", "本地"]);
+    let local = head(&f);
+    f.git(&["switch", "main"]);
+    let expected = token(root);
+    assert!(
+        branches::switch_tracking(root, &expected, "mine", false, Some(&oid), REMOTE, &oid)
+            .is_err()
+    );
+    assert_eq!(
+        branches::switch_tracking(root, &expected, "mine", false, Some(&local), REMOTE, &oid)
+            .unwrap(),
+        None
+    );
+    assert_eq!(head(&f), local);
+}
+
+/// 确认后工作区、公共配置锁、工作树占用、跟踪关系或远端提交改变，原检出必须保持不动。
+#[test]
+fn remote_switch_rejects_stale_or_unsafe_targets() {
+    let f = remote_fixture();
+    let root = &f.0;
+    let oid = head(&f);
+    f.git(&["branch", "--track", "mine", REMOTE]);
+    f.git(&["commit", "--allow-empty", "-m", "另一个提交"]);
+    let expected = token(root);
+    let create = || branches::switch_tracking(root, &expected, "new", true, None, REMOTE, &oid);
+    let switch =
+        || branches::switch_tracking(root, &expected, "mine", false, Some(&oid), REMOTE, &oid);
+    fs::write(root.join("dirty"), "保留").unwrap();
+    assert!(create().is_err());
+    fs::remove_file(root.join("dirty")).unwrap();
+    fs::write(root.join(".git/config.lock"), "锁").unwrap();
+    assert!(create().is_err());
+    fs::remove_file(root.join(".git/config.lock")).unwrap();
+    let outside = Fixture::new();
+    let linked = outside.0.join("linked");
+    f.git(&["worktree", "add", linked.to_str().unwrap(), "mine"]);
+    let rows = branches::remote_list(root, &expected).unwrap();
+    assert!(rows[0].tracking[0].worktree_path.is_some());
+    assert!(switch().is_err());
+    f.git(&["worktree", "remove", linked.to_str().unwrap()]);
+    f.git(&["branch", "--unset-upstream", "mine"]);
+    assert!(switch().is_err());
+    f.git(&["update-ref", REMOTE, "HEAD"]);
+    assert!(create().is_err());
+    assert_eq!(f.git(&["branch", "--show-current"]).trim(), "main");
+    assert!(f.git(&["branch", "--list", "new"]).is_empty());
+}
+
 /// 普通切换前从真实分支清单取目标版本，模拟两次桌面命令的调用顺序。
 fn select(project: &Path, name: &str) -> Result<Option<String>, String> {
     let expected = token(project);

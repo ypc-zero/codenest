@@ -603,6 +603,46 @@ async fn git_local_branches(
     .await
 }
 
+/// 仅在资源栏请求时枚举本机远端引用，不发起获取。
+#[tauri::command]
+async fn git_remote_branches(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<Vec<git::branches::RemoteBranch>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::branches::remote_list(&dir, &expected)
+    })
+    .await
+}
+
+/// 远端和已有本地目标各自固定提交，新建时只接受远端起点。
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn git_switch_tracking_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    create: bool,
+    target_oid: Option<String>,
+    remote_ref: String,
+    remote_oid: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::branches::switch_tracking(
+            &dir,
+            &expected,
+            &name,
+            create,
+            target_oid.as_deref(),
+            &remote_ref,
+            &remote_oid,
+        )
+    })
+    .await
+}
+
 /// 切换已核对的本地分支，或从当前 HEAD 新建并切换。已切换但钩子异常时返回可展示的警告。
 #[tauri::command]
 async fn git_switch_branch(
@@ -1219,6 +1259,8 @@ pub fn run() {
             git_fetch_remote,
             git_cancel_fetch,
             git_local_branches,
+            git_remote_branches,
+            git_switch_tracking_branch,
             git_switch_branch,
             git_history_refs,
             git_history_page,
