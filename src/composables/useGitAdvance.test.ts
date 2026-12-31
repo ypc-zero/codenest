@@ -5,7 +5,7 @@ import type { GitMergePreview } from '@/lib/gitMerge'
 import type { GitRepository } from '@/lib/git'
 import { loadCommitDetail, loadCommitDiff, type HistoryCommit, type HistoryFile, type HistoryPage } from '@/lib/gitHistory'
 import {
-  previewGitAdvance, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
+  previewGitAdvance, previewGitBranch, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, type AdvancePreview,
 } from '@/lib/gitAdvance'
 import { cancelGitPush, previewGitPublish, previewGitPush, type PublishRequest, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitAdvance } from './useGitAdvance'
@@ -14,7 +14,7 @@ import { useGitAdvance } from './useGitAdvance'
 vi.mock('@/lib/git', () => ({ previewGit: false }))
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn(), invoke: vi.fn() }))
 vi.mock('@/lib/gitAdvance', () => ({
-  previewGitAdvance: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
+  previewGitAdvance: vi.fn(), previewGitBranch: vi.fn(), loadIncomingDiff: vi.fn(), loadIncomingFiles: vi.fn(), loadIncomingPage: vi.fn(),
 }))
 vi.mock('@/lib/gitHistory', () => ({ loadCommitDetail: vi.fn(), loadCommitDiff: vi.fn() }))
 vi.mock('@/lib/gitPush', () => ({ previewGitPush: vi.fn(), previewGitPublish: vi.fn(), cancelGitPush: vi.fn() }))
@@ -132,6 +132,67 @@ describe('上游与推送预览和确认', () => {
       oid, parent, parents: tip.parents, files: [file], message: '详情',
     }))
     vi.mocked(loadCommitDiff).mockResolvedValue({ kind: 'patch', content: '逐次变化' })
+  })
+
+  it('远端跟踪引用刷新后保留原提交，旧确认与目标漂移均不能快进', async () => {
+    const { state, revision, fastForward, dispose } = setup()
+    /** 复用两条提交的单向样本，所选引用是来源，当前分支是接收方。 */
+    const reference = 'refs/remotes/mirror/topic'
+    const comparison = { ...outgoing.comparison, reference }
+    const view = { ...preview, upstream: reference, comparison }
+    vi.mocked(previewGitBranch).mockResolvedValue(view)
+    await state.inspectBranch(reference, comparison.target)
+    state.review()
+    expect(state.confirming.value).toBe(true)
+    revision.value++
+    await state.confirm()
+    expect(fastForward).not.toHaveBeenCalled()
+    vi.mocked(previewGitBranch).mockResolvedValueOnce({ ...view, comparison: { ...comparison, target: '4'.repeat(40) } })
+    await state.inspect(true)
+    expect(state.preview.value).toBeNull()
+    await state.inspect(true)
+    expect(previewGitBranch).toHaveBeenLastCalledWith('甲', repo.writeToken, reference, comparison.target)
+    state.review()
+    await state.confirm()
+    expect(fastForward).toHaveBeenCalledExactlyOnceWith({ expected: repo.writeToken, token: preview.token, reference, target: comparison.target })
+    expect(previewGitAdvance).not.toHaveBeenCalled()
+    expect(previewGitPush).not.toHaveBeenCalled()
+    dispose()
+  })
+
+  it('当前分支单向领先时必须收到反向范围，只读展示本地独有提交与净变化', async () => {
+    const { state, dispose } = setup()
+    const { advance, upstream, local } = mockDivergence(upstreamOid)
+    /** 故意保留快进令牌，确保领先状态不会误开放任何写入口。 */
+    const reference = 'refs/heads/topic'
+    const view = { ...advance, upstream: reference, behind: 0, comparison: { ...upstream, reference } }
+    vi.mocked(previewGitBranch).mockResolvedValueOnce({ ...view, reverse: null }).mockResolvedValue(view)
+    await state.inspectBranch(reference, upstreamOid)
+    expect(state.preview.value).toBeNull()
+    await state.inspect(true)
+    expect(state.side.value).toBe('local')
+    expect(state.commits.value).toEqual([localTip])
+    expect(loadIncomingFiles).toHaveBeenCalledWith('甲', local)
+    expect(state.canPreviewMerge.value || state.canConfirm.value).toBe(false)
+    dispose()
+  })
+
+  it('分叉后浏览当前侧，预检与合并仍透传所选引用和主方向', async () => {
+    const { state, applyMerge, dispose } = setup()
+    const { advance, upstream } = mockDivergence()
+    /** 保留原生签发的对象身份，模拟分页按快照读取。 */
+    const reference = 'refs/heads/topic'
+    const comparison = Object.assign(upstream, { reference })
+    vi.mocked(previewGitBranch).mockResolvedValue({ ...advance, upstream: reference, comparison })
+    vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, upstream: reference, outcome: 'clean', confirmation })
+    await state.inspectBranch(reference, upstreamOid)
+    await state.switchSide('local')
+    await state.checkMerge()
+    expect(invoke).toHaveBeenCalledWith('git_merge_preview', { projectId: '甲', expected: repo.writeToken, comparison })
+    state.review()
+    await state.confirm()
+    expect(applyMerge).toHaveBeenCalledExactlyOnceWith({ expected: repo.writeToken, comparison, token: confirmation.token })
+    dispose()
   })
 
   it('首次发布从空树展示整批文件，翻页、查看详情和返回均不写入，确认只使用本次发布选择', async () => {
