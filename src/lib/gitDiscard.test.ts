@@ -83,4 +83,26 @@ describe('隔离的丢弃回执', () => {
     disk.set(name, JSON.stringify([null, {}, { ...review, path: 2 }, review, review]))
     expect(discardHistory(name)).toEqual([{ path: review.path, key: review.key, backup: review.backup }])
   })
+
+  it('读取暂时失败时不覆盖旧记录，恢复后能逐个还原键相同的不同文件', () => {
+    const name = discardHistoryKey('暂时不可读', review.root)
+    const another = { path: '另一个文件', key: review.key, backup: '另一原件' }
+    expect(recordDiscard(name, review, false)).toBe(true)
+    const read = localStorage.getItem
+    localStorage.getItem = () => { throw new Error('读取被拒绝') }
+    expect(recordDiscard(name, another, false)).toBe(false)
+    expect(discardHistory(name)).toEqual([another])
+    expect(disk.get(name)).not.toContain(another.path)
+    localStorage.getItem = read
+    expect(discardHistory(name).map(item => item.path)).toEqual([another.path, review.path])
+    expect(recordDiscard(name, another, true)).toBe(true)
+    expect(discardHistory(name).map(item => item.path)).toEqual([review.path])
+    const remove = localStorage.removeItem
+    localStorage.removeItem = () => { throw new Error('移除被拒绝') }
+    expect(recordDiscard(name, review, true)).toBe(false)
+    expect(discardHistory(name)).toEqual([])
+    localStorage.removeItem = remove
+    expect(recordDiscard(name, another, false)).toBe(true)
+    expect(discardHistory(name)).toEqual([another])
+  })
 })

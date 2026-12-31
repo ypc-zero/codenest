@@ -1,6 +1,9 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
 import { useGitPartial, type PartialReview } from './useGitPartial'
 import { applyGitPartial } from '@/lib/gitPartial'
+import { useGitDiscard } from './useGitDiscard'
+import { applyGitDiscard, type DiscardReview } from '@/lib/gitDiscard'
+import { discardHistoryKey, recordDiscard } from '@/lib/gitDiscardHistory'
 import {
   commitGitStaged, loadGitConflictDetail, loadGitDiff, loadGitRepository, setGitStaged,
   type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
@@ -39,7 +42,7 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'tag' | 'stash' | 'worktree' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
+type WriteKind = 'stage' | 'unstage' | 'discard' | 'commit' | 'branch' | 'tag' | 'stash' | 'worktree' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
 const previewLabels = { advance: '快进', merge: '合并', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
@@ -111,6 +114,13 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       || writing.value || peerWriting.value || (isVisible && !isVisible())) return null
     return { projectId, repo, change, diff: diff.value }
   })
+  /** 还原仅依赖当前仓库，不要求文件仍在列表。操作中、冲突和其他标签写入期间一律撤销。 */
+  const discard = useGitDiscard(() => {
+    const repo = repository.value
+    if (!repo?.writeToken || !repo.root || repo.mergeState || repo.stashConflict || conflicted.value
+      || repositoryLoading.value || writing.value || peerWriting.value || (isVisible && !isVisible())) return null
+    return { projectId, repo, change: selected.value }
+  }, fineStage)
   /** 输入只更新当前项目的草稿，本地提交成功后才删除所提交的那份文本。 */
   const message = computed({
     get: () => drafts.get(contextKey.value) ?? '',
@@ -122,6 +132,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 普通差异和冲突详情共用请求编号。等待读回时可保留列表选择，但不保留旧内容或错误。 */
   function resetPreview(loading = false) {
+    discard.cancel()
     cancelConflictReview()
     diff.value = null
     conflict.value = null
@@ -317,7 +328,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        completedWithWarning = updatesTracking || kind === 'merge' || kind === 'tag' || kind === 'stash' || kind === 'worktree'
+        completedWithWarning = updatesTracking || kind === 'merge' || kind === 'tag' || kind === 'stash' || kind === 'worktree' || kind === 'discard'
         // 首次发布的原生警告已说明成功，原样呈现即可，避免让用户误以为发生了第二次推送。
         result = kind === 'merge' ? result + warning + ' ' + verifyMerge
           : kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
@@ -333,7 +344,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
     /** 先保存提示及其状态，再通知可能已重新打开的同一项目，不能把跟踪警告改成失败。 */
     const outcome: WriteFeedback = completedWithWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
-    if (version !== contextVersion && (attention || kind === 'merge' || kind === 'conflict')) unreadWriteFeedback.set(key, outcome)
+    if (version !== contextVersion && (attention || kind === 'merge' || kind === 'conflict' || kind === 'discard')) unreadWriteFeedback.set(key, outcome)
     /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
     const trackingOnly = kind === 'fetch' || kind === 'tag' || kind === 'stash' || kind === 'worktree' || updatesTracking
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly
@@ -651,6 +662,34 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     return stageChange(selected.value, review)
   }
 
+  /** 只执行用户确认的单文件覆盖。先固定项目和工作树，避免切仓后把异步回执记到新仓库。 */
+  async function confirmDiscard(review: DiscardReview) {
+    const request = discard.consume(review)
+    if (!request) return false
+    const id = projectId
+    const revision = diffRequest
+    const history = discardHistoryKey(id, review.root)
+    const location = ' 明文备份位置：' + review.backup
+    const success = (review.restore ? '已还原丢弃前的文件' : '已丢弃所选未暂存改动')
+      + '「' + request.path + '」。暂存区保持不变。' + location
+    return write('discard', async () => {
+      if (revision !== diffRequest || id !== projectId || repository.value?.root !== review.root
+        || repository.value.writeToken !== request.expected || (isVisible && !isVisible())) {
+        throw new Error('项目或文件已变化，请重新核对。')
+      }
+      try {
+        const receipt = await applyGitDiscard(id, request, review)
+        // 后端已写入，记录失败只能提示手动保留路径，不能以失败为由再次执行。
+        if (!recordDiscard(history, { path: request.path, key: receipt.key, backup: receipt.backup }, receipt.restore)) {
+          return success + ' 本机无法保存还原记录的变化，请记下备份路径，重启后列表可能不完整或已过期。'
+        }
+      } catch (cause) {
+        const reason = cause instanceof Error ? cause.message : String(cause)
+        throw reason + (review.restore ? location : ' 请核对文件和预览中的备份位置：' + review.backup)
+      }
+    }, success)
+  }
+
   /** 提交必须同时绑定用户看到的暂存区与身份，缺任一版本都不向桌面端发送命令。 */
   async function commit(identityExpected: string) {
     const repo = repository.value
@@ -662,7 +701,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 等待后台仓库读回时仅记录最后一次点选，由队列末次结果重新匹配路径和层。 */
   async function select(change: GitChange) {
-    if (writing.value === 'conflict' || !repository.value?.changes.includes(change)) return
+    if (writing.value === 'conflict' || writing.value === 'discard' || !repository.value?.changes.includes(change)) return
     // 已选中的冲突已有完整详情或正在请求，再次按回车只需回到版本切换器。
     if (change.status === 'U' && (diffLoading.value || conflict.value)
       && selected.value?.status === 'U' && selected.value.path === change.path) return
@@ -715,6 +754,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 离开视图时使在途查询失效，避免销毁后触发刷新选中文件的后续查询。 */
   function dispose() {
+    discard.dispose()
     fineStage.dispose()
     stopVisibility?.()
     stopUpdates?.()
@@ -724,7 +764,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   }
 
   return {
-    fineStage, confirmPartial,
+    fineStage, confirmPartial, discard, confirmDiscard,
     repository, directory, repositoryLoading, repositoryError, selected, diff, conflict, diffLoading, diffError,
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,

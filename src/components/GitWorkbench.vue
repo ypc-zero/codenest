@@ -27,6 +27,7 @@ import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
 import GitTagDialog from './GitTagDialog.vue'
 import type { TagRequest, TagTarget } from '@/lib/gitTags'
 import type { StashRequest, StashTarget } from '@/lib/gitStash'
+import type { DiscardBackup } from '@/lib/gitDiscard'
 import type { WorktreeRequest, WorktreeTarget } from '@/lib/gitWorktrees'
 /** 工作树管理按需加载，项目总览不承担详情页开销。 */
 const GitWorktreeDialog = defineAsyncComponent(() => import('./GitWorktreeDialog.vue'))
@@ -68,7 +69,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
   return tool ? [tool] : []
 }))
 const {
-  fineStage, confirmPartial,
+  fineStage, confirmPartial, discard, confirmDiscard,
   repository, directory, repositoryError, repositoryLoading, diff, conflict, diffError, diffLoading, selected,
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
@@ -171,8 +172,43 @@ const writeDisabled = computed(() => previewGit || updating.value || !!mergeStat
 /** 只有当前可操作的改动页保留精细选择，切到历史或被上层对话框覆盖时撤销旧确认。 */
 const partialActive = computed(() => props.active && props.visible && currentView.value === 'changes'
   && !writeDisabled.value && !conflicted.value && !!repository.value?.writeToken)
-const { selection: picks, review: partialReview, loading: preparing, unavailable, error: partialError } = fineStage
-watch(partialActive, active => { if (!active) fineStage.reset() }, { flush: 'sync' })
+const { selection: picks, review: partialReview, loading: preparing, unavailable, error: partialError, allSelected } = fineStage
+/** 丢弃与还原复用精细暂存入口和焦点，独立核对实际写入的差异。 */
+const { backups, loading: checkingDiscard, review: discardReview, error: discardError } = discard
+/** 还原入口位于改动列表外，关闭核对时只有原按钮仍可见才返回。 */
+let restoreTrigger: HTMLButtonElement | undefined
+
+/** 窗口失焦、切到历史或其他标签后，连同在途的还原预览一起撤销。 */
+function resetSelection() {
+  restoreTrigger = undefined
+  discard.cancel()
+  fineStage.reset()
+}
+watch(partialActive, active => { if (!active) resetSelection() }, { flush: 'sync' })
+
+/** 还原不能沿用当前文件的选区。备份路径只供人工查看，预览由后端按键查找。 */
+function inspectRestore(event: MouseEvent, entry: DiscardBackup) {
+  if (!partialActive.value || checkingDiscard.value || discardReview.value || picks.value || preparing.value) return
+  restoreTrigger = event.currentTarget as HTMLButtonElement
+  void discard.inspect(entry)
+}
+
+/** 关闭时仅恢复本次操作的来源焦点，切仓、失焦或确认写入后不抢焦点。 */
+function focusDiscard() {
+  if (!partialActive.value || checkingDiscard.value || discardReview.value || !document.hasFocus()) return
+  const trigger = restoreTrigger
+  restoreTrigger = undefined
+  if (picks.value) focusPartial()
+  else if (trigger?.isConnected && !trigger.disabled && trigger.offsetHeight) trigger.focus({ preventScroll: true })
+}
+
+/** 异步弹窗分块尚未挂载时，Esc 也能撤销在途核对。弹窗打开后的 Esc 由 Reka 处理。 */
+function cancelPending(event: KeyboardEvent) {
+  if (!checkingDiscard.value && !discardReview.value) return
+  event.preventDefault()
+  event.stopPropagation()
+  discard.cancel()
+}
 /** 入口在读取期间变为取消按钮，用户已移开焦点时不抢回焦点。 */
 const partialEntry = ref<HTMLButtonElement>()
 // 在 Vue 卸载入口之前记录焦点归属；等 start 返回后入口可能已被移除。
@@ -182,14 +218,14 @@ watch(picks, (value, previous) => {
 
 /** 从确认框返回选择时定位上次操作的块或行，已切仓、刷新或完成写入则保持原焦点。 */
 function focusPartial() {
-  if (partialActive.value && picks.value && !partialReview.value) {
+  if (partialActive.value && picks.value && !partialReview.value && !checkingDiscard.value && !discardReview.value) {
     fileSplit.value?.querySelector<HTMLInputElement>('[data-pick][tabindex="0"]')?.focus()
   }
 }
 
 /** 主动取消才将焦点交回入口，窗口失焦和切仓只销毁内存中的预览。 */
 async function exitPartial() {
-  fineStage.reset()
+  resetSelection()
   await nextTick()
   if (partialActive.value) partialEntry.value?.focus({ preventScroll: true })
 }
@@ -594,11 +630,11 @@ function syncOnFocus() {
 }
 onMounted(() => {
   window.addEventListener('focus', syncOnFocus)
-  window.addEventListener('blur', fineStage.reset)
+  window.addEventListener('blur', resetSelection)
 })
 onUnmounted(() => {
   window.removeEventListener('focus', syncOnFocus)
-  window.removeEventListener('blur', fineStage.reset)
+  window.removeEventListener('blur', resetSelection)
   identityState.reset()
   remoteState.reset()
   advanceState.reset()
@@ -656,6 +692,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
     <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">{{ aborting ? '正在保护文件并中止合并…' : '正在核对并更新合并现场…' }}</p>
     <p v-else-if="writing === 'conflict' && !feedback" class="write-result" role="status">正在更新冲突文件，请勿同时编辑…</p>
+    <p v-else-if="writing === 'discard' && !feedback" class="write-result" role="status">正在复核并覆盖工作区文件，请勿同时编辑…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>
@@ -680,7 +717,17 @@ onUnmounted(() => {
       </button>
     </div>
     <p v-if="repositoryError && currentView === 'history'" class="write-result" role="alert">工作树状态未更新，{{ repositoryError }}</p>
-    <div v-show="currentView === 'changes'" class="changes-view">
+    <div v-show="currentView === 'changes'" class="changes-view" @keydown.esc.capture="cancelPending">
+      <details v-if="!previewGit && backups.length" class="discard-history">
+        <summary data-discard-history>还原丢弃 · {{ backups.length }}</summary>
+        <p v-if="picks || preparing">请先退出选择，再预览还原。</p>
+        <div v-for="entry in backups" :key="JSON.stringify([entry.path, entry.key, entry.backup])" class="backup-row">
+          <div><bdi class="mono">{{ entry.path }}</bdi><br />明文备份　<bdi class="mono">{{ entry.backup }}</bdi></div>
+          <button type="button" class="btn xs" aria-haspopup="dialog" :data-discard-restore="entry.path"
+            :disabled="!partialActive || !!picks || preparing" @click="inspectRestore($event, entry)">预览还原</button>
+        </div>
+      </details>
+      <p v-if="discardError" class="write-result" role="alert">{{ discardError }}</p>
       <div v-if="mergeState" class="merge-notice" :class="{ recovery: mergeState.phase === 'recovery' }"
         :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
@@ -729,7 +776,7 @@ onUnmounted(() => {
                 <h3 class="layer-hd">{{ group.title }}<span class="tab-num">{{ group.changes.length }}</span></h3>
                 <div v-for="change in group.changes.slice(0, limits[group.layer])" :key="change.path" class="g-file"
                   :class="{ active: selected === change }" @contextmenu.prevent="showMenu($event, change)">
-                  <button type="button" class="g-file-btn" :aria-pressed="selected === change" :disabled="writing === 'conflict'"
+                  <button type="button" class="g-file-btn" :aria-pressed="selected === change" :disabled="writing === 'conflict' || writing === 'discard'"
                     :title="change.originalPath ? change.originalPath + ' → ' + change.path : change.path" @click="inspectFile($event, change)">
                     <span :class="['st-chip', change.status === '?' ? 'Q' : change.status]" :aria-label="statuses[change.status] || change.status">{{ change.status }}</span>
                     <span class="g-file-name">{{ change.path }}</span>
@@ -784,8 +831,14 @@ onUnmounted(() => {
                 <span v-else-if="unavailable" role="status">{{ unavailable }}</span>
                 <template v-else-if="picks">
                   <span role="status">已选 {{ picks.selected.size }} 行</span>
-                  <span class="keys">↑↓ 移动 · 空格选择 · Ctrl+Enter 预览</span>
+                  <span class="keys">↑↓ 移动 · 空格选择 · Ctrl+Enter 预览{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</span>
+                  <button v-if="selected.layer === 'unstaged'" class="btn xs" type="button" data-partial-all
+                    @click="fineStage.toggleAll">{{ allSelected ? '清空选择' : '全选改动' }}</button>
                   <button class="btn xs" type="button" @click="exitPartial">取消选择</button>
+                  <button v-if="selected.layer === 'unstaged' && selected.status === 'M' && !repository.stashConflict"
+                    class="btn xs danger" type="button" aria-haspopup="dialog" data-discard-review
+                    :disabled="!picks.selected.size || !partialActive" :aria-busy="checkingDiscard"
+                    @click="discard.inspect()">预览丢弃</button>
                   <button class="btn xs primary" type="button" aria-haspopup="dialog" :disabled="!picks.selected.size || !partialActive"
                     @click="fineStage.inspect">{{ selected.layer === 'staged' ? '预览取消暂存' : '预览暂存' }}</button>
                 </template>
@@ -821,6 +874,9 @@ onUnmounted(() => {
     <GitIdentityDialog :state="identityState" />
     <GitPartialDialog v-if="partialActive && partialReview" :review="partialReview"
       @cancel="partialReview = undefined" @confirm="partialActive && confirmPartial($event)" @restore-focus="focusPartial" />
+    <GitPartialDialog v-if="partialActive && (checkingDiscard || discardReview)" :review="discardReview"
+      :scope="allSelected ? '整文件' : '所选 ' + picks?.selected.size + ' 行'"
+      @cancel="discard.cancel" @confirm-discard="partialActive && confirmDiscard($event)" @restore-focus="focusDiscard" />
     <GitConflictWriteDialog v-if="conflictActive && conflictReview" :review="conflictReview"
       @cancel="cancelConflictReview" @confirm="conflictActive && confirmConflict($event)"
       @restore-focus="conflictActive && !conflictReview && fileSplit?.querySelector<HTMLButtonElement>('[data-conflict-review]')?.focus()" />
@@ -865,6 +921,13 @@ onUnmounted(() => {
 .git-bar-l { flex: 1; min-width: 0; }
 .git-bar-l strong, .diff-hd .mono { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .changes-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.discard-history { flex: none; max-height: 24vh; overflow: auto; border-bottom: 1px solid var(--line);
+  padding: 5px 11px; color: var(--ink-2); font-size: 12px; }
+.discard-history summary { width: fit-content; color: var(--ink); cursor: pointer; }
+.backup-row { display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 6px 0; border-top: 1px solid var(--line); }
+.backup-row div { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; user-select: text; }
+.backup-row button { flex: none; }
 .merge-notice { display: flex; align-items: flex-start; gap: 7px; flex: none; padding: 7px 11px; background: var(--warn-bg); color: var(--warn-ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .merge-notice .ic { flex: none; margin-top: 2px; }
 .merge-notice p { margin: 1px 0 0; }
