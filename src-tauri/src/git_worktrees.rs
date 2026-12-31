@@ -140,6 +140,15 @@ fn parse(data: &str, location: &Location) -> Result<Vec<Entry>, String> {
 /// 拒绝中途折返，防止 link/../ 从联接目标的上级目录继续解析。
 fn resolve(base: &Path, pointer: &Path) -> Result<PathBuf, String> {
     let mut parts = pointer.components();
+    // Windows 的 \dir 和 C:dir 依赖进程所在盘符或当前目录，不能拼成看似匹配的路径。
+    if !pointer.is_absolute()
+        && matches!(
+            parts.clone().next(),
+            Some(Component::Prefix(_) | Component::RootDir)
+        )
+    {
+        return Err(STALE.into());
+    }
     let mut parent = base;
     while parts.clone().next() == Some(Component::ParentDir) {
         parent = parent.parent().ok_or(STALE)?;
@@ -214,10 +223,20 @@ fn checkout(
         }
         // Git 可能将断开的 locked 链接当作未锁定。仅允许确实缺失或普通的独立文件。
         let lock = merge_backup::original(&dir, "locked", ERROR_LIMIT)?;
-        if lock.is_some() != entry.locked {
-            return Err(STALE.into());
+        match lock {
+            Some(bytes) if entry.locked => {
+                // 不能只比较原因。同一原因的新锁可能由其他用户创建，原确认不能用于解锁它。
+                let (file, id) = merge_backup::open_checked(&dir.join("locked"), false, false)?;
+                let metadata = file.metadata().map_err(|_| STALE)?;
+                let reason = std::str::from_utf8(&bytes).map_err(|_| STALE)?.trim_ascii();
+                if reason.contains('\0') || reason != entry.reason.as_deref().unwrap_or_default() {
+                    return Err(STALE.into());
+                }
+                (id, metadata.modified().ok(), bytes).hash(version);
+            }
+            None if !entry.locked => {}
+            _ => return Err(STALE.into()),
         }
-        lock.hash(version);
     }
     dir.hash(version);
     handle_identity(&tree.directory)?.hash(version);
@@ -246,6 +265,8 @@ fn stamp(location: &Location, expected: &str, entry: &mut Entry) -> Option<Check
     let mut version = VERSIONS.build_hasher();
     let checkout = checkout(location, entry, &mut version).ok();
     entry.available = checkout.is_some();
+    // 同一记录在目标 Git 查询结束后会再次核对，已有令牌本身不参与版本计算。
+    entry.token.clear();
     (location, expected, &*entry).hash(&mut version);
     entry.token = format!("{:016x}", version.finish());
     checkout
@@ -302,7 +323,13 @@ fn confirmed(
     {
         return Err(STALE.into());
     }
-    Ok((entry, checkout))
+    // 查询目标引用期间其他客户端可能重写锁或管理指针。保留第一轮目录句柄，
+    // 最后再按同一份清单核对文件系统，不再扫描工作区或启动新的 Git 进程。
+    let checked = stamp(location, expected, &mut entry).ok_or(STALE)?;
+    if entry.token != token {
+        return Err(STALE.into());
+    }
+    Ok((entry, checked))
 }
 
 /// 定位、打开或移除前的共同复核。允许打开已锁定的工作树；移除方另行检查锁、改动和确认范围。
@@ -332,11 +359,14 @@ pub fn set_locked(
     }
     let mut cmd = git_command(&location.root);
     cmd.args(["worktree", if locked { "lock" } else { "unlock" }]);
-    if locked && !reason.trim().is_empty() {
-        if reason.len() > ERROR_LIMIT || reason.chars().any(hidden) {
+    if locked {
+        // Git 写入锁原因时还会追加换行，必须为它保留读取空间。
+        if reason.len() >= ERROR_LIMIT || reason.chars().any(hidden) {
             return Err("锁定原因过长或包含不可见字符，请修改后重试。".into());
         }
-        cmd.arg("--reason").arg(reason.trim());
+        if !reason.trim().is_empty() {
+            cmd.arg("--reason").arg(reason.trim());
+        }
     }
     cmd.arg("--").arg(&entry.path);
     let warning = execute(cmd, None)?;
