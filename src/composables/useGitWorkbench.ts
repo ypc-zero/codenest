@@ -1,4 +1,6 @@
 import { computed, reactive, ref, shallowRef, watch } from 'vue'
+import { useGitPartial, type PartialReview } from './useGitPartial'
+import { applyGitPartial } from '@/lib/gitPartial'
 import {
   commitGitStaged, loadGitConflictDetail, loadGitDiff, loadGitRepository, setGitStaged,
   type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
@@ -100,6 +102,15 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   /** 一个文件同时存在两层改动时，只统计确实展示在已暂存分组里的那一项。 */
   const stagedCount = computed(() => repository.value?.changes.filter(change => change.layer === 'staged').length ?? 0)
   const conflicted = computed(() => repository.value?.changes.some(change => change.status === 'U') ?? false)
+  /** 精细选择与原始预览共存。后台重读一开始即失效，即便缓存暂存补丁或读回相同令牌也不恢复。 */
+  const fineStage = useGitPartial(() => {
+    const repo = repository.value
+    const change = selected.value
+    if (!repo?.writeToken || !change || !diff.value || !repo.changes.includes(change)
+      || repo.mergeState || conflicted.value || repositoryLoading.value || diffLoading.value
+      || writing.value || peerWriting.value || (isVisible && !isVisible())) return null
+    return { projectId, repo, change, diff: diff.value }
+  })
   /** 输入只更新当前项目的草稿，本地提交成功后才删除所提交的那份文本。 */
   const message = computed({
     get: () => drafts.get(contextKey.value) ?? '',
@@ -613,14 +624,31 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     return write('branch', () => manageGitBranch(id, repo.root, request), result)
   }
 
-  /** 使用界面中的原始层和旧路径处理一个文件，包括暂存的重命名。 */
-  async function toggleStaged(change: GitChange) {
+  /** 两种暂存共用方向、写入互斥与读回。只有传入整文件模式时才允许执行整文件命令。 */
+  async function stageChange(change: GitChange, mode: 'file' | PartialReview) {
     const repo = repository.value
     if (!repo || change.status === 'U' || !repo.changes.includes(change)) return
     const id = projectId
     const removing = change.layer === 'staged'
+    if (mode !== 'file') {
+      const request = fineStage.consume(mode)
+      if (!request) return false
+      return write(removing ? 'unstage' : 'stage', () => applyGitPartial(id, request),
+        (removing ? '已取消暂存' : '已暂存') + '所选 ' + mode.selection.selected.size + ' 行：' + change.path, change)
+    }
     await write(removing ? 'unstage' : 'stage', () => setGitStaged(id, change, repo.writeToken),
       removing ? `已取消暂存：${change.path}` : `已暂存：${change.path}`, change)
+  }
+
+  /** 保持文件列表、右键菜单及详情栏原有调用签名，重命名仍保留原始路径。 */
+  function toggleStaged(change: GitChange) {
+    return stageChange(change, 'file')
+  }
+
+  /** 仅接受当前确认弹窗。旧事件、重复确认或已撤销的预览不会转成整文件操作。 */
+  function confirmPartial(review: PartialReview) {
+    if (!selected.value || review !== fineStage.review.value) return false
+    return stageChange(selected.value, review)
   }
 
   /** 提交必须同时绑定用户看到的暂存区与身份，缺任一版本都不向桌面端发送命令。 */
@@ -687,6 +715,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
 
   /** 离开视图时使在途查询失效，避免销毁后触发刷新选中文件的后续查询。 */
   function dispose() {
+    fineStage.dispose()
     stopVisibility?.()
     stopUpdates?.()
     ++contextVersion
@@ -695,6 +724,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
   }
 
   return {
+    fineStage, confirmPartial,
     repository, directory, repositoryLoading, repositoryError, selected, diff, conflict, diffLoading, diffError,
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,

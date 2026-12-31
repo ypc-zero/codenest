@@ -7,7 +7,9 @@ describe('工作树与历史差异预览', () => {
     const content = '--- a/app.ts\n+++ b/app.ts\n@@ -5,2 +9,2 @@\n--- 旧值\n+++ 新值\n 同一行\n@@ -12 +20 @@\n+新增'
     const rows = diffRows({ kind: 'patch', content })!
     expect(rows.map(row => row.text).join('\n')).toBe(content)
-    expect(rows.map(row => row.kind)).toEqual(['', '', 'hunk', 'del', 'add', '', 'hunk', 'add'])
+    expect(rows.map(row => row.kind)).toEqual(['', '', 'hunk', 'del', 'add', 'context', 'hunk', 'add'])
+    expect(rows.map(row => row.hunk)).toEqual([undefined, undefined, 0, 0, 0, 0, 1, 1])
+    expect(rows.flatMap(row => row.patchLine ?? [])).toEqual([3, 4, 7])
     expect(rows.map(row => row.number)).toEqual([undefined, undefined, undefined, 5, 9, 10, undefined, 20])
   })
 
