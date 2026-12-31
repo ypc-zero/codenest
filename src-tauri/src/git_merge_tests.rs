@@ -6,6 +6,47 @@ use std::collections::BTreeMap;
 #[path = "git_merge_apply_tests.rs"]
 mod apply_tests;
 
+/// 通过序列化后的完整引用预检并执行两种合并，拒绝替换成同提交的其他来源。
+#[test]
+fn selected_merge_and_conflict_without_tracking() {
+    for conflict in [false, true] {
+        let fixture = diverged(conflict);
+        let root = &fixture.0;
+        fixture.git(&["branch", "--unset-upstream"]);
+        let config = fs::read(root.join(".git/config")).unwrap();
+        let expected = repository(root).unwrap().write_token;
+        let oid = fixture.git(&["rev-parse", "next"]).trim().to_owned();
+        let view = advance::branch_compare(root, &expected, "refs/heads/next", &oid).unwrap();
+        let mut comparison: advance::Comparison =
+            serde_json::from_value(serde_json::to_value(view.comparison).unwrap()).unwrap();
+        assert_eq!(comparison.reference.as_deref(), Some("refs/heads/next"));
+        comparison.reference = Some(UPSTREAM.into());
+        assert!(preview(root, &expected, &comparison).is_err());
+        comparison.reference = Some("refs/heads/next".into());
+        let result = preview(root, &expected, &comparison).unwrap();
+        if conflict {
+            advance::merge::start::apply_start(
+                root,
+                &expected,
+                &comparison,
+                &result.start.unwrap().token,
+            )
+            .unwrap();
+            assert_eq!(fixture.git(&["rev-parse", "MERGE_HEAD"]).trim(), oid);
+        } else {
+            advance::merge::apply(
+                root,
+                &expected,
+                &comparison,
+                &result.confirmation.unwrap().token,
+            )
+            .unwrap();
+            assert_eq!(fixture.git(&["rev-parse", "HEAD^2"]).trim(), oid);
+        }
+        assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+    }
+}
+
 /// 新入口不能绕过已有引用事务钩子，原有无冲突合并则由事务层执行并复核。
 #[test]
 fn start_preserves_reference_hook_policy() {

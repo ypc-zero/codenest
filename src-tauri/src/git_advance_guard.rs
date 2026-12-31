@@ -19,6 +19,15 @@ const CHECKOUT_CONFLICT: &str = "无法确认当前分支仅由这一棵工作�
 /// 按 NUL 分隔的工作树记录配对路径和分支，保留路径中的空格和换行。只有目标分支的持有者需要解析
 /// 真实路径，其他分支对应的离线或待清理工作树不应阻止本次快进。
 pub(super) fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> {
+    protect_branches(root, branch, None)
+}
+
+/// 在同一份工作树清单里复核当前分支的唯一持有者，并拒绝已被检出的指定合并来源。
+pub(super) fn protect_branches(
+    root: &Path,
+    branch: &str,
+    source: Option<&str>,
+) -> Result<(), String> {
     let mut command = git_command(root);
     command.args(["worktree", "list", "--porcelain", "-z"]);
     let bytes = bounded(command, STATUS_LIMIT, "关联工作树清单")?;
@@ -34,6 +43,12 @@ pub(super) fn protect_checkout(root: &Path, branch: &str) -> Result<(), String> 
             .and_then(|field| field.strip_prefix("worktree "))
             .ok_or(CHECKOUT_CONFLICT)?;
         for name in fields.filter_map(|field| field.strip_prefix("branch ")) {
+            if source.is_some_and(|reference| {
+                name == reference
+                    || (cfg!(windows) && name.to_uppercase() == reference.to_uppercase())
+            }) {
+                return Err("所选分支被其他工作树占用，请核对后重试。".into());
+            }
             if name == expected {
                 if owner.replace(Path::new(path)).is_some() {
                     return Err(CHECKOUT_CONFLICT.into());

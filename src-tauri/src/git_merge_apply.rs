@@ -336,7 +336,7 @@ impl Merge<'_> {
             commit,
         )
         .map_err(|_| "合并会影响无法安全核对的文件，请保全改动后重新预检。")?;
-        latest.verify_branch()
+        latest.verify_branch(true)
     }
 
     /// 检出前保存原始字节。只有真实引用、实际索引和磁盘都复核通过才清理备份。
@@ -375,7 +375,7 @@ impl Merge<'_> {
             recovery = Some(backup);
             let diagnostic = execute(command, None).map_err(|_| REVIEW)?;
             verify_checkout(root, plan, commit, edit.command(root, &[]))?;
-            plan.verify_branch().map_err(|_| REVIEW)?;
+            plan.verify_branch(true).map_err(|_| REVIEW)?;
             Ok(!diagnostic.is_empty())
         });
         if !reached(plan, commit) {

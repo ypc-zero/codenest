@@ -73,7 +73,11 @@ fn resolve(
     comparison: &Comparison,
     common: &Path,
 ) -> Result<Plan, String> {
-    let plan = Plan::read(project, expected)?;
+    let selection = comparison
+        .reference
+        .as_deref()
+        .map(|name| (name, comparison.target.as_str()));
+    let plan = Plan::resolve(project, expected, selection)?;
     if plan.common != common
         || plan.ahead == 0
         || plan.behind == 0
@@ -180,8 +184,7 @@ fn check_state(plan: &Plan, comparison: &Comparison, locked: bool) -> Result<(),
         .base
         .as_deref()
         .ok_or("无法确定唯一共同祖先，不能模拟普通合并。")?;
-    plan.verify_branch()
-        .map_err(|_| "请先核实当前分支及唯一、直接的上游引用。")?;
+    plan.verify_branch(locked)?;
     plan.verify_history(root)?;
     let dir = git_directory(root, "--absolute-git-dir")?;
     if plan.snapshot.merge_state.is_some()

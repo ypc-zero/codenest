@@ -264,7 +264,10 @@ fn recheck(
     token: &str,
     git_dir: &Path,
 ) -> Result<(), String> {
-    let latest = Plan::read(project, expected)?;
+    let selection = plan
+        .selected
+        .then_some((plan.pair.reference.as_str(), plan.pair.target.as_str()));
+    let latest = Plan::resolve(project, expected, selection)?;
     let root = Path::new(&latest.snapshot.root);
     if latest.token(project) != token
         || latest.snapshot.changes != plan.snapshot.changes
@@ -282,7 +285,7 @@ fn recheck(
         &latest.pair.head,
         &latest.pair.target,
     )?;
-    latest.verify_branch()
+    latest.verify_branch(true)
 }
 
 /// 固定分支和目标以后再检出。引用更新或索引安装出现意外时只核对、提示，绝不强行重置用户工作树。
@@ -321,7 +324,7 @@ pub(super) fn apply(
             return Err(INTERRUPTED.into());
         }
         // 即使检出较慢，也不能在此期间追加了其他上游时静默移动分支。
-        plan.verify_branch().map_err(|_| INTERRUPTED)?;
+        plan.verify_branch(true).map_err(|_| INTERRUPTED)?;
         Ok(!diagnostic.is_empty())
     });
     let reached = super::at_target(plan);
