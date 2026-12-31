@@ -175,6 +175,8 @@ fn conflicts_keep_original_and_stages() {
     let stack = list(root, &expected).unwrap();
     let oid = &stack.entries[0].oid;
     let reason = apply(root, &expected, &stack.token, 0, oid, true, false).unwrap_err();
+    // 必须经真实应用路径登记，不能仅依赖单独构造的冲突索引。
+    assert!(repository(root).unwrap().stash_conflict);
     assert!(
         reason.contains("改动页") && reason.contains("冲突"),
         "{reason}"
