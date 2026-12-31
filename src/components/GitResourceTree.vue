@@ -43,7 +43,9 @@ function open(item: Branch, confirm = false) {
 /** 输入法组合期间保留候选操作，菜单优先消费 Esc，其余交给外层。 */
 function keyboard(event: KeyboardEvent) {
   clearPending()
-  if (handleResourceKey(event, panel.value, dismiss)) return
+  // 确认页被移除后浏览器可能把焦点移到 body。显式恢复搜索焦点，确保下一次 Esc
+  // 仍在侧栏内部冒泡，由覆盖面板处理并归还焦点到外层触发器。
+  if (handleResourceKey(event, panel.value, focusSearch)) return
   if (panel.value || !['ArrowDown', 'ArrowUp'].includes(event.key)) return
   const buttons = Array.from(list.value?.querySelectorAll<HTMLButtonElement>('button[data-row]') ?? [])
   const current = buttons.indexOf(event.target as HTMLButtonElement)
@@ -171,7 +173,7 @@ onBeforeUnmount(clearPending)
 /* 由父级决定尺寸。列表与确认页分别滚动，路径再长也不撑开左栏。 */
 .resources, .explorer { height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .resources { color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
-.search-box { margin: 8px; flex: none; }
+.search-box { margin: 8px; flex: none; width: auto; }
 .scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 6px 8px; }
 .heading, .entry, [data-row] { display: flex; align-items: center; min-width: 0; }
 .heading { margin-top: 4px; border-top: 1px solid var(--line); font-weight: 600; }

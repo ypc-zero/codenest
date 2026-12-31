@@ -15,9 +15,9 @@ export const minimum = 220
 const initial = 272
 const maximum = 480
 
-/** 右侧保留 720px，避开改动 710px 和历史 690px 的容器断点。 */
+/** 工作台为列表与差异预留 820px，使桌面最小宽度 1024px 下也能进入覆盖模式。 */
 export function dockLimit(space: number) {
-  return Math.min(maximum, Math.floor(space) - 720)
+  return Math.min(maximum, Math.floor(space) - 820)
 }
 
 /** 旧数据、存储禁用和损坏配置都不能阻塞项目导航。 */

@@ -17,7 +17,7 @@ function mount() {
   const active = ref('repo-a')
   resourceDock.available = true
   const dock = session.run(() => useGitResourceDock(() => active.value, ref()))!
-  dock.limit.value = dockLimit(1200)
+  dock.limit.value = dockLimit(1400)
   return { active, ...dock }
 }
 
@@ -30,7 +30,7 @@ it('首次保留项目，重启恢复主动选择，缩放与总览不覆盖宽�
   dock.resize(350)
   await nextTick()
   expect(resourceDock.shown).toBe(true)
-  dock.limit.value = dockLimit(940)
+  dock.limit.value = dockLimit(1040)
   expect(dock.width.value).toBe(220)
   dock.active.value = ''
   await nextTick()
@@ -48,7 +48,7 @@ it('临时覆盖关闭后归还焦点，切仓和普通目录不继承覆盖', a
   const dock = mount()
   const focus = vi.fn()
   dock.trigger.value = { focus } as unknown as HTMLButtonElement
-  dock.limit.value = dockLimit(939)
+  dock.limit.value = dockLimit(1024)
   await nextTick()
   dock.select(true)
   await nextTick()
@@ -80,7 +80,7 @@ it('偏好损坏或无法保存时仍可切换，收窄再放宽恢复资源', a
   dock.limit.value = dockLimit(800)
   await nextTick()
   expect(resourceDock.shown).toBe(false)
-  dock.limit.value = dockLimit(1200)
+  dock.limit.value = dockLimit(1400)
   await nextTick()
   expect(resourceDock.shown).toBe(true)
 })
