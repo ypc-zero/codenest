@@ -184,3 +184,210 @@ fn conflicts_keep_original_and_stages() {
     assert!(!root.join(".git/MERGE_HEAD").exists());
     verify(root, &stack.token, 0, oid).unwrap();
 }
+
+/// 关联工作树共享搁置日志以及进程内仓库锁，工作树令牌和真正恢复的磁盘文件仍各自独立。
+#[test]
+fn linked_worktrees_share_stack_and_write_exclusion() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    let other = tempfile::tempdir().unwrap();
+    let linked = other.path().join("关联");
+    git(
+        root,
+        &["worktree", "add", "-b", "side", linked.to_str().unwrap()],
+    );
+    push(root, "from main");
+    let expected = token(&linked);
+    let stack = list(&linked, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    let main = list(root, &token(root)).unwrap();
+    assert_eq!(stack.entries, main.entries);
+    assert!(verify(&linked, &main.token, 0, oid).is_err());
+    let lock = WriteGuard::worktree(&root.join(".git")).unwrap();
+    assert!(drop_entry(&linked, &expected, &stack.token, 0, oid).is_err());
+    assert!(apply(&linked, &expected, &stack.token, 0, oid, true, false).is_err());
+    drop(lock);
+    push(root, "another");
+    assert!(drop_entry(&linked, &expected, &stack.token, 0, oid).is_err());
+    assert!(apply(&linked, &expected, &stack.token, 0, oid, true, false).is_err());
+    let fresh = list(&linked, &expected).unwrap();
+    assert_eq!(
+        apply(&linked, &expected, &fresh.token, 1, oid, true, false).unwrap(),
+        None
+    );
+    assert_eq!(fs::read(linked.join("file")).unwrap(), b"from main");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"base");
+    assert_eq!(
+        git(root, &["stash", "list", "--format=%gs"]),
+        "On main: another"
+    );
+}
+
+/// 先恢复普通文件再检出第三父提交会留下部分写入。必须在实际应用前拦截被忽略的同名文件。
+#[test]
+fn protects_ignored_files_in_both_stash_trees() {
+    for tracked in [false, true] {
+        let dir = sample("--object-format=sha1");
+        let root = dir.path();
+        fs::write(root.join("file"), "changed").unwrap();
+        fs::write(root.join("other"), "saved").unwrap();
+        if tracked {
+            git(root, &["add", "other"]);
+        }
+        git(root, &["stash", "push", "-u"]);
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::write(root.join(".git/info/exclude"), "other\n").unwrap();
+        fs::write(root.join("other"), "local").unwrap();
+        let expected = token(root);
+        let stack = list(root, &expected).unwrap();
+        let oid = &stack.entries[0].oid;
+        assert!(apply(root, &expected, &stack.token, 0, oid, true, false).is_err());
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"base");
+        assert_eq!(fs::read(root.join("other")).unwrap(), b"local");
+        verify(root, &stack.token, 0, oid).unwrap();
+    }
+}
+
+/// 工作树状态令牌不包含所有磁盘内容，未暂存、未跟踪以及被标记为不检查的文件均需额外拦截。
+#[test]
+fn dirty_or_hidden_changes_and_repository_locks_stop_writes() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    push(root, "saved");
+    let expected = token(root);
+    let stack = list(root, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    let attempt = || apply(root, &expected, &stack.token, 0, oid, true, false);
+    for marker in [
+        "refs/stash.lock",
+        "logs/refs/stash.lock",
+        "index.lock",
+        "MERGE_AUTOSTASH",
+        "rebase-merge",
+    ] {
+        let path = root.join(".git").join(marker);
+        fs::write(&path, "busy").unwrap();
+        assert!(attempt().is_err(), "{marker}");
+        assert!(
+            drop_entry(root, &expected, &stack.token, 0, oid).is_err(),
+            "{marker}"
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"busy");
+        fs::remove_file(path).unwrap();
+    }
+    fs::write(root.join("untracked"), "local").unwrap();
+    assert!(attempt().is_err());
+    fs::remove_file(root.join("untracked")).unwrap();
+    fs::write(root.join("file"), "local").unwrap();
+    assert!(attempt().is_err());
+    git(root, &["update-index", "--assume-unchanged", "file"]);
+    assert!(attempt().is_err());
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"local");
+    verify(root, &stack.token, 0, oid).unwrap();
+}
+
+/// 第三父提交检出时需要不存在的必需过滤器。Git 已恢复普通文件再失败，不得回滚或删除原记录。
+#[test]
+fn partial_untracked_restore_never_drops() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    fs::write(root.join("file"), "saved").unwrap();
+    fs::write(root.join("extra"), "untracked").unwrap();
+    git(root, &["stash", "push", "-u"]);
+    // 测试命令继承 --literal-pathspecs 时，部分 Git 版本会将 extra 留在磁盘。
+    // 先核对第三父提交，再移除仅本例建立的副本，确保进入真实应用而非提前被脏工作树拦下。
+    assert_eq!(git(root, &["show", "refs/stash^3:extra"]), "untracked");
+    if root.join("extra").exists() {
+        fs::remove_file(root.join("extra")).unwrap();
+    }
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/attributes"), "extra filter=missing\n").unwrap();
+    git(root, &["config", "filter.missing.smudge", ""]);
+    git(root, &["config", "filter.missing.required", "true"]);
+    assert!(repository(root).unwrap().changes.is_empty());
+    let expected = token(root);
+    let stack = list(root, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    let result = apply(root, &expected, &stack.token, 0, oid, true, false).unwrap_err();
+    assert!(
+        result.contains("部分文件") && result.contains("原记录已保留"),
+        "{result}"
+    );
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"saved");
+    assert_eq!(git(root, &["show", &format!("{oid}^3:extra")]), "untracked");
+    verify(root, &stack.token, 0, oid).unwrap();
+}
+
+/// 隔离的 gitlink 指向当前本地提交，无需联网或创建真实远程子模块。
+#[test]
+fn submodule_pointer_is_never_treated_as_a_regular_file() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    push(root, "saved");
+    let head = git(root, &["rev-parse", "HEAD"]);
+    git(
+        root,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{head},child"),
+        ],
+    );
+    git(root, &["commit", "-m", "link"]);
+    fs::create_dir_all(root.join("child")).unwrap();
+    fs::write(root.join("child/local"), "protected").unwrap();
+    let expected = token(root);
+    let stack = list(root, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    assert!(apply(root, &expected, &stack.token, 0, oid, true, false).is_err());
+    assert_eq!(fs::read(root.join("child/local")).unwrap(), b"protected");
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"base");
+    verify(root, &stack.token, 0, oid).unwrap();
+}
+
+/// 模拟另一个客户端在 apply 成功和第二阶段删除之间清掉较旧记录。
+/// 即使当前序号和栈顶 OID 都没变，也不得把一次过期确认继续用于删除。
+#[test]
+fn changed_log_after_success_blocks_second_phase() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    push(root, "older");
+    push(root, "selected");
+    let stack = list(root, &token(root)).unwrap();
+    let oid = &stack.entries[0].oid;
+    git(root, &["stash", "apply", oid]);
+    git(root, &["stash", "drop", "refs/stash@{1}"]);
+    let location = Location::discover(root).unwrap();
+    let expected = token(root);
+    assert!(remove::one(root, &location, &expected, &stack.token, 0, oid).is_err());
+    assert_eq!(git(root, &["rev-parse", "refs/stash"]), *oid);
+    assert_eq!(fs::read(root.join("file")).unwrap(), b"selected");
+}
+
+/// 保存后目录被改名，Git 可以将新增文件迁移至新目录。保护要检查合并树实际目标。
+#[test]
+fn renamed_directory_cannot_overwrite_ignored_target() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    fs::create_dir(root.join("old")).unwrap();
+    git(root, &["mv", "file", "old/file"]);
+    git(root, &["commit", "-m", "directory"]);
+    fs::write(root.join("old/new"), "saved").unwrap();
+    git(root, &["add", "old/new"]);
+    git(root, &["stash", "push"]);
+    git(root, &["mv", "old", "moved"]);
+    git(root, &["commit", "-m", "rename"]);
+    git(root, &["config", "merge.directoryRenames", "true"]);
+    fs::create_dir_all(root.join(".git/info")).unwrap();
+    fs::write(root.join(".git/info/exclude"), "moved/new\n").unwrap();
+    fs::write(root.join("moved/new"), "protected").unwrap();
+    let expected = token(root);
+    let stack = list(root, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    let error = apply(root, &expected, &stack.token, 0, oid, true, false).unwrap_err();
+    assert!(error.contains("覆盖"), "{error}");
+    assert_eq!(fs::read(root.join("moved/new")).unwrap(), b"protected");
+    assert!(!root.join("old/new").exists());
+    verify(root, &stack.token, 0, oid).unwrap();
+}
