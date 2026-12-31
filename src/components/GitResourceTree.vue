@@ -2,11 +2,19 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronRight, Ellipsis, Plus, Search, Star, X } from '@lucide/vue'
 import { previewGit } from '@/lib/git'
+import { branchNameError } from '@/composables/useGitBranches'
+import type { ManageBranchRequest } from '@/lib/gitBranches'
 import { fullRef, handleResourceKey, resourceClicks, useGitResourceTree, type Branch, type ResourceProps } from './useGitResourceTree'
 
 /** 父级控制工作台尺寸、浏览范围和窄窗关闭后的焦点。 */
 const props = defineProps<ResourceProps>()
-const emit = defineEmits<{ browse: [fullRef: string]; close: [] }>()
+const emit = defineEmits<{
+  browse: [fullRef: string]; close: []
+  /** 完整引用和对象号一起送入只读比较，不从短名重新猜测。 */
+  compare: [reference: string, oid: string]
+  /** 只发送本次确认时冻结的本地目标。 */
+  manage: [request: ManageBranchRequest]
+}>()
 /** 本地确认与顶栏共用状态机，输入框只编辑本次确认。 */
 const { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate,
   create, reading, remoteError, readRemote, refresh, failure } = useGitResourceTree(props)
@@ -18,6 +26,50 @@ const input = ref<HTMLInputElement>()
 const cancel = ref<HTMLButtonElement>()
 const nameInput = ref<HTMLInputElement>()
 const list = ref<HTMLElement>()
+/** 整理操作独立于检出确认，清空名称不能切换到删除模式。 */
+const action = ref<'rename' | 'delete'>()
+const renameTo = ref('')
+const renameInput = ref<HTMLInputElement>()
+/** 和后端一样，整理分支必须从干净的其他本地分支发起。 */
+const dirty = computed(() => props.repo.changes.length > 0)
+const renameError = computed(() => action.value === 'rename' ? branchNameError(renameTo.value, local.filtered.value) : '')
+/** 刷新和切换项目会撤销菜单，原来的操作类型与名称也须同步失效。 */
+watch(selected, () => { action.value = undefined; renameTo.value = '' }, { flush: 'sync' })
+
+/** 改名预选原名供编辑，删除默认聚焦返回，禁止按键重复进入确认。 */
+async function prepare(kind: 'rename' | 'delete') {
+  if (!selected.value || source.value || props.busy) return
+  action.value = kind
+  renameTo.value = selected.value.name
+  await nextTick()
+  if (kind === 'rename') renameInput.value?.select()
+  else cancel.value?.focus()
+}
+
+/** 离开菜单后才打开对话框，窄窗让出空间并保留原历史页面。 */
+function compare() {
+  const item = selected.value
+  if (!item || props.busy) return
+  dismiss()
+  if (props.overlay) emit('close')
+  emit('compare', fullRef(item), item.oid)
+}
+
+/** 同步消费确认，拒绝不可见、占用、当前删除以及已失效的本地目标。 */
+function confirmManagement() {
+  const item = selected.value
+  const kind = action.value
+  if (!kind || !item || !('worktreePath' in item) || !local.filtered.value.includes(item)
+    || props.busy || blockedReason.value || renameError.value || previewGit
+    || dirty.value || props.repo.headState !== 'branch' || isCurrent(item) || item.worktreePath) return
+  const target = { name: item.name, oid: item.oid, expected: props.repo.writeToken }
+  const request: ManageBranchRequest = kind === 'rename'
+    ? { ...target, action: kind, newName: renameTo.value }
+    : { ...target, action: kind, newName: null }
+  dismiss()
+  if (props.overlay) emit('close')
+  emit('manage', request)
+}
 
 /** 进入覆盖面板时由父级调用。 */
 function focusSearch() {
@@ -125,8 +177,26 @@ onBeforeUnmount(clearPending)
       <strong v-if="selected"><bdi>{{ fullRef(selected) }}</bdi></strong>
       <p>当前 <bdi>{{ headLabel }}</bdi> · {{ summary }}</p>
       <p v-if="blockedReason || error || loading">{{ blockedReason || error || '正在核对本地分支…' }}</p>
-      <template v-if="selected && !choice">
+      <template v-if="selected && action">
+        <strong>{{ action === 'rename' ? '重命名本地分支' : '删除本地分支' }}</strong>
+        <bdi class="mono">{{ repo.root }}</bdi>
+        <bdi class="mono">{{ selected.oid }}</bdi>
+        <template v-if="action === 'rename'">
+          <label for="branch-rename">新分支名称</label>
+          <input id="branch-rename" ref="renameInput" v-model="renameTo" class="f-input mono" spellcheck="false" />
+          <p v-if="renameError" role="status">{{ renameError }}</p>
+          <p>仅修改本地名称，远端分支名称保持不变。</p>
+        </template>
+        <p v-else>仅删除已合入当前分支并通过 Git 安全检查的本地分支。对应的本地分支日志也会移除，远端不变。</p>
+        <button type="button" class="btn xs" :class="action === 'delete' ? 'danger' : 'primary'"
+          :disabled="busy || dirty || !!renameError || !!blockedReason || previewGit" @click="confirmManagement">
+          {{ action === 'rename' ? '确认改名' : '确认删除本地分支' }}
+        </button>
+      </template>
+      <template v-else-if="selected && !choice">
         <button class="btn xs" type="button" @click="browse(fullRef(selected))">查看历史</button>
+        <button v-if="repo.headState === 'branch' && (source || ('worktreePath' in selected && !isCurrent(selected)))"
+          class="btn xs" type="button" :disabled="busy || previewGit" @click="compare">比较与合并</button>
         <button class="btn xs" type="button" @click="toggle(fullRef(selected)); dismiss()">
           {{ prefs.stars.has(fullRef(selected)) ? '取消收藏' : '收藏分支' }}
         </button>
@@ -145,6 +215,11 @@ onBeforeUnmount(clearPending)
             <p v-if="isCurrent(selected)">已检出当前分支</p>
             <p v-else-if="selected.worktreePath">其他工作树占用 · {{ selected.worktreePath }}</p>
             <button v-else class="btn xs" type="button" @click="local.choose(selected)">切换分支</button>
+            <template v-if="repo.headState === 'branch' && !isCurrent(selected) && !selected.worktreePath">
+              <p v-if="dirty">整理分支前请先处理工作区和暂存区改动。</p>
+              <button class="btn xs" type="button" :disabled="dirty || previewGit" @click="prepare('rename')">重命名…</button>
+              <button class="btn xs danger" type="button" :disabled="dirty || previewGit" @click="prepare('delete')">安全删除…</button>
+            </template>
           </template>
         </template>
       </template>

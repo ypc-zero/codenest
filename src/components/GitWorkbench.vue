@@ -62,7 +62,7 @@ const {
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-  addRemote, switchBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
+  addRemote, switchBranch, manageBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 watch(() => [props.active, props.project.id, repository.value?.root], () => { enterMerge.value = false })
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
@@ -206,6 +206,23 @@ async function checkoutResource(request: BranchRequest) {
     throw new Error('仓库已变化，请刷新后重新确认。')
   }
   if (!await switchBranch(request)) throw new Error(feedback.value?.text || '仓库已变化，请刷新后重新确认。')
+}
+
+/** 打开侧栏比较前记住入口，关闭时避免跳到无关的上游按钮。 */
+let fromResources = false
+function compareBranch(reference: string, oid: string) {
+  if (!props.active || updating.value || !repository.value) return
+  fromResources = true
+  void advanceState.inspectBranch(reference, oid)
+}
+
+/** 窄窗面板已让出空间时归还左栏触发器，宽窗则返回资源搜索。 */
+function restoreCompareFocus() {
+  if (!fromResources) return remoteMenu.value?.focusTrigger()
+  fromResources = false
+  if (!props.active) return
+  if (tree.value) tree.value.focusSearch()
+  else document.querySelector<HTMLButtonElement>('[aria-controls="git-resource-host"]')?.focus()
 }
 
 /** 历史页只改变可见范围，实际检出必须从明确确认的分支操作进入。 */
@@ -439,7 +456,8 @@ onUnmounted(() => {
     <Teleport v-if="visible && active && resourceDock.shown && repository" to="#git-resource-host">
       <GitResourceTree ref="tree" :key="repository.root" :repo="repository" :project-id="project.id"
         :revision="revision" :busy="updating" :browsing="browsing" :overlay="resourceDock.overlay"
-        :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()" />
+        :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()"
+        @compare="compareBranch" @manage="manageBranch" />
     </Teleport>
     <header class="git-bar">
       <div class="git-bar-l">
@@ -476,7 +494,7 @@ onUnmounted(() => {
     </header>
 
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
-    <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
+    <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在更新本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
     <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">{{ aborting ? '正在保护文件并中止合并…' : '正在核对并更新合并现场…' }}</p>
     <p v-else-if="writing === 'conflict' && !feedback" class="write-result" role="status">正在更新冲突文件，请勿同时编辑…</p>
@@ -623,7 +641,7 @@ onUnmounted(() => {
       @restore-focus="active && !recovery.opened.value && previewTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
-    <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="remoteMenu?.focusTrigger()" />
+    <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="restoreCompareFocus" />
     <Teleport to="body">
       <div v-if="context" class="git-menu-shield" @pointerdown.self="dismiss()" @contextmenu.prevent.self="dismiss()" @keydown.esc.stop.prevent="dismiss(true)">
         <div ref="menu" class="ctx-menu" :style="{ left: context.x + 'px', top: context.y + 'px' }" role="group"

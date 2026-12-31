@@ -1,6 +1,51 @@
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import { previewGit } from './git'
 
+/** 本地整理只接受资源树中核对过的分支，操作类型独立于名称字段。 */
+export type ManageBranchRequest = {
+  /** 用户看到的本地分支短名。 */ name: string
+  /** 该分支当时指向的完整提交。 */ oid: string
+  /** 当前工作树的写入版本。 */ expected: string
+} & ({ action: 'rename'; newName: string } | { action: 'delete'; newName: null })
+
+/** 经确认后才发起写入。成功后更新收藏，失败或结果不明时保留原偏好。 */
+export async function manageGitBranch(projectId: string, root: string, request: ManageBranchRequest) {
+  if (previewGit || !isTauri()) throw new Error('请在桌面应用中整理本地分支。')
+  const warning = await invoke<string | null>('git_manage_branch', { projectId, ...request })
+  if (!warning) {
+    const prefs = resourcePreferences(root)
+    if (prefs.stars.delete('refs/heads/' + request.name)) {
+      if (request.newName) prefs.stars.add('refs/heads/' + request.newName)
+      saveResourcePreferences(prefs)
+    }
+  }
+  return warning
+}
+
+/** 按工作树隔离偏好。存储损坏或不可用时仍能浏览分支。 */
+export function resourcePreferences(root: string) {
+  const key = 'codenest.git.resources.v1:' + root
+  const stars = new Set<string>()
+  const groups = new Map<string, boolean>()
+  try {
+    const data = JSON.parse(localStorage.getItem(key) ?? '{}')
+    if (Array.isArray(data.stars)) for (const name of data.stars) {
+      if (typeof name === 'string') stars.add(name)
+    }
+    for (const [name, open] of Object.entries(data.groups ?? {})) {
+      if (typeof open === 'boolean') groups.set(name, open)
+    }
+  } catch { /* 禁用存储时仍可使用会话内偏好。 */ }
+  return { key, stars, groups }
+}
+
+/** 收藏或名称变化后保存同一份完整引用清单，不触碰另一工作树。 */
+export function saveResourcePreferences({ key, stars, groups }: ReturnType<typeof resourcePreferences>) {
+  try {
+    localStorage.setItem(key, JSON.stringify({ stars: [...stars], groups: Object.fromEntries(groups) }))
+  } catch { /* 偏好存储失败不能把已完成的 Git 写入误报为失败。 */ }
+}
+
 /** 本地分支列表的一行。分支名与提交标识一起绑定用户看到的目标。 */
 export interface LocalBranch {
   /** 不带 refs/heads/ 前缀的本地分支名。 */ name: string

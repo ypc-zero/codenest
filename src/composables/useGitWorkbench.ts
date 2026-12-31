@@ -3,7 +3,7 @@ import {
   commitGitStaged, loadGitConflictDetail, loadGitDiff, loadGitRepository, setGitStaged,
   type GitChange, type GitConflictDetail, type GitDiff, type GitRepository,
 } from '@/lib/git'
-import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
+import { switchGitBranch, manageGitBranch, type ManageBranchRequest, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { applyGitMerge, startGitMerge, type MergeRequest } from '@/lib/gitMerge'
@@ -563,6 +563,18 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     return write('branch', () => switchGitBranch(id, request), result + '“' + request.name + '”。')
   }
 
+  /** 改名与安全删除共用检出操作的互斥、结果提示及关联标签刷新，不消费提交草稿。 */
+  async function manageBranch(request: ManageBranchRequest) {
+    const repo = repository.value
+    if ((isVisible && !isVisible()) || !repo || !request.expected || request.expected !== repo.writeToken
+      || repo.mergeState || repo.changes.length || repo.headState !== 'branch' || repo.branch === request.name) return false
+    const id = projectId
+    const result = request.action === 'rename'
+      ? '已将本地分支“' + request.name + '”改名为“' + request.newName + '”。'
+      : '已删除本地分支“' + request.name + '”，未修改远端。'
+    return write('branch', () => manageGitBranch(id, repo.root, request), result)
+  }
+
   /** 使用界面中的原始层和旧路径处理一个文件，包括暂存的重命名。 */
   async function toggleStaged(change: GitChange) {
     const repo = repository.value
@@ -649,6 +661,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-    addRemote, switchBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
+    addRemote, switchBranch, manageBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
   }
 }

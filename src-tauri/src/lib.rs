@@ -163,6 +163,59 @@ async fn git_tracking(
     run_project_git(&state, &project_id, |dir| git::tracking::read(&dir)).await
 }
 
+/// 只在已登记工作树内比较一个完整分支引用。引用与提交号必须同时匹配资源树快照。
+#[tauri::command]
+async fn git_branch_compare(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    reference: String,
+    oid: String,
+) -> Result<git::advance::AdvancePreview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::branch_compare(&dir, &expected, &reference, &oid)
+    })
+    .await
+}
+
+/// 仅消费指定分支比较签发的快进凭据，保留当前分支的跟踪关系。
+#[tauri::command]
+async fn git_branch_forward(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    token: String,
+    reference: String,
+    oid: String,
+) -> Result<Option<String>, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::branch_forward(&dir, &expected, &token, &reference, &oid)
+    })
+    .await
+}
+
+/// 改名和删除必须显式声明操作类型，缺少新名称的改名请求绝不能降级为删除。
+#[tauri::command]
+async fn git_manage_branch(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    name: String,
+    oid: String,
+    action: String,
+    new_name: Option<String>,
+) -> Result<Option<String>, String> {
+    match (action.as_str(), new_name.as_deref()) {
+        ("rename", Some(value)) if !value.trim().is_empty() => {}
+        ("delete", None) => {}
+        _ => return Err("分支操作和目标名称不匹配，请重新核对。".into()),
+    }
+    run_project_git(&state, &project_id, move |dir| {
+        git::branches::manage(&dir, &expected, &name, &oid, new_name.as_deref())
+    })
+    .await
+}
+
 /// 基于本机跟踪引用生成上游预览。索引与当前工作台不符时要求重新核对。
 #[tauri::command]
 async fn git_advance_preview(
@@ -1228,6 +1281,9 @@ pub fn run() {
             git_commit_staged,
             git_tracking,
             git_advance_preview,
+            git_branch_compare,
+            git_branch_forward,
+            git_manage_branch,
             git_merge_preview,
             git_merge_apply,
             git_merge_start,

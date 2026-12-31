@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { effectScope, nextTick, reactive } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { manageGitBranch, resourcePreferences, saveResourcePreferences } from '@/lib/gitBranches'
 import { switchGitBranch, type BranchRequest, type RemoteBranch } from '@/lib/gitBranches'
 import { fullRef, handleResourceKey, resourceClicks, useGitResourceTree, type ResourceProps } from './useGitResourceTree'
 
@@ -28,6 +29,24 @@ beforeEach(() => {
     command === 'git_local_branches' ? locals : command === 'git_remote_branches' ? [remote] : null)
 })
 afterEach(() => { scope.stop(); vi.unstubAllGlobals() })
+
+it('仅在整理成功后迁移当前仓库本地收藏，保留其他仓库与远端', async () => {
+  for (const root of ['A', 'B']) {
+    const prefs = resourcePreferences(root)
+    prefs.stars.add('refs/heads/old').add('refs/remotes/origin/old')
+    saveResourcePreferences(prefs)
+  }
+  const base = { name: 'old', oid: target.oid, expected: 'token' }
+  await manageGitBranch('id', 'A', { ...base, action: 'rename', newName: 'new' })
+  expect(resourcePreferences('B').stars.has('refs/heads/old')).toBe(true)
+  const remove = { ...base, name: 'new', action: 'delete' as const, newName: null }
+  vi.mocked(invoke).mockResolvedValueOnce('需要复核').mockRejectedValueOnce(new Error('过期'))
+  await manageGitBranch('id', 'A', remove)
+  await expect(manageGitBranch('id', 'A', remove)).rejects.toThrow('过期')
+  expect([...resourcePreferences('A').stars]).toEqual(['refs/remotes/origin/old', 'refs/heads/new'])
+  await manageGitBranch('id', 'A', remove)
+  expect([...resourcePreferences('A').stars]).toEqual(['refs/remotes/origin/old'])
+})
 
 /** 等待模拟 IPC 的异步结果以及 Vue 的关联更新。 */
 async function settle() {

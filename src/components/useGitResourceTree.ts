@@ -1,7 +1,8 @@
 import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useGitBranches } from '@/composables/useGitBranches'
 import type { GitRepository } from '@/lib/git'
-import { loadGitRemoteBranches, type BranchRequest, type LocalBranch, type RemoteBranch } from '@/lib/gitBranches'
+import { loadGitRemoteBranches, resourcePreferences as preferences, saveResourcePreferences,
+  type BranchRequest, type LocalBranch, type RemoteBranch } from '@/lib/gitBranches'
 
 /** 资源栏的工作台上下文，只有父级负责执行实际写入。 */
 export interface ResourceProps {
@@ -61,23 +62,6 @@ interface Row {
   /** 仅分支行提供。 */ item?: Branch
 }
 
-/** 按仓库隔离偏好。不可用或损坏的本地存储不影响只读浏览。 */
-function preferences(root: string) {
-  const key = 'codenest.git.resources.v1:' + root
-  const stars = new Set<string>()
-  const groups = new Map<string, boolean>()
-  try {
-    const data = JSON.parse(localStorage.getItem(key) ?? '{}')
-    if (Array.isArray(data.stars)) for (const name of data.stars) {
-      if (typeof name === 'string') stars.add(name)
-    }
-    for (const [name, open] of Object.entries(data.groups ?? {})) {
-      if (typeof open === 'boolean') groups.set(name, open)
-    }
-  } catch { /* 禁用存储时仍可使用会话内偏好。 */ }
-  return { key, stars, groups }
-}
-
 /** 复用顶栏的本地快照、名称检查和确认，远端只补充明确的关联信息。 */
 export function useGitResourceTree(props: ResourceProps) {
   /** 搜索不写入折叠偏好，也不缩小重名检查的范围。 */
@@ -126,12 +110,10 @@ export function useGitResourceTree(props: ResourceProps) {
 
   /** 收藏与展开状态只在用户主动操作时写回。 */
   function toggle(key: string, open?: boolean) {
-    const { stars, groups, key: storageKey } = prefs.value
+    const { stars, groups } = prefs.value
     if (open !== undefined) groups.set(key, !open)
     else if (!stars.delete(key)) stars.add(key)
-    try {
-      localStorage.setItem(storageKey, JSON.stringify({ stars: [...stars], groups: Object.fromEntries(groups) }))
-    } catch { /* 存储满时保留当前交互。 */ }
+    saveResourcePreferences(prefs.value)
   }
 
   /** 仅在展开、搜索或需要恢复远端收藏时读取本地跟踪引用。 */
@@ -172,6 +154,8 @@ export function useGitResourceTree(props: ResourceProps) {
       void readRemote()
     }
   }
+  // 管理命令在成功后迁移收藏，读回仓库时同步展示新名称。
+  watch(() => props.repo, () => { prefs.value = preferences(props.repo.root) })
   watch([() => props.projectId, () => props.repo.root], () => {
     prefs.value = preferences(props.repo.root)
     search.value = ''
