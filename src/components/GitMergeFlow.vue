@@ -166,7 +166,7 @@ function apply() {
                 <strong><bdi>{{ file.path }}</bdi></strong>
                 <p v-if="choices.has(file.path)" role="status">已选版本，待应用 · {{ sideLabel(flow, file, choices.get(file.path)!) }}</p>
                 <p v-else>{{ labels[file.state] }}<span v-if="file.markers"> · {{ file.markers }} 处标记</span></p>
-                <p v-if="file.note">{{ file.note }}</p>
+                <p v-if="file.note && !choices.has(file.path)">{{ file.note }}</p>
                 <p v-else-if="file.state === 'manual' && !file.selectable">请在外部处理并暂存，然后刷新。</p>
               </div>
               <button v-if="choices.has(file.path)" type="button" class="btn xs" :disabled="locked" @click="choose(file)">撤销选择</button>

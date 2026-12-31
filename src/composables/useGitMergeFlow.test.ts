@@ -56,7 +56,8 @@ describe('普通合并列表与独立确认', () => {
     state.choose(deletion)
     expect(state.ready.value).toBe(false)
     state.choose(deletion, 'theirs')
-    ipc.mockResolvedValueOnce({ ...parents, ticket: '提交票', backup: '备份', files: [], tree: '树', message: '合并' })
+    const files = flow.files.map(({ path }) => ({ path, action: '核对', diff: { content: '' } }))
+    ipc.mockResolvedValueOnce({ ...parents, ticket: '提交票', backup: '备份', files, tree: '树', message: '合并' })
     await state.inspect(false)
     const request = { expected: '版本', token: '现场', choices: [
       { path: text.path, side: 'theirs' }, { path: deletion.path, side: 'theirs' },
@@ -104,6 +105,20 @@ describe('普通合并列表与独立确认', () => {
       expect(state.choices.value.size).toBe(token === '现场' ? 1 : 0)
     }
     expect(state.warning.value).toContain('已撤销')
+    state.choose(state.flow.value!.files[0], 'theirs')
+    expect(state.warning.value).toBe('')
+  })
+
+  it('拒绝漏掉已经暂存路径的提交范围', async () => {
+    const snapshot = sample()
+    snapshot.files = snapshot.files.slice(2)
+    const { state, write } = await setup(snapshot)
+    const files = [{ path: '丙', action: '暂存', diff: { content: '' } }]
+    ipc.mockResolvedValueOnce({ ...parents, ticket: '缺项', backup: '备份', files, tree: '树', message: '合并' })
+    await state.inspect(false)
+    expect(state.confirmation.value).toBeUndefined()
+    expect(state.warning.value).toContain('不完整')
+    expect(write).not.toHaveBeenCalled()
   })
 
   it('切仓后忽略旧核对的迟到结果，已暂存完的合并仍可继续', async () => {

@@ -124,7 +124,11 @@ export function useGitMergeFlow(context: () => { projectId: string; repo: GitRep
   /** 只有显式允许的路径才能改变整份版本，已暂存内容不允许覆盖。 */
   function choose(file: MergeFile, side?: Side) {
     if (busy.value || confirmation.value || !flow.value?.files.includes(file) || !file.selectable || file.state === 'staged') return
-    if (side) choices.value.set(file.path, side)
+    // 新选择已绑定当前现场，此时不再沿用旧选择的失效提示。
+    if (side) {
+      warning.value = ''
+      choices.value.set(file.path, side)
+    }
     else choices.value.delete(file.path)
   }
 
@@ -159,8 +163,11 @@ export function useGitMergeFlow(context: () => { projectId: string; repo: GitRep
       if (!result.ticket || !result.head || !result.target || !result.backup || !Array.isArray(result.files)
         || (snapshot && (result.head !== snapshot.head || result.target !== snapshot.target))
         || (next.kind === 'abort' && next.review.files.some(path => typeof path !== 'string' || !path))
-        || (next.kind === 'continue' && (!next.review.tree || typeof next.review.message !== 'string'
-          || next.review.files.some(file => !file.path || !file.action || typeof file.diff?.content !== 'string')))) {
+        // 后端按同一清单顺序返回每个路径，包括净变化为空的已暂存结果。
+        || (next.kind === 'continue' && (!next.review.tree || !next.review.message?.trim()
+          || next.review.files.length !== snapshot?.files.length
+          || next.review.files.some((file, i) => !file.path || file.path !== snapshot.files[i]?.path
+            || !file.action || typeof file.diff?.content !== 'string')))) {
         throw new Error('合并两端已变化或核对结果不完整。')
       }
       confirmation.value = next
