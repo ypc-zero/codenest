@@ -2,6 +2,7 @@ import { computed, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { useGitBranches } from '@/composables/useGitBranches'
 import type { GitRepository } from '@/lib/git'
 import { loadGitTags, type GitTag } from '@/lib/gitTags'
+import { loadStashes, type StashEntry } from '@/lib/gitStash'
 import { loadGitRemoteBranches, resourcePreferences as preferences, saveResourcePreferences,
   type BranchRequest, type LocalBranch, type RemoteBranch } from '@/lib/gitBranches'
 
@@ -250,31 +251,43 @@ export function useGitResourceTree(props: ResourceProps) {
     })
   })
 
-  /** 标签只按需读取，搜索时临时展开。输入关键词不应让同一个仓库反复发起查询。 */
-  const tagsOpen = computed(() => expanded('tags', false))
+  /** 标签和搁置共用懒加载与失效策略。搜索只临时展开，输入时不反复查询 Git。 */
+  function lazyRows<T>(key: string, load: (id: string, expected: string) => Promise<T[]>, failureText: string) {
+    const open = computed(() => expanded(key, false))
+    const data = shallowRef<T[]>()
+    const error = ref('')
+    const retry = ref(0)
+    watch([open, () => props.projectId, () => props.repo, () => props.repo.writeToken,
+      () => props.busy, () => props.revision, retry], async (_, __, onCleanup) => {
+      data.value = undefined
+      error.value = ''
+      if (props.busy || !open.value) return
+      let stale = false
+      onCleanup(() => { stale = true })
+      try {
+        const result = await load(props.projectId, props.repo.writeToken)
+        if (!stale) data.value = result
+      } catch {
+        if (!stale) error.value = failureText
+      }
+    }, { immediate: true })
+    return { open, data, error, retry }
+  }
+
+  const { open: tagsOpen, data: tags, error: tagError, retry: retryTags } =
+    lazyRows<GitTag>('tags', loadGitTags, '读取标签失败，请刷新后重试。')
   const configsOpen = computed(() => expanded('configs', false))
-  const tags = shallowRef<GitTag[]>()
-  const tagError = ref('')
-  const retryTags = ref(0)
-  watch([tagsOpen, () => props.projectId, () => props.repo, () => props.repo.writeToken,
-    () => props.busy, () => props.revision, retryTags], async (_, __, onCleanup) => {
-    tags.value = undefined
-    tagError.value = ''
-    if (props.busy || !tagsOpen.value) return
-    let stale = false
-    onCleanup(() => { stale = true })
-    try {
-      const result = await loadGitTags(props.projectId, props.repo.writeToken)
-      if (!stale) tags.value = result
-    } catch {
-      if (!stale) tagError.value = '读取标签失败，请刷新后重试。'
-    }
-  }, { immediate: true })
   /** 保留原始标签对象，过滤只影响可见性，不参与构造删除目标。 */
   const tagRows = computed(() => tags.value?.filter(item => item.name.toLowerCase().includes(keyword.value)))
   const configRows = computed(() => (props.remotes ?? []).filter(name => name.toLowerCase().includes(keyword.value)))
 
-  return { tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
+  /** 仅在展开或搜索时读取本地搁置，折叠与切仓后丢弃在途结果。 */
+  const { open: stashOpen, data: stashes, error: stashError, retry: retryStash } =
+    lazyRows<StashEntry>('stash', loadStashes, '搁置列表读取失败，请刷新后重试。')
+  const stashRows = computed(() => stashes.value?.filter(item =>
+    ('stash@{' + item.index + '} ' + item.subject + ' ' + item.oid).toLowerCase().includes(keyword.value)))
+
+  return { stashOpen, stashRows, stashError, retryStash, tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
     local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate, create,
     reading, remoteError, readRemote, refresh, failure }
 }

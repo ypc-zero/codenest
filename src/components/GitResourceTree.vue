@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronRight, CloudDownload, Ellipsis, Pencil, Plus, Search, Star, Tag, Trash2, X } from '@lucide/vue'
 import type { TagTarget } from '@/lib/gitTags'
+import type { StashTarget } from '@/lib/gitStash'
 import { previewGit } from '@/lib/git'
 import { branchNameError } from '@/composables/useGitBranches'
 import type { ManageBranchRequest } from '@/lib/gitBranches'
@@ -17,12 +18,14 @@ const emit = defineEmits<{
   manage: [request: ManageBranchRequest]
   /** 只发起确认或预览，实际写入与联网入口由当前工作台统一控制。 */
   tag: [target: TagTarget]
+  stash: [target: StashTarget]
   configure: [remote?: string]
   fetch: [remote: string]
 }>()
 /** 本地确认与顶栏共用状态机，输入框只编辑本次确认。 */
 const { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate,
   tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
+  stashOpen, stashRows, stashError, retryStash,
   create, reading, remoteError, readRemote, refresh, failure } = useGitResourceTree(props)
 const { choice, newName, invalidName, canConfirm, blockedReason, summary, headLabel, isCurrent, loading, error } = local
 /** 菜单与确认页覆盖列表，返回时保留原滚动位置。 */
@@ -128,7 +131,7 @@ onBeforeUnmount(clearPending)
     <div v-show="!panel" class="explorer">
       <label class="search-box">
         <Search class="ic ic-xs" />
-        <input ref="input" v-model="search" placeholder="搜索分支、标签或远端" aria-label="搜索分支" aria-description="同时搜索标签与远端" spellcheck="false" />
+        <input ref="input" v-model="search" placeholder="搜索 Git 资源" aria-label="搜索分支" aria-description="同时搜索标签、搁置与远端" spellcheck="false" />
         <button v-if="search" type="button" aria-label="清空搜索" @click="search = ''; focusSearch()"><X class="ic ic-xs" /></button>
       </label>
       <button v-if="browsing" class="btn xs ghost" type="button" @click="browse('')">回到当前分支</button>
@@ -200,6 +203,27 @@ onBeforeUnmount(clearPending)
               <button type="button" :aria-label="'删除本地标签 ' + item.name" title="删除本地标签…"
                 :disabled="busy || previewGit || !!repo.mergeState" @click="emit('tag', { action: 'delete', tag: item })">
                 <Trash2 class="ic ic-xs" />
+              </button>
+            </div>
+          </template>
+        </div>
+        <div role="group" aria-label="搁置">
+          <div class="heading">
+            <button type="button" data-row :aria-expanded="stashOpen" :aria-disabled="!!keyword" @click="!keyword && toggle('stash', stashOpen)">
+              <component :is="stashOpen ? ChevronDown : ChevronRight" class="ic ic-xs" />搁置 <small>{{ stashRows?.length }}</small>
+            </button>
+            <button type="button" aria-label="搁置改动" :title="repo.changes.length ? '选择要搁置的文件…' : '当前没有改动'"
+              :disabled="busy || previewGit || !!repo.mergeState || repo.headState === 'unborn' || !repo.changes.length"
+              @click="emit('stash', { kind: 'save' })"><Plus class="ic ic-sm" /></button>
+          </div>
+          <template v-if="stashOpen">
+            <p v-if="stashError" role="alert">{{ stashError }} <button class="btn xs" @click="retryStash++">重试</button></p>
+            <p v-else-if="!stashRows">正在读取…</p>
+            <p v-else-if="!stashRows.length">{{ keyword ? '没有匹配的搁置' : '暂无搁置记录' }}</p>
+            <div v-for="item in stashRows" :key="item.index" class="entry extra">
+              <button type="button" data-row :disabled="busy" :aria-label="'查看搁置 ' + item.index"
+                :title="[item.subject, item.date, item.oid].join('\n')" @click="emit('stash', { kind: 'view', entry: item })">
+                <small class="mono">@{{ '{' + item.index + '}' }}</small><bdi>{{ item.subject || item.oid.slice(0, 10) }}</bdi>
               </button>
             </div>
           </template>

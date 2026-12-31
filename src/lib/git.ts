@@ -32,6 +32,7 @@ export interface GitMergeState {
 
 /** 仅在用户打开或刷新某个仓库时生成的状态。 */
 export interface GitRepository {
+  /** 当前应用产生且索引仍匹配的搁置冲突可以单独复核。 */ stashConflict?: boolean
   /** 本次读取的工作树根目录。 */ root: string
   /** 分支名称，分离 HEAD 时为提交短标识。 */ branch: string
   /** 区分普通分支、尚无首个提交和分离 HEAD。 */ headState: 'branch' | 'unborn' | 'detached'

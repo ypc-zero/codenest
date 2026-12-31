@@ -26,6 +26,9 @@ import GitLinkUpstreamDialog from './GitLinkUpstreamDialog.vue'
 import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
 import GitTagDialog from './GitTagDialog.vue'
 import type { TagRequest, TagTarget } from '@/lib/gitTags'
+import type { StashRequest, StashTarget } from '@/lib/gitStash'
+/** 仅使用搁置管理时加载分层预览。 */
+const GitStashDialog = defineAsyncComponent(() => import('./GitStashDialog.vue'))
 import { useGitAddRemote } from '@/composables/useGitAddRemote'
 import { useGitLinkUpstream } from '@/composables/useGitLinkUpstream'
 import { useGitAdvance } from '@/composables/useGitAdvance'
@@ -64,7 +67,7 @@ const {
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-  addRemote, switchBranch, manageBranch, changeTag, select, toggleStaged, commit, dispose, finishMerge, aborting,
+  addRemote, switchBranch, manageBranch, changeTag, manageStash, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 watch(() => [props.active, props.project.id, repository.value?.root], () => { enterMerge.value = false })
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
@@ -242,6 +245,24 @@ function previewFetch(name: string) {
   remoteState.open(name)
 }
 
+/** 搁置详情始终读取指定记录，冲突暂存只允许当前进程创建的现场。 */
+const stashTarget = ref<StashTarget>()
+function openStash(target: StashTarget) {
+  if (!props.active || !repository.value || updating.value || stashTarget.value || previewGit) return
+  if (target.kind === 'save' && (writeDisabled.value || !repository.value.changes.length)) return
+  if (target.kind === 'resolve' && !repository.value.stashConflict) return
+  if (resourceDock.overlay) resourceDock.close()
+  stashTarget.value = target
+}
+
+/** 先撤下已确认的弹窗，再让统一写入控制器读回。冲突与部分失败都回到改动页核对。 */
+function applyStash(request: StashRequest) {
+  if (!stashTarget.value || !props.active || updating.value || !repository.value) return
+  stashTarget.value = undefined
+  if (request.action !== 'drop') currentView.value = 'changes'
+  void manageStash(request)
+}
+
 /** 标签确认仅属于打开时的项目和快照，外部刷新、切仓与并发写入都会撤销它。 */
 const tagTarget = ref<TagTarget>()
 let tagTrigger: HTMLElement | null = null
@@ -272,6 +293,7 @@ function applyTag(request: TagRequest) {
 }
 
 watch([revision, repository, updating, () => props.active, () => props.project.id], () => {
+  stashTarget.value = undefined
   tagTarget.value = undefined
   tagTrigger = null
   if (!props.active) fromResources = false
@@ -457,8 +479,7 @@ function dismiss(restore = false) {
 }
 
 /** 内容和磁盘版本可能不同，文件启动入口明确使用当前磁盘文件。 */
-async function fileAction(action: 'copy' | 'stage' | 'reveal' | 'open') {
-  const change = context.value?.change
+async function fileAction(action: 'copy' | 'stage' | 'reveal' | 'open', change = context.value?.change) {
   dismiss(true)
   if (!change || !props.active || !repository.value?.changes.includes(change)) return
   if (action === 'copy') return copyPath(change.path)
@@ -510,7 +531,7 @@ onUnmounted(() => {
         :revision="revision" :busy="updating" :browsing="browsing" :overlay="resourceDock.overlay"
         :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()"
         :remotes="remoteState.tracking.value?.remotes" :remote-loading="remoteState.loading.value" :remote-failure="remoteState.error.value"
-        @compare="compareBranch" @manage="manageBranch" @tag="openTag" @configure="configureRemote" @fetch="previewFetch" />
+        @compare="compareBranch" @manage="manageBranch" @tag="openTag" @stash="openStash" @configure="configureRemote" @fetch="previewFetch" />
     </Teleport>
     <header class="git-bar">
       <div class="git-bar-l">
@@ -556,6 +577,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'link' && !feedback" class="write-result" role="status">正在关联已有上游…</p>
     <p v-else-if="writing === 'addRemote' && !feedback" class="write-result" role="status">正在保存远端配置…</p>
     <p v-else-if="writing === 'tag' && !feedback" class="write-result" role="status">正在更新本地标签…</p>
+    <p v-else-if="writing === 'stash' && !feedback" class="write-result" role="status">正在核对搁置和工作树，请等待操作完成…</p>
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
@@ -578,9 +600,11 @@ onUnmounted(() => {
         :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
         <div>
-          <strong>{{ operationTitles[mergeState.phase] }} · {{ ordinaryMerge ? '普通暂存和提交已停用' : '改动只读' }}</strong>
+          <strong v-if="repository?.stashConflict">搁置应用冲突 · 原搁置仍保留</strong>
+          <strong v-else>{{ operationTitles[mergeState.phase] }} · {{ ordinaryMerge ? '普通暂存和提交已停用' : '改动只读' }}</strong>
           <p v-if="mergeState.phase === 'recovery'">请先保全当前编辑和未跟踪文件，不要直接重试合并或提交。
             备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
+          <p v-else-if="repository?.stashConflict">选择冲突文件，在编辑器保存后核对并暂存。逐个处理完后再检查全部改动，原记录需另行删除。</p>
           <p v-else-if="!ordinaryMerge">请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
         </div>
         <GitMergeFlow v-if="ordinaryMerge && repository && visible && active && currentView === 'changes'"
@@ -651,6 +675,10 @@ onUnmounted(() => {
               <span :key="selected.path" class="mono" :title="selected.path" :tabindex="selected.status === 'U' ? 0 : undefined">{{ selected.originalPath ? selected.originalPath + ' → ' : '' }}{{ selected.path }}</span>
               <span v-if="partial.has(selected.path)" class="tag warn">部分暂存</span>
               <span class="tag" :class="{ warn: selected.status === 'U' }">{{ fileState }}</span>
+              <template v-if="selected.status === 'U' && repository.stashConflict">
+                <button class="btn xs" type="button" :disabled="updating" @click="fileAction('open', selected)">在编辑器中打开</button>
+                <button class="btn xs primary" type="button" :disabled="updating" @click="openStash({ kind: 'resolve', path: selected.path })">核对并暂存…</button>
+              </template>
               <button v-if="!mergeState && selected.status !== 'U'" type="button" class="btn xs" :disabled="writeDisabled"
                 @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
             </header>
@@ -696,6 +724,8 @@ onUnmounted(() => {
       @restore-focus="active && !recovery.opened.value && previewTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
+    <GitStashDialog v-if="stashTarget && repository" :project-id="project.id" :repo="repository" :target="stashTarget"
+      @close="stashTarget = undefined" @apply="applyStash" />
     <GitTagDialog v-if="tagTarget && repository" :project-id="project.id" :expected="repository.writeToken"
       :target="tagTarget" @close="closeTag" @apply="applyTag" />
     <GitAdvanceDialog :state="advanceState" :busy="updating" @restore-focus="restoreCompareFocus" />
