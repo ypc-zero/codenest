@@ -131,3 +131,181 @@ fn new_branch_keeps_dirty_source() {
     assert_eq!(fs::read_to_string(s.root.join("file")).unwrap(), "unstaged");
     assert_eq!(fs::read_to_string(s.root.join("extra")).unwrap(), "private");
 }
+
+/// 预检是纯读取。仓库写入版本、确认版本、目录、分支和创建方式均不能串用。
+#[test]
+fn confirm_requires_same_intent_and_fresh_references() {
+    let s = Sample::new();
+    let p = preview(&s.root, &s.expected, &s.path, "topic", false).unwrap();
+    let serialized = serde_json::to_value(&p).unwrap();
+    assert_eq!(serialized.as_object().unwrap().len(), 5);
+    assert_eq!(serialized["newBranch"], false);
+    let other = s.home.join("another");
+    assert!(apply(
+        &s.root,
+        &s.expected,
+        other.to_str().unwrap(),
+        "topic",
+        false,
+        &p.token
+    )
+    .is_err());
+    assert!(!other.exists());
+    assert!(apply(&s.root, &s.expected, &s.path, "another", true, &p.token).is_err());
+    assert!(apply(&s.root, &s.expected, &s.path, "topic", false, "stale").is_err());
+    assert!(preview(&s.root, "stale", &s.path, "topic", false).is_err());
+    git(&s.root, &["update-ref", "refs/heads/topic", "HEAD"]);
+    assert!(s.confirm(&p).is_err());
+    assert!(!Path::new(&s.path).exists());
+    assert_eq!(git(&s.root, &["branch", "--list", "another"]), "");
+}
+
+/// 预览与确认之间，父目录身份变化、末级空目录被抢建或用户文件出现都必须原样保留。
+#[test]
+fn reject_replaced_parent_and_occupied_target() {
+    let s = Sample::new();
+    let parent = s.home.join("parent");
+    fs::create_dir(&parent).unwrap();
+    let target = parent.join("output");
+    let p = preview(
+        &s.root,
+        &s.expected,
+        target.to_str().unwrap(),
+        "fresh",
+        true,
+    )
+    .unwrap();
+    fs::rename(&parent, s.home.join("old")).unwrap();
+    fs::create_dir(&parent).unwrap();
+    assert!(s.confirm(&p).is_err());
+    assert!(!target.exists());
+    let p = preview(
+        &s.root,
+        &s.expected,
+        target.to_str().unwrap(),
+        "fresh",
+        true,
+    )
+    .unwrap();
+    fs::create_dir(&target).unwrap();
+    assert!(s.confirm(&p).is_err());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    fs::write(target.join("mine"), "untouched").unwrap();
+    assert!(s.confirm(&p).is_err());
+    assert_eq!(
+        fs::read_to_string(target.join("mine")).unwrap(),
+        "untouched"
+    );
+    assert_eq!(git(&s.root, &["branch", "--list", "fresh"]), "");
+}
+
+/// 所有外部路径只查普通目录项，不进入普通仓库、裸仓、管理目录或来源项目内部。
+#[test]
+fn reject_unsafe_paths() {
+    let s = Sample::new();
+    let foreign = s.home.join("foreign");
+    let bare = s.home.join("bare");
+    fs::create_dir(&foreign).unwrap();
+    fs::create_dir(&bare).unwrap();
+    git(&foreign, &["init", "-b", "main"]);
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    for path in [
+        PathBuf::from("relative"),
+        s.home.join("missing/child"),
+        s.home.join("foo/../child"),
+        s.home.join("child."),
+        s.home.join("child:stream"),
+        s.home.join("NUL"),
+        s.home.join(".git"),
+        s.root.join("child"),
+        s.root.join(".git/child"),
+        foreign.join("child"),
+        bare.join("child"),
+    ] {
+        assert!(
+            preview(&s.root, &s.expected, path.to_str().unwrap(), "fresh", true).is_err(),
+            "{path:?}"
+        );
+    }
+}
+
+/// 已登记的分支和目录在路径离线后仍保留。禁止通过新建工作树间接整理失效记录。
+#[test]
+fn occupied_and_missing_worktrees_survive_preflight() {
+    let s = Sample::new();
+    let target = s.home.join("linked");
+    git(
+        &s.root,
+        &["worktree", "add", target.to_str().unwrap(), "topic"],
+    );
+    assert!(preview(&s.root, &s.expected, &s.path, "topic", false).is_err());
+    fs::rename(&target, s.home.join("unavailable")).unwrap();
+    assert!(preview(
+        &s.root,
+        &s.expected,
+        target.to_str().unwrap(),
+        "fresh",
+        true
+    )
+    .is_err());
+    assert!(preview(&s.root, &s.expected, &s.path, "topic", false).is_err());
+    assert!(git(&s.root, &["worktree", "list", "--porcelain"]).contains("branch refs/heads/topic"));
+    assert!(!target.exists());
+}
+
+/// 标签、符号别名、远端猜测和动态简写均不能代替唯一的本地分支。
+#[test]
+fn reject_ambiguous_and_symbolic_refs() {
+    let s = Sample::new();
+    git(&s.root, &["tag", "topic"]);
+    git(&s.root, &["config", "core.warnAmbiguousRefs", "false"]);
+    git(
+        &s.root,
+        &["symbolic-ref", "refs/heads/alias", "refs/heads/missing"],
+    );
+    git(
+        &s.root,
+        &["update-ref", "refs/remotes/origin/only-remote", "HEAD"],
+    );
+    for (branch, new) in [
+        ("topic", false),
+        ("main", false),
+        ("alias", true),
+        ("only-remote", false),
+        ("refs/heads/topic", false),
+        ("@{-1}", true),
+        ("HEAD", true),
+        ("--force", true),
+    ] {
+        assert!(
+            preview(&s.root, &s.expected, &s.path, branch, new).is_err(),
+            "{branch}"
+        );
+    }
+    assert!(!Path::new(&s.path).exists());
+}
+
+/// 隐式上游、条件包含和可执行配置必须在任何写入之前被识别，即便它们在确认前才出现。
+#[test]
+fn reject_hidden_configuration_and_hooks() {
+    let s = Sample::new();
+    let p = preview(&s.root, &s.expected, &s.path, "fresh", true).unwrap();
+    for (key, value) in [
+        ("branch.fresh.remote", "origin"),
+        ("includeIf.onbranch:fresh.path", "missing"),
+        ("core.hooksPath", "external"),
+        ("hook.mine.command", "false"),
+        ("filter.mine.smudge", "false"),
+    ] {
+        git(&s.root, &["config", key, value]);
+        assert!(s.confirm(&p).is_err(), "{key}");
+        assert!(
+            preview(&s.root, &s.expected, &s.path, "fresh", true).is_err(),
+            "{key}"
+        );
+        git(&s.root, &["config", "--unset", key]);
+    }
+    fs::write(s.root.join(".git/hooks/post-checkout"), "exit 1").unwrap();
+    assert!(s.confirm(&p).is_err());
+    assert!(!Path::new(&s.path).exists());
+}
