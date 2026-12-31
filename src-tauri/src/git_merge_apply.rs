@@ -61,7 +61,7 @@ fn display_identity(id: &Identity, role: Option<&RoleIdentity>) -> Result<String
 }
 
 /// commit-tree 不执行提交消息钩子。对可能要求这些步骤的仓库不签发确认，不读取或运行钩子内容。
-fn policy(root: &Path, branch: &str) -> Result<(), String> {
+pub(super) fn policy(root: &Path, branch: &str) -> Result<(), String> {
     transaction::check_format(root).map_err(|_| "本版普通合并仅支持完整检出的文件引用仓库。")?;
     if tracking::line(root, &["rev-parse", "--shared-index-path"])?.is_some_and(|v| !v.is_empty()) {
         return Err("当前仓库使用拆分索引，请在终端核对后合并。".into());

@@ -355,6 +355,22 @@ describe('上游与推送预览和确认', () => {
     dispose()
   })
 
+  it('完整冲突范围单独确认发起，不能混用创建提交的令牌', async () => {
+    mockDivergence()
+    const { state, applyMerge, dispose } = setup()
+    /** 保护范围既包含冲突项，也包含自动合入的路径。 */
+    const start = { token: '独立发起', paths: ['冲突文件', '自动合入'], backup: '本机备份' }
+    vi.mocked(invoke).mockResolvedValueOnce({ ...conflict, paths: ['冲突文件'], start })
+    await state.inspect()
+    await state.checkMerge()
+    expect(state.mergeDetails.value?.start).toBe(true)
+    expect(applyMerge).not.toHaveBeenCalled()
+    state.review()
+    await state.confirm()
+    expect(applyMerge).toHaveBeenCalledWith(expect.objectContaining({ token: start.token, start: true }))
+    dispose()
+  })
+
   it.each(['刷新', '新索引', '切换项目', '改路径', '隐藏标签', '其他写入', '备份', '新增改动', '切分支'])(
     '合并确认中出现%s立即作废，不能凭原预检再次写入', async change => {
       mockDivergence()

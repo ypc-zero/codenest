@@ -205,6 +205,21 @@ async fn git_merge_apply(
     .await
 }
 
+/// 在用户另行核对影响范围后启动真实合并，保持当前分支不提交。
+#[tauri::command]
+async fn git_merge_start(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    comparison: git::advance::Comparison,
+    token: String,
+) -> Result<String, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::advance::merge::start::apply_start(&dir, &expected, &comparison, &token)
+    })
+    .await
+}
+
 /// 从已登记项目定位专属管理目录，前端不能指定备份来源。
 #[tauri::command]
 async fn git_merge_recovery(
@@ -1101,6 +1116,7 @@ pub fn run() {
             git_advance_preview,
             git_merge_preview,
             git_merge_apply,
+            git_merge_start,
             git_merge_recovery,
             git_merge_recovery_diff,
             git_merge_recovery_export,

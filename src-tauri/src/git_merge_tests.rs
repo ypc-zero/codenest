@@ -6,6 +6,67 @@ use std::collections::BTreeMap;
 #[path = "git_merge_apply_tests.rs"]
 mod apply_tests;
 
+/// 预计冲突时只提供独立的发起确认。真实执行后按 Git 标记和索引核对，保留原始备份且不能重放。
+#[test]
+fn start_conflict_is_separate_and_preserves_originals() {
+    let sample = diverged(true);
+    let root = &sample.0;
+    let (expected, view) = inspect(root);
+    let before = files(root);
+    let preview = preview(root, &expected, &view.comparison).unwrap();
+    assert!(preview.confirmation.is_none());
+    let start = preview
+        .start
+        .as_ref()
+        .unwrap_or_else(|| panic!("{preview:?}"));
+    assert_eq!(start.paths, ["tracked"]);
+    assert_eq!(before, files(root));
+    let submit =
+        || advance::merge::start::apply_start(root, &expected, &view.comparison, &start.token);
+    submit().unwrap();
+    assert_eq!(head(&sample), preview.head);
+    assert_eq!(
+        sample.git(&["rev-parse", "MERGE_HEAD"]).trim(),
+        preview.target
+    );
+    assert_eq!(
+        fs::read(start.backup.join("index")).unwrap(),
+        before[&root.join(".git/index")]
+    );
+    assert_eq!(fs::read(start.backup.join("file-0000")).unwrap(), b"ours\n");
+    assert_eq!(sample.git(&["ls-files", "-u"]).lines().count(), 3);
+    let after = files(root);
+    assert!(submit().is_err());
+    assert_eq!(after, files(root));
+}
+
+/// 确认期间被编辑或加锁时绝不能创建备份、写入对象或改动操作标记。
+#[test]
+fn start_conflict_rejects_stale_and_locked_checkout() {
+    let sample = diverged(true);
+    let root = &sample.0;
+    let (expected, view) = inspect(root);
+    for name in [".git/index.lock", "tracked"] {
+        let start = preview(root, &expected, &view.comparison)
+            .unwrap()
+            .start
+            .unwrap();
+        fs::write(root.join(name), "edit\n").unwrap();
+        let before = files(root);
+        assert!(advance::merge::start::apply_start(
+            root,
+            &expected,
+            &view.comparison,
+            &start.token
+        )
+        .is_err());
+        assert_eq!(before, files(root));
+        if name.ends_with(".lock") {
+            fs::remove_file(root.join(name)).unwrap();
+        }
+    }
+}
+
 /// 从普通快进样本派生分叉，选择互不干涉的编辑或同一行竞争。
 fn diverged(conflict: bool) -> Fixture {
     let fixture = sample();

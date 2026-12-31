@@ -6,7 +6,7 @@ import {
 import { switchGitBranch, type BranchRequest } from '@/lib/gitBranches'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
-import { applyGitMerge, type MergeRequest } from '@/lib/gitMerge'
+import { applyGitMerge, startGitMerge, type MergeRequest } from '@/lib/gitMerge'
 import {
   applyGitConflict, reviewGitConflict, supportsConflictWrite,
   type ConflictRequest, type ConflictReview, type GitConflictChoice,
@@ -414,6 +414,15 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     const repo = repository.value
     if (repo?.mergeState || repo?.changes.length || request.comparison.initial) {
       throw new Error('工作树存在改动或操作状态已变化，请先核对。')
+    }
+    if (request.start) {
+      /** 启动真实合并不会生成提交，完成后直接读取实际合并标记。 */
+      let notice = ''
+      await applyPreview('merge', request, async id => {
+        notice = await startGitMerge(id, request)
+        return null
+      }, () => notice)
+      return
     }
     /** 预览里没有新提交的标识，仅在成功回执到达后填入。 */
     let commit = ''

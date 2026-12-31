@@ -6,7 +6,7 @@ import {
   type AdvancePreview, type AdvanceRequest,
 } from '@/lib/gitAdvance'
 import type { HistoryCommit, HistoryFile } from '@/lib/gitHistory'
-import { mergeConfirmation, previewGitMerge, type GitMergePreview, type MergeRequest } from '@/lib/gitMerge'
+import { mergeConfirmation, startConfirmation, previewGitMerge, type GitMergePreview, type MergeRequest } from '@/lib/gitMerge'
 import { cancelGitPush, previewGitPublish, previewGitPush, type PublishRequest, type PushPreview, type PushRequest } from '@/lib/gitPush'
 import { useGitCommitDetail } from './useGitCommitDetail'
 
@@ -261,8 +261,11 @@ export function useGitAdvance(ctx: AdvanceContext) {
     const panel = mergePanel.value
     if (panel?.status !== 'ready') return null
     /** 兼容旧桌面端，缺少任意字段时仍可查看只读模拟。 */
+    const start = startConfirmation(panel.result)
+    if (start) return { ...start, start: true as const }
+    /** 无冲突时仍要求完整的提交身份。 */
     const confirmation = mergeConfirmation(panel.result)
-    return confirmation && { ...confirmation, paths: panel.result.paths }
+    return confirmation && { ...confirmation, paths: panel.result.paths, start: false as const }
   })
   /** 进入确认和实际提交复用同一条件，预检结果不能覆盖当前工作树的只读保护。 */
   const canMerge = computed(() => mergeSnapshotValid.value && !previewGit && isTauri() && !!mergeDetails.value
@@ -506,7 +509,8 @@ export function useGitAdvance(ctx: AdvanceContext) {
     try {
       if (mergePanel.value) {
         // 无论用户从哪一侧历史进入，始终使用上游预览的主范围。
-        await ctx.applyMerge({ expected: view.expected, comparison: view.comparison, token })
+        await ctx.applyMerge({ expected: view.expected, comparison: view.comparison, token,
+          ...(mergeDetails.value?.start ? { start: true as const } : {}) })
       } else if (outgoing.value) {
         /** 同步置忙后才生成标识，连续双击只会产生一个 UUID 和一次写入。 */
         const operationId = crypto.randomUUID()

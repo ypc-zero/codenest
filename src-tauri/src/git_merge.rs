@@ -1,6 +1,8 @@
 //! 普通合并的离线模拟。上游主方向可在完整复核后另行签发普通合并确认版本。
 #[path = "git_merge_apply.rs"]
 mod apply;
+#[path = "git_merge_start.rs"]
+pub mod start;
 use super::{
     super::{
         advance_content, advance_guard, bounded, branches, fetch_process, git_command, hidden,
@@ -26,7 +28,7 @@ const INVALID: &str = "无法取得完整的模拟结果，请检查 Git 是否�
 /// 内置策略以外的配置可能改变冲突结论，不能悄悄忽略。
 const CUSTOM: &str = "仓库使用特殊合并配置、属性或过滤器，无法按默认策略可靠模拟，请在终端核对。";
 
-/// 结果只描述固定提交；仅受支持的无冲突结果可以进入独立的二次确认。
+/// 两种确认互斥。预计冲突时只能发起合并，不能直接创建提交。
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergePreview {
@@ -53,6 +55,9 @@ pub struct MergePreview {
     /// 只读预览标识不能用于写入。写入版本另行绑定结果树、身份和合并方向。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<Confirmation>,
+    /// 仅限开始真实合并，不授权提交或继续。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<start::Start>,
 }
 
 /// 对跟踪映射和比较方向额外签发只读版本，区分快进确认、推送反向比较与本次预检。
@@ -256,7 +261,7 @@ enum Simulation {
     /// 完整合并树及相对 HEAD 的全部净变动。
     Clean { tree: String, paths: Vec<String> },
     /// Git 报告的冲突路径。
-    Conflict(Vec<String>),
+    Conflict(Vec<String>, Result<Vec<String>, String>),
 }
 
 /// 默认将新对象写入临时仓。仅在确认版本重新匹配后允许同一算法将对象写入实际对象库。
@@ -310,7 +315,10 @@ fn simulate(project: &Path, plan: &Plan, materialize: bool) -> Result<Simulation
         .map_err(|_| INVALID)?;
     let (tree, conflict) = parse(output.status.code(), &output.stdout, head.len())?;
     if let Some(paths) = conflict {
-        return Ok(Simulation::Conflict(paths));
+        // 保留 Git 的冲突判定。即使无法安全发起，也能单独浏览预计冲突路径。
+        let affected = branches::protect_project_in(project, root, head, tree, command)
+            .and_then(|_| advance_content::merged_paths(root, head, tree, command));
+        return Ok(Simulation::Conflict(paths, affected));
     }
     if !output.stderr.is_empty() {
         return Err(INVALID.into());
@@ -346,10 +354,17 @@ pub fn preview(
     let plan = resolve(project, expected, comparison, &common)?;
     let result = ready(&plan, comparison).and_then(|_| simulate(project, &plan, false));
     let latest = resolve(project, expected, comparison, &common)?;
+    let mut start = None;
     let (outcome, mut paths, mut reason, tree) =
         match result.and_then(|value| ready(&latest, comparison).map(|_| value)) {
             Ok(Simulation::Clean { tree, paths }) => ("clean", paths, None, Some(tree)),
-            Ok(Simulation::Conflict(paths)) => ("conflict", paths, None, None),
+            Ok(Simulation::Conflict(paths, affected)) => {
+                let result = affected
+                    .and_then(|net| start::issue(project, &latest, comparison, &paths, net));
+                let reason = result.as_ref().err().cloned();
+                start = result.ok();
+                ("conflict", paths, reason, None)
+            }
             Err(reason) => ("blocked", Vec::new(), Some(reason), None),
         };
     let truncated = display(&mut paths);
@@ -372,6 +387,7 @@ pub fn preview(
         outcome,
         truncated,
         confirmation,
+        start: if truncated { None } else { start },
         paths,
         reason,
     })

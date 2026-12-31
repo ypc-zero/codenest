@@ -10,7 +10,14 @@ interface MergeConfirmation {
   /** 将写入提交的提交者姓名和邮箱，可能与作者不同。 */ committer: string
 }
 
-/** 上游并入当前分支的只读模拟。预检本身不写入，只有完整的干净结果才可能进入确认。 */
+/** 预计冲突时的独立确认。只允许启动合并，不能用于直接创建提交。 */
+interface MergeStart {
+  /** 本次发起令牌。 */ token: string
+  /** 即将保存的原件及可能新增的路径。 */ paths: string[]
+  /** 本工作树的明文备份目录。 */ backup: string
+}
+
+/** 上游并入当前分支的只读模拟，两种确认互斥。 */
 export interface GitMergePreview {
   /** 与本次上游预览完全一致的工作树根目录。 */ root: string
   /** 接收上游改动的当前本地分支。 */ branch: string
@@ -23,6 +30,7 @@ export interface GitMergePreview {
   /** 为真时只展示了部分路径，列表长度不代表总数。 */ truncated: boolean
   /** 原生端给出的阻止原因或附加说明，无说明时为 null。 */ reason: string | null
   /** 旧版预检和只读结果可以省略此字段或返回 null。 */ confirmation?: MergeConfirmation | null
+  /** 可保护的真实合并入口。 */ start?: MergeStart
 }
 
 /** 用户二次确认后冻结的写入参数，绝不透传整份预检或可编辑字段。 */
@@ -30,6 +38,7 @@ export interface MergeRequest {
   /** 打开上游预览时的工作树版本。 */ expected: string
   /** 主比较从本地 HEAD 指向固定上游，保留后端签发的跟踪版本。 */ comparison: IncomingComparison
   /** 来自本次合并预检的确认令牌。 */ token: string
+  /** 明确区分启动冲突处理与创建无冲突提交。 */ start?: true
 }
 
 /** 合并命令的成功回执。附带警告时仍然已经创建提交。 */
@@ -47,13 +56,31 @@ function completeIdentity(value: string) {
 export function mergeConfirmation(result: GitMergePreview) {
   /** 只有明确返回的四项均完整，才有可供用户核对的提交。 */
   const info = result.confirmation
-  if (result.outcome !== 'clean' || result.truncated !== false || !info
+  if (result.start || result.outcome !== 'clean' || result.truncated !== false || !info
     || typeof info.token !== 'string' || !info.token.trim() || typeof info.message !== 'string' || !info.message.trim()
     || !completeIdentity(info.author) || !completeIdentity(info.committer)) return null
   return info
 }
 
-/** 唯一的普通合并写入口。回执异常时结果未知，交给工作台读回核对，禁止补发。 */
+/** 发起前须展示完整影响范围，任何冲突路径缺失都只显示预检。 */
+export function startConfirmation(result: GitMergePreview) {
+  /** 原生签发的保护范围应覆盖所有冲突项。 */
+  const info = result.start
+  if (result.outcome !== 'conflict' || result.truncated !== false || result.confirmation || result.reason
+    || !result.paths.length || typeof info?.token !== 'string' || !info.token.trim()
+    || typeof info.backup !== 'string' || !info.backup.trim() || !Array.isArray(info.paths)
+    || info.paths.some(p => typeof p !== 'string' || !p || p.includes('\0'))
+    || !result.paths.every(p => info.paths.includes(p))) return null
+  return info
+}
+
+/** 使用固定主方向发起真实合并，成功消息包含已核实的恢复目录。 */
+export async function startGitMerge(projectId: string, { expected, comparison, token }: MergeRequest) {
+  if (previewGit || !isTauri()) throw new Error('仅桌面应用可发起合并。')
+  return invoke<string>('git_merge_start', { projectId, expected, comparison, token })
+}
+
+/** 无冲突合并提交入口。回执异常时结果未知，交给工作台读回核对，禁止补发。 */
 export async function applyGitMerge(projectId: string, { expected, comparison, token }: MergeRequest): Promise<MergeReceipt> {
   if (previewGit || !isTauri()) throw new Error('仅桌面应用可创建本地合并提交。')
   /** 只传递已核对的快照，不传入草稿、身份、标题或用户指定的任意引用。 */
