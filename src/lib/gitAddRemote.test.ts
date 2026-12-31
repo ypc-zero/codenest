@@ -198,6 +198,17 @@ describe('修改远端地址的原生命令边界', () => {
     expect(await addGitRemote('甲', { ...request, edit: true })).toBe('请刷新「远端与上游」核对地址修改结果，避免重复保存。')
     expect(invoke).toHaveBeenCalledTimes(3)
   })
+
+  it('编辑名称固定时，同名和引用冲突不能提示用户在只读表单中更名', () => {
+    for (const reason of ['同名冲突', '引用冲突', '相同名称的远端', '远端名称已存在']) {
+      /** 原生桥接和弹窗可能先后归类，同一错误应始终提示核对配置，不展示诊断原文。 */
+      const guidance = addRemoteProblem(reason + ' ' + request.address, true)
+      expect(guidance).toMatch(/重新预览|普通远端/)
+      expect(guidance).not.toMatch(/名称|无需修改|example.invalid/)
+      expect(addRemoteProblem(new Error(guidance), true)).toBe(guidance)
+    }
+    expect(addRemoteProblem('新旧地址相同', true)).toContain('无需修改')
+  })
 })
 
 describe('普通浏览器与固定演示隔离', () => {
