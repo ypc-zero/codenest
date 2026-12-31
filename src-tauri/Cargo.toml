@@ -2,7 +2,7 @@
 name = "codenest"
 # 让命令行和桌面打包工具都使用保留品牌大小写的 Windows 程序名。
 default-run = "CodeNest"
-version = "0.1.18"
+version = "0.1.19"
 description = "轻量本地项目管理器"
 edition = "2021"
 
