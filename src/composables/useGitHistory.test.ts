@@ -52,6 +52,33 @@ describe('Git 历史页的引用、图和详情', () => {
     vi.mocked(loadCommitDetail).mockImplementation(async (_id, oid, parent) => detail(oid === merge.oid ? merge : side, parent))
   })
 
+  it('侧栏首次进入直接读取远端完整引用，慢响应不能覆盖随后选中的本地分支', async () => {
+    const view = useGitHistory()
+    const slow = deferred<HistoryRefs>()
+    vi.mocked(loadHistoryRefs).mockReturnValueOnce(slow.promise)
+    const old = view.open('A', 'refs/remotes/origin/dev')
+    await view.open('A', 'refs/heads/topic')
+    slow.resolve(refs)
+    await old
+    expect(view.scope.value).toBe('refs/heads/topic')
+    expect(loadHistoryPage).toHaveBeenCalledExactlyOnceWith('A', ['side'], 0, 60)
+    await view.open('A', 'refs/remotes/origin/dev')
+    expect(view.remotes.value).toBe(true)
+    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['remote'], 0, 60)
+    await view.open('A', '')
+    expect(loadHistoryPage).toHaveBeenLastCalledWith('A', ['merge'], 0, 60)
+  })
+
+  it('本地目标消失时不把同名远端当作替代，切仓后也不复用旧筛选', async () => {
+    const view = useGitHistory()
+    await view.open('A', 'refs/heads/dev')
+    expect(view.listError.value).toContain('已不存在')
+    expect(loadHistoryPage).not.toHaveBeenCalled()
+    await view.open('B')
+    expect(view.scope.value).toBe('current')
+    expect(loadHistoryPage).toHaveBeenCalledExactlyOnceWith('B', ['merge'], 0, 60)
+  })
+
   it('只用可见分支启动遍历，隐藏所选远端时回退至当前 HEAD', async () => {
     const view = useGitHistory()
     await view.open('A')

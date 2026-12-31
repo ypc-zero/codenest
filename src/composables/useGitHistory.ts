@@ -119,7 +119,7 @@ export function useGitHistory() {
   }
 
   /** 读取仓库当前引用；刷新期间分支即使发生移动也不会混入旧分页。 */
-  async function open(id: string) {
+  async function open(id: string, resource?: string) {
     ++refsVersion
     const same = id === projectId
     const previous = same ? selected.value : null
@@ -129,6 +129,11 @@ export function useGitHistory() {
       scope.value = 'current'
       remotes.value = false
     }
+    // 资源树和历史下拉框共享同一个范围。以完整引用区分同名分支，首次打开直接读目标页。
+    if (resource !== undefined) {
+      scope.value = resource || 'current'
+      if (resource.startsWith('refs/remotes/')) remotes.value = true
+    }
     projectId = id
     snapshot.value = null
     loading.value = true
@@ -136,6 +141,13 @@ export function useGitHistory() {
       const refs = await loadHistoryRefs(id)
       if (version !== listVersion) return
       snapshot.value = refs
+      // 已被外部删除的目标不能静默替换成另一条同名分支，也不显示上一次的提交。
+      if (resource && !refs.refs.some(item => item.name === resource && item.kind !== 'tag')) {
+        scope.value = 'current'
+        listError.value = '浏览的分支已不存在，请刷新仓库后重新选择。'
+        loading.value = false
+        return
+      }
       await firstPage(version, previous, previousParent)
     } catch (error) {
       if (version === listVersion) {

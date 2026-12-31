@@ -9,7 +9,9 @@ import { appearance } from '@/composables/useAppearance'
 import { commitGraphWidth } from '@/lib/commitGraph'
 
 /** 历史查询按已保存的项目标识定位本地仓库。 */
-const props = defineProps<{ projectId: string }>()
+const props = defineProps<{ projectId: string; initialResource?: string }>()
+/** 将历史下拉框和外部引用刷新后的真实范围同步给同一标签的资源树。 */
+const emit = defineEmits<{ scope: [name: string] }>()
 const {
   snapshot, scope, remotes, labels, rows, lanes, hasMore, loading, listError,
   selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
@@ -73,14 +75,19 @@ function applyFilter(next: string, showRemotes: boolean) {
   void filter(next, showRemotes)
 }
 
-watch(() => props.projectId, () => { void reload() }, { immediate: true })
+/** 资源树每次选择均重验引用，不使用上次历史页缓存的分支起点。 */
+function browse(resource: string) {
+  return open(props.projectId, resource)
+}
+watch(scope, name => emit('scope', name), { flush: 'sync' })
+watch(() => props.projectId, () => { void open(props.projectId, props.initialResource) }, { immediate: true })
 // 只有重新建立提交图才回到第一行，单纯同步引用不打断翻页和阅读位置。
 watch(rows, (next, previous) => {
   if (!next.length && previous.length) scrollTo(0)
 })
 watch(detail, () => { fileLimit.value = fileBatch })
 onUnmounted(dispose)
-defineExpose({ reload, synchronize, busy: loading })
+defineExpose({ reload, synchronize, browse, busy: loading })
 </script>
 
 <template>
