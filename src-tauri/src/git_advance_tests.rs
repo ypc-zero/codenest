@@ -8,6 +8,75 @@ mod merge_tests;
 /// 不可达的演示地址只用于让 Git 解析常规远端跟踪规则。
 const UPSTREAM: &str = "refs/remotes/east/next";
 
+/// 同一来源和提交也不能混用两种确认。快进只更新当前分支，不改变跟踪配置。
+#[test]
+fn selected_forward_is_scoped() {
+    let fixture = sample();
+    let root = &fixture.0;
+    let (expected, upstream) = inspect(root);
+    let oid = &upstream.comparison.target;
+    let view = advance::branch_compare(root, &expected, UPSTREAM, oid).unwrap();
+    assert_eq!(view.upstream, UPSTREAM);
+    let token = view.token.as_deref().unwrap();
+    let run = |ticket, name| advance::branch_forward(root, &expected, ticket, name, oid);
+    assert!(advance::apply(root, &expected, token).is_err());
+    assert!(run(upstream.token.as_deref().unwrap(), UPSTREAM).is_err());
+    assert!(run(token, "refs/heads/next").is_err());
+    let lock = root.join(".git/refs/remotes/east/next.lock");
+    fs::write(&lock, "").unwrap();
+    assert!(run(token, UPSTREAM).is_err());
+    fs::remove_file(lock).unwrap();
+    fs::write(root.join("untracked"), "keep").unwrap();
+    assert!(run(token, UPSTREAM).is_err());
+    fs::remove_file(root.join("untracked")).unwrap();
+    let config = fs::read(root.join(".git/config")).unwrap();
+    run(token, UPSTREAM).unwrap();
+    assert_eq!(&head(&fixture), oid);
+    assert_eq!(fs::read(root.join(".git/config")).unwrap(), config);
+}
+
+/// 无上游时验证精确引用、占用、移动和纯领先范围，旧比较仍能按原提交读取。
+#[test]
+fn selected_local_is_pinned() {
+    let fixture = sample();
+    let root = &fixture.0;
+    fixture.git(&["branch", "--unset-upstream"]);
+    fixture.git(&["symbolic-ref", "refs/remotes/east/HEAD", UPSTREAM]);
+    let expected = repository(root).unwrap().write_token;
+    let oid = fixture.git(&["rev-parse", "next"]).trim().to_owned();
+    let name = "refs/heads/next";
+    let compare = |reference| advance::branch_compare(root, &expected, reference, &oid);
+    for invalid in [
+        "next",
+        "refs/tags/next",
+        "refs/remotes/east/HEAD",
+        "refs/heads/ne*",
+    ] {
+        assert!(compare(invalid).is_err());
+    }
+    let view = compare(name).unwrap();
+    let token = view.token.unwrap();
+    let linked = tempfile::tempdir().unwrap();
+    let path = linked.path().join("linked");
+    fixture.git(&["worktree", "add", path.to_str().unwrap(), "next"]);
+    assert!(advance::branch_forward(root, &expected, &token, name, &oid).is_err());
+    fixture.git(&["worktree", "remove", path.to_str().unwrap()]);
+    fixture.git(&["update-ref", name, "next~1"]);
+    assert!(advance::branch_forward(root, &expected, &token, name, &oid).is_err());
+    assert_eq!(view.comparison.page(root, 0, 2).unwrap().commits.len(), 2);
+    fixture.git(&["branch", "old"]);
+    let old = head(&fixture);
+    let view = compare(UPSTREAM).unwrap();
+    advance::branch_forward(root, &expected, &view.token.unwrap(), UPSTREAM, &oid).unwrap();
+    let expected = repository(root).unwrap().write_token;
+    let ahead = advance::branch_compare(root, &expected, "refs/heads/old", &old).unwrap();
+    assert_eq!((ahead.ahead, ahead.behind), (2, 0));
+    assert_eq!(
+        ahead.reverse.unwrap().files(root).unwrap()[0].path,
+        "tracked"
+    );
+}
+
 /// 构造两个上游独有提交，其中第一步新增的临时文件已在第二步撤销，净变化仅含 tracked。
 fn sample() -> Fixture {
     let fixture = writable_fixture();

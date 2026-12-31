@@ -1,4 +1,4 @@
-//! 固定提交的离线比较和显式快进。所有写入目标由后端重新解析，界面不能指定命令或目标引用。
+//! 固定提交的离线比较和显式快进。所选引用只作来源，写入目标始终是后端复核的当前分支。
 
 use super::{
     advance_guard, git_command,
@@ -31,6 +31,9 @@ const NO_BASE: &str = "无法确定唯一的共同祖先，只能查看单次提
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Comparison {
+    /// 仅指定分支比较携带完整来源。分叉确认同时绑定来源和提交，缺省时沿用真实上游。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<String>,
     /// 提交列表中排除的一侧。首次发布没有远端分支，以当前对象格式的全零标识表示。
     pub head: String,
     /// 待读取的一侧。预览上游默认取上游，预览推送默认取本地 HEAD，分叉切换时取另一端。
@@ -39,7 +42,7 @@ pub struct Comparison {
     pub base: Option<String>,
     /// 将比较类型、项目路径、工作树与三个固定端点绑定的只读版本，不用于放行写操作。
     pub version: String,
-    /// 只在上游预览的分叉主方向签发，额外绑定实际跟踪映射，同一提交换上游也须刷新。
+    /// 只在分叉主方向签发，额外绑定来源类型及引用，同一提交换来源也须刷新。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     merge_version: Option<String>,
     /// 仅首次发布使用全历史和空树基点。普通比较省略该字段，两种取值均参与版本校验。
@@ -86,6 +89,7 @@ impl Comparison {
             base,
             version,
             initial: false,
+            reference: None,
             merge_version: None,
         }
     }
@@ -129,6 +133,7 @@ impl Comparison {
             base: Some(base),
             version,
             initial: true,
+            reference: None,
             merge_version: None,
         };
         Ok((comparison, count))
@@ -220,7 +225,7 @@ pub struct AdvancePreview {
     pub behind: u64,
     /// 绑定项目和固定端点的只读查询参数。
     pub comparison: Comparison,
-    /// 分叉时供查看本地独有历史使用，只有读取权限，不含快进或推送令牌。
+    /// 分叉或指定来源时供查看本地独有历史使用，只有读取权限，不含快进或推送令牌。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reverse: Option<Comparison>,
     /// 无法快进时给出的中文说明，预览接口不在受阻时发放写入版本。
@@ -257,7 +262,9 @@ fn comparison_base(
 struct Plan {
     /// 当前真实工作树的本地状态，含暂存内容版本。
     snapshot: GitRepository,
-    /// 在该工作树的 HEAD 上解析出的完整上游映射。
+    /// 为真时来源由用户指定，不读取或修改当前分支的跟踪映射。
+    selected: bool,
+    /// 快进和合并共用的固定端点。指定来源时不使用远端名和跟踪配置字段。
     pair: Upstream,
     /// 简洁的上游名称，仅用于预览说明。
     upstream: String,
@@ -270,6 +277,86 @@ struct Plan {
 }
 
 impl Plan {
+    /// 预检、执行和事务内复核均按同一种来源重新读取，指定引用失效时禁止回退到上游。
+    fn resolve(
+        project: &Path,
+        expected: &str,
+        selection: Option<(&str, &str)>,
+    ) -> Result<Self, String> {
+        let Some((reference, oid)) = selection else {
+            return Self::read(project, expected);
+        };
+        validate_oid(oid)?;
+        if !(reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/"))
+            || !tracking::displayable(reference)
+        {
+            return Err("请选择完整的本地分支或远端跟踪引用。".into());
+        }
+        let snapshot = checked_snapshot(project, expected)?;
+        if snapshot.head_state != "branch" {
+            return Err("请先检出已有提交的本地分支。".into());
+        }
+        let root = Path::new(&snapshot.root);
+        let head = snapshot.head_oid.as_deref().ok_or(CHANGED)?;
+        Self::direct_ref(root, reference, oid)?;
+        let (ahead, behind) = tracking::counts(root, head, oid).ok_or(CHANGED)?;
+        Ok(Self {
+            selected: true,
+            common: common_dir(root)?,
+            pair: Upstream {
+                head: head.to_owned(),
+                target: oid.to_owned(),
+                reference: reference.to_owned(),
+                remote: String::new(),
+                source: String::new(),
+                direct: true,
+            },
+            upstream: reference.to_owned(),
+            snapshot,
+            ahead,
+            behind,
+        })
+    }
+
+    /// 精确匹配完整名称、原始对象和类型，拒绝目录前缀、符号引用及指向标签的引用。
+    fn direct_ref(root: &Path, reference: &str, oid: &str) -> Result<(), String> {
+        let row = tracking::line(
+            root,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)",
+                "--",
+                reference,
+            ],
+        )?
+        .ok_or(CHANGED)?;
+        if !row.split('\0').eq([reference, oid, "commit", ""]) {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
+    /// 指定来源时只允许干净工作树，并检查当前分支是否重复检出、来源是否已被其他工作树占用。
+    fn verify_selection(&self, root: &Path, current: &str, locked: bool) -> Result<(), String> {
+        if !self.snapshot.changes.is_empty() {
+            return Err("工作树或暂存区有改动，请保全改动后重新比较。".into());
+        }
+        let source = &self.pair.reference;
+        if !locked
+            && self
+                .common
+                .join(format!("{source}.lock"))
+                .try_exists()
+                .map_err(|_| CHANGED)?
+        {
+            return Err("所选引用已锁定，请稍后重新比较。".into());
+        }
+        advance_guard::protect_branches(root, &self.snapshot.branch, Some(source))?;
+        Self::direct_ref(root, source, &self.pair.target)?;
+        Self::direct_ref(root, current, &self.pair.head)
+    }
+
     /// 通过项目重新定位工作树和索引，核对跟踪快照与用户看到的工作台版本是否仍然一致。
     fn read(project: &Path, expected: &str) -> Result<Self, String> {
         let snapshot = checked_snapshot(project, expected)?;
@@ -291,6 +378,7 @@ impl Plan {
         }
         Ok(Self {
             common: common_dir(Path::new(&snapshot.root))?,
+            selected: false,
             snapshot,
             pair,
             upstream: tracking.upstream.ok_or(message)?,
@@ -302,6 +390,7 @@ impl Plan {
     /// 版本不仅覆盖两个提交，还包含工作树、用户选择的项目、分支、上游映射及索引版本。
     fn token(&self, project: &Path) -> String {
         let version = VERSIONS.hash_one((
+            self.selected,
             project,
             &self.common,
             &self.snapshot.root,
@@ -315,10 +404,17 @@ impl Plan {
     }
 
     /// Git 的上游查询只返回第一条映射。每次最终核对都需单独确认唯一性及 HEAD 的直接指向。
-    fn verify_branch(&self) -> Result<(), String> {
+    fn verify_branch(&self, locked: bool) -> Result<(), String> {
         let root = Path::new(&self.snapshot.root);
         let branch = &self.snapshot.branch;
         let reference = format!("refs/heads/{branch}");
+        let current = tracking::line(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?;
+        if current.as_deref() != Some(&reference) {
+            return Err(CHANGED.into());
+        }
+        if self.selected {
+            return self.verify_selection(root, &reference, locked);
+        }
         if !self.pair.direct || !self.pair.source.starts_with("refs/heads/") {
             return Err("当前分支或上游使用间接引用，无法安全快进。".into());
         }
@@ -330,10 +426,6 @@ impl Plan {
             != Some(&self.pair.source)
         {
             return Err("无法确定唯一上游，请检查当前分支的跟踪配置。".into());
-        }
-        let current = tracking::line(root, &["symbolic-ref", "--quiet", "--no-recurse", "HEAD"])?;
-        if current.as_deref() != Some(&reference) {
-            return Err(CHANGED.into());
         }
         // 计数和文件检查可能耗时。最后一条查询不再计算历史，直接核对当前分支、旧值和全部有效映射。
         let row = tracking::branch_record(root, &reference)?.ok_or(CHANGED)?;
@@ -353,6 +445,9 @@ impl Plan {
     /// 快进仅支持唯一的直接上游和已知的真实祖先关系。分叉、同步或操作进行中均保留只读预览。
     fn ready(&self, project: &Path) -> Result<(), String> {
         if self.behind == 0 {
+            if self.selected {
+                return Err("所选分支没有可合入的新提交。".into());
+            }
             return Err(if self.ahead == 0 {
                 "本地分支与已获取的上游一致。"
             } else {
@@ -363,7 +458,7 @@ impl Plan {
         if self.ahead > 0 {
             return Err("分支已分叉，无法快进。请在终端核对两侧提交后处理。".into());
         }
-        self.verify_branch()?;
+        self.verify_branch(false)?;
         let root = Path::new(&self.snapshot.root);
         transaction::check_format(root)?;
         let ancestor = tracking::query(
@@ -417,9 +512,26 @@ impl Plan {
 
 /// 预览不获取远端、不启动写命令，也不会自动合入。文件风险仅限制确认，不妨碍查看上游。
 pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String> {
-    let plan = Plan::read(project, expected)?;
+    build_preview(project, Plan::read(project, expected)?)
+}
+
+/// 只比较侧栏所选的本机引用，不访问网络，也不要求当前分支配置上游。
+pub fn branch_compare(
+    project: &Path,
+    expected: &str,
+    reference: &str,
+    oid: &str,
+) -> Result<AdvancePreview, String> {
+    build_preview(
+        project,
+        Plan::resolve(project, expected, Some((reference, oid)))?,
+    )
+}
+
+/// 两种入口共用比较、保护和确认。仅指定来源时补齐纯领先方向，保持上游与推送的协议。
+fn build_preview(project: &Path, plan: Plan) -> Result<AdvancePreview, String> {
     let root = Path::new(&plan.snapshot.root);
-    let (mut comparison, reverse) = Comparison::for_branches(
+    let (mut comparison, mut reverse) = Comparison::for_branches(
         project,
         root,
         &plan.pair.head,
@@ -427,7 +539,19 @@ pub fn preview(project: &Path, expected: &str) -> Result<AdvancePreview, String>
         plan.ahead,
         plan.behind,
     );
-    if reverse.is_some() {
+    if plan.selected {
+        comparison.reference = Some(plan.pair.reference.clone());
+        if plan.ahead > 0 && plan.behind == 0 {
+            reverse = Some(Comparison::pinned(
+                project,
+                root,
+                &plan.pair.target,
+                &plan.pair.head,
+                comparison.base.clone(),
+            ));
+        }
+    }
+    if plan.ahead > 0 && plan.behind > 0 {
         comparison.merge_version = Some(merge::version(project, &plan, &comparison));
     }
     let blocked_reason = plan.ready(project).err();
@@ -464,9 +588,30 @@ fn at_target(plan: &Plan) -> Result<bool, String> {
 
 /// 按已确认的本机上游执行一次快进。与获取、提交和配置变更共用仓库锁，不排队执行过期意图。
 pub fn apply(project: &Path, expected: &str, token: &str) -> Result<Option<String>, String> {
+    forward(project, expected, token, None)
+}
+
+/// 将当前分支快进至已确认的侧栏来源。令牌同时绑定入口、完整引用和提交。
+pub fn branch_forward(
+    project: &Path,
+    expected: &str,
+    token: &str,
+    reference: &str,
+    oid: &str,
+) -> Result<Option<String>, String> {
+    forward(project, expected, token, Some((reference, oid)))
+}
+
+/// 在同一仓库写锁下重新解析用户确认的来源，再进入引用与索引事务。
+fn forward(
+    project: &Path,
+    expected: &str,
+    token: &str,
+    selection: Option<(&str, &str)>,
+) -> Result<Option<String>, String> {
     let common = common_dir(&Worktree::find_root(project)?)?;
     let guard = WriteGuard::repository(&common)?;
-    let plan = Plan::read(project, expected)?;
+    let plan = Plan::resolve(project, expected, selection)?;
     if plan.common != common || plan.token(project) != token {
         return Err(CHANGED.into());
     }
