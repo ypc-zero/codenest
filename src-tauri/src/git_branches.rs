@@ -1,5 +1,9 @@
 //! 本地与远端分支选择和切换。写入前重新核对工作树、目标引用及关联工作树占用。
 
+#[path = "git_branches/manage.rs"]
+mod management;
+pub use management::manage;
+
 #[path = "git_remote_branches.rs"]
 mod remote;
 pub use remote::{remote_list, switch_tracking, RemoteBranch};
