@@ -71,6 +71,8 @@ pub(super) mod merge_backup;
 pub mod merge_flow;
 #[path = "git_merge_state.rs"]
 mod merge_state;
+#[path = "git_partial.rs"]
+pub mod partial;
 #[path = "git_push.rs"]
 pub mod push;
 #[path = "git_push_target.rs"]

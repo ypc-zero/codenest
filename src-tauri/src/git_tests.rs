@@ -16,6 +16,8 @@ mod link_upstream_tests;
 mod local_branch_tests;
 #[path = "git_write_tests.rs"]
 mod local_write_tests;
+#[path = "git_partial_tests.rs"]
+mod partial_tests;
 #[path = "git_publish_tests.rs"]
 mod publish_tests;
 #[path = "git_push_tests.rs"]
