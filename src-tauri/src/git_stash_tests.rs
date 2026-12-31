@@ -93,3 +93,94 @@ fn rejects_partial_records() {
         assert!(parse(record.as_bytes()).is_err());
     }
 }
+
+/// 真正删除栈中间、顶部、最后一条。清空后再入栈须正常工作，且不能改动本地文件。
+#[test]
+fn remove_only_the_confirmed_entry() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    for name in ["old", "middle", "new"] {
+        push(root, name);
+    }
+    fs::write(root.join("file"), "local").unwrap();
+    let expected = token(root);
+    git(root, &["pack-refs", "--all"]);
+    for (i, remaining) in [
+        (1, vec!["On main: new", "On main: old"]),
+        (0, vec!["On main: old"]),
+        (0, vec![]),
+    ] {
+        let stack = list(root, &expected).unwrap();
+        let oid = &stack.entries[i].oid;
+        assert_eq!(
+            drop_entry(root, &expected, &stack.token, i as u32, oid).unwrap(),
+            None
+        );
+        let current = list(root, &expected).unwrap();
+        assert_eq!(
+            current
+                .entries
+                .iter()
+                .map(|e| e.subject.as_str())
+                .collect::<Vec<_>>(),
+            remaining
+        );
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"local");
+    }
+    push(root, "fresh");
+    assert_eq!(list(root, &expected).unwrap().entries.len(), 1);
+}
+
+/// 即使配置默认要求恢复索引，未勾选时也只按普通 apply 还原修改。勾选后保留两层字节。
+#[test]
+fn restore_index_is_explicit() {
+    for restore in [false, true] {
+        let dir = sample("--object-format=sha1");
+        let root = dir.path();
+        git(root, &["config", "stash.index", "true"]);
+        fs::write(root.join("file"), "staged").unwrap();
+        git(root, &["add", "file"]);
+        push(root, "working");
+        let expected = token(root);
+        let stack = list(root, &expected).unwrap();
+        let result = apply(
+            root,
+            &expected,
+            &stack.token,
+            0,
+            &stack.entries[0].oid,
+            restore,
+            restore,
+        )
+        .unwrap();
+        assert_eq!(result, None);
+        assert_eq!(
+            git(root, &["show", ":file"]),
+            if restore { "staged" } else { "base" }
+        );
+        assert_eq!(fs::read(root.join("file")).unwrap(), b"working");
+        assert_eq!(git(root, &["stash", "list"]).is_empty(), restore);
+    }
+}
+
+/// 两侧提交修改同一行。应用后删除也必须停在冲突现场，保留原日志和索引阶段。
+#[test]
+fn conflicts_keep_original_and_stages() {
+    let dir = sample("--object-format=sha1");
+    let root = dir.path();
+    push(root, "stash");
+    fs::write(root.join("file"), "current").unwrap();
+    git(root, &["commit", "-am", "changed"]);
+    let expected = token(root);
+    let stack = list(root, &expected).unwrap();
+    let oid = &stack.entries[0].oid;
+    let reason = apply(root, &expected, &stack.token, 0, oid, true, false).unwrap_err();
+    assert!(
+        reason.contains("改动页") && reason.contains("冲突"),
+        "{reason}"
+    );
+    assert_eq!(git(root, &["show", ":2:file"]), "current");
+    assert_eq!(git(root, &["show", ":3:file"]), "stash");
+    assert!(!root.join(".git/MERGE_HEAD").exists());
+    verify(root, &stack.token, 0, oid).unwrap();
+}

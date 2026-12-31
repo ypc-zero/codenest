@@ -1,11 +1,19 @@
 //! 读取系统 Git 创建的搁置。工作树写入令牌绑定 HEAD 与索引，另用完整日志绑定共享栈。
 
 use super::{
-    config::Location, merge_backup, tracking, validate_oid, write::checked_snapshot, METADATA_LIMIT,
+    config::Location,
+    merge_backup, repository, tracking, validate_oid,
+    write::{checked_snapshot, execute, WriteGuard},
+    METADATA_LIMIT,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::Path;
+
+#[path = "git_stash/guard.rs"]
+mod guard;
+#[path = "git_stash/remove.rs"]
+mod remove;
 
 /// 工作台读取的完整搁置列表，最新记录排在最前面。
 #[derive(Debug, Serialize)]
@@ -144,6 +152,106 @@ pub(super) fn verify(root: &Path, token: &str, index: u32, oid: &str) -> Result<
         return Err(STALE.into());
     }
     confirmed(&location, token, index, oid).map(|_| ())
+}
+
+/// 两种删除意图都要求能复核原始日志，且引用存储路径不能通过链接指向其他仓库。
+fn deletable(location: &Location) -> Result<(), String> {
+    merge_backup::original(&location.common, "refs/stash", 128).map_err(|_| INVALID)?;
+    remove::original(&location.common)?;
+    Ok(())
+}
+
+/// 只删除用户确认的那一次入栈，不触碰工作树。现存的普通本地修改不阻止单删。
+pub fn drop_entry(
+    project: &Path,
+    expected: &str,
+    token: &str,
+    index: u32,
+    oid: &str,
+) -> Result<Option<String>, String> {
+    let location = Location::discover(project)?;
+    let _guard = WriteGuard::repository(&location.common)?;
+    guard::snapshot(project, &location, expected)?;
+    deletable(&location)?;
+    remove::one(project, &location, expected, token, index, oid)
+}
+
+/// 从干净工作树按固定提交执行原生 apply，只有已确认成功才允许独立复查后删除。
+/// 发生冲突或部分写入时保留索引各阶段和工作树现场，绝不自动重试、重置或清理文件。
+pub fn apply(
+    project: &Path,
+    expected: &str,
+    token: &str,
+    index: u32,
+    oid: &str,
+    drop_after: bool,
+    restore_index: bool,
+) -> Result<Option<String>, String> {
+    let location = Location::discover(project)?;
+    let _guard = WriteGuard::repository(&location.common)?;
+    let root = &location.root;
+    let before = guard::snapshot(project, &location, expected)?;
+    confirmed(&location, token, index, oid)?;
+    if drop_after {
+        deletable(&location)?;
+    }
+    let mut cmd = guard::command(root)?;
+    cmd.args(["stash", "apply", "--quiet"]);
+    if restore_index {
+        cmd.arg("--index");
+    }
+    cmd.arg(oid);
+    guard::files(project, &location, &before, oid, restore_index)?;
+    let current = guard::snapshot(project, &location, expected)?;
+    if !current.changes.is_empty() {
+        return Err("工作树已变化，请先处理本地改动。".into());
+    }
+    verify(root, token, index, oid)?;
+
+    let result = execute(cmd, None);
+    let after = repository(root);
+    if let Ok(repo) = &after {
+        if repo.changes.iter().any(|item| item.status == 'U')
+            && guard::absent(&location.git_dir.join("MERGE_HEAD"))
+            && repo.head_oid == before.head_oid
+            && repo.branch == before.branch
+        {
+            // 搁置冲突现场
+            return Err(
+                "应用搁置发生冲突，原搁置记录已保留。请在改动页处理冲突，不要重复应用。".into(),
+            );
+        }
+    }
+    let message = result.map_err(|e| {
+        format!(
+        "搁置未能完整应用，原记录已保留，部分文件可能已经写入。请先在改动页核对，不要重复应用。{e}"
+    )
+    })?;
+    let warning = "搁置已应用，但工作树或搁置列表已变化，未执行删除。请刷新核对，不要重复应用。";
+    let Ok(repo) = after else {
+        return Ok(Some(warning.into()));
+    };
+    if repo.head_oid != before.head_oid
+        || repo.branch != before.branch
+        || repo.merge_state.is_some()
+        || verify(root, token, index, oid).is_err()
+    {
+        return Ok(Some(warning.into()));
+    }
+    if !message.is_empty() {
+        return Ok(Some(format!(
+            "搁置已应用，Git 返回提示，原记录已保留。请先核对改动。{message}"
+        )));
+    }
+    if drop_after {
+        return match remove::one(project, &location, &repo.write_token, token, index, oid) {
+            Ok(None) => Ok(None),
+            Ok(Some(reason)) | Err(reason) => Ok(Some(format!(
+                "搁置已应用，删除未能确认，请刷新核对，不要重复应用。原搁置对象：{oid}。{reason}"
+            ))),
+        };
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
