@@ -11,6 +11,7 @@ import { storageKey } from '@/lib/storage'
 import { copyPath, defaultTool, launch, launching, notify, repairProject } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitConflictPreview from './GitConflictPreview.vue'
+import GitMergeFlow from './GitMergeFlow.vue'
 import GitHistory from './GitHistory.vue'
 import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
@@ -53,7 +54,7 @@ const {
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-  addRemote, switchBranch, select, toggleStaged, commit, dispose,
+  addRemote, switchBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
@@ -139,6 +140,16 @@ const operationTitles: Record<GitMergeState['phase'], string> = {
 const writeDisabled = computed(() => previewGit || updating.value || !!mergeState.value)
 /** 只放开普通合并中的单文件核对，不解除暂存、提交及其他合并现场的保护。 */
 const desktopConflict = computed(() => !previewGit && isTauri() && mergeState.value?.phase === 'conflicted')
+/** 普通双头合并在索引已清理时仍须提供继续与中止。 */
+const ordinaryMerge = computed(() => desktopConflict.value || (!previewGit && isTauri() && mergeState.value?.phase === 'pendingCommit'))
+/** 内置处理沿用原来的详情读取和单文件确认入口。 */
+async function showBuiltin(change: GitChange) {
+  if (!conflictActive.value || !repository.value?.changes.includes(change)) return
+  limits.value.conflicts = Math.max(limits.value.conflicts, repository.value.changes.length)
+  await select(change)
+  await nextTick()
+  if (conflictActive.value && selected.value === change) focusConflictFile()
+}
 /** 切换标签、进入历史、打开上层弹窗或其他标签开始写入后，必须重新核对差异。 */
 const conflictActive = computed(() => desktopConflict.value && props.visible && props.active
   && currentView.value === 'changes' && !updating.value)
@@ -411,7 +422,7 @@ onUnmounted(() => {
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
-    <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">正在创建本地合并提交…</p>
+    <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">{{ aborting ? '正在保护文件并中止合并…' : '正在创建本地合并提交…' }}</p>
     <p v-else-if="writing === 'conflict' && !feedback" class="write-result" role="status">正在更新冲突文件，请勿同时编辑…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
@@ -439,11 +450,14 @@ onUnmounted(() => {
         :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
         <div>
-          <strong>{{ operationTitles[mergeState.phase] }} · {{ desktopConflict ? '暂存和提交已停用' : '改动只读' }}</strong>
+          <strong>{{ operationTitles[mergeState.phase] }} · {{ ordinaryMerge ? '暂存和提交已停用' : '改动只读' }}</strong>
           <p v-if="mergeState.phase === 'recovery'">请先保全当前编辑和未跟踪文件，不要直接重试合并或提交。
             备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
-          <p v-else>请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
+          <p v-else-if="!ordinaryMerge">请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
         </div>
+        <GitMergeFlow v-if="ordinaryMerge && repository && visible && active && currentView === 'changes'"
+          :key="JSON.stringify([project.id, repository.root])" :project="project" :repo="repository"
+          :updating="updating" :synchronize="synchronize" :write="finishMerge" @builtin="showBuiltin" />
         <button v-if="mergeState.phase === 'recovery'" ref="recoveryTrigger" type="button" class="btn xs"
           aria-haspopup="dialog" :disabled="!recovery.ready.value" @click="recovery.inspect()">核对备份</button>
       </div>

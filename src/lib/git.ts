@@ -7,9 +7,10 @@ export const previewGit = import.meta.env.DEV && typeof window !== 'undefined' &
 const previewConflict = previewGit && new URLSearchParams(window.location.search).get('setup') === 'conflict'
 
 /** 桌面端核验根目录和改动状态后，交给默认编辑器或资源管理器打开当前磁盘文件。 */
-export async function openGitFile(projectId: string, root: string, path: string, reveal: boolean) {
+export async function openGitFile(projectId: string, root: string, path: string, reveal: boolean, toolId?: string) {
   if (previewGit || !isTauri()) throw new Error('请在桌面应用中打开工作区文件。')
-  return invoke<void>('git_open_file', { projectId, root, path, reveal })
+  // 指定编辑器只传设置标识，启动参数和可执行文件均由桌面端校验。定位沿用原有协议。
+  return invoke<void>('git_open_file', { projectId, root, path, reveal, ...(!reveal && toolId ? { toolId } : {}) })
 }
 
 /** 文件相对于 HEAD、暂存区或工作目录的改动层。 */

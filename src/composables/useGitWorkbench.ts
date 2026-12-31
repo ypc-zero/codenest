@@ -223,6 +223,21 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     }
   }
 
+  /** 继续与中止复用合并的工作树锁、跨标签通知及失败读回。成功文案取自原生端。 */
+  async function finishMerge(repo: GitRepository, abort: boolean, run: () => Promise<string>) {
+    if (repo !== repository.value || (isVisible && !isVisible()) || !repo.writeToken
+      || !['conflicted', 'pendingCommit'].includes(repo.mergeState?.phase ?? '')) return false
+    let receipt = ''
+    aborting.value = abort
+    try {
+      return await write('merge', async () => { receipt = await run() }, () => receipt)
+    } finally {
+      aborting.value = false
+    }
+  }
+  /** 中止期间单独显示进度，避免误报正在创建提交。 */
+  const aborting = ref(false)
+
   /** 打开或刷新仓库。切换上下文后，旧项目的异步结果、错误和提交说明不会覆盖新项目。 */
   async function open(id: string, path = '') {
     const key = JSON.stringify([id, path])
@@ -625,6 +640,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-    addRemote, switchBranch, select, toggleStaged, commit, dispose,
+    addRemote, switchBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
   }
 }
