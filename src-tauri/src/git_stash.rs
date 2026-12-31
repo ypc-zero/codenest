@@ -148,7 +148,12 @@ fn confirmed(location: &Location, token: &str, index: u32, oid: &str) -> Result<
 /// 供详情查询在读取文件或补丁前后调用。只接收已定位的工作树根，不隐式切换到另一仓库。
 pub(super) fn verify(root: &Path, token: &str, index: u32, oid: &str) -> Result<(), String> {
     let location = Location::discover(root)?;
-    if location.root != root {
+    // Windows 临时目录可能使用 8.3 短名，而 Git 返回完整路径。仅当两端实际根目录
+    // 完全一致才接受这种拼写差异，仍使用 Git 发现的工作树和管理目录核对列表令牌。
+    if location.root != root
+        && location.root.canonicalize().map_err(|_| STALE)?
+            != root.canonicalize().map_err(|_| STALE)?
+    {
         return Err(STALE.into());
     }
     confirmed(&location, token, index, oid).map(|_| ())

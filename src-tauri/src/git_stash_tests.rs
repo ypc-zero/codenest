@@ -73,6 +73,10 @@ fn native_entries_bind_the_entire_log() {
     assert_eq!(stack.entries[2].oid.len(), 64);
     assert!(stack.entries[2].date.contains('T'));
     verify(root, &stack.token, 2, &oid).unwrap();
+    // 允许同一根目录的长短名，但项目子目录不能冒充已核对的根目录。
+    let nested = root.join("项目");
+    fs::create_dir(&nested).unwrap();
+    assert!(verify(&nested, &stack.token, 2, &oid).is_err());
     assert!(verify(root, &stack.token, 1, &oid).is_err());
     assert!(verify(root, &stack.token, u32::MAX, &oid).is_err());
     assert!(verify(root, &stack.token, 0, "refs/stash").is_err());
