@@ -102,6 +102,74 @@ fn existing_local_branch() {
     assert_eq!(git(&s.root, &["branch", "--show-current"]), "main");
 }
 
+/// 仅目标提交要求 LFS 时也应在新建目录前停止，不能从当前磁盘上的属性推断新工作树。
+#[test]
+fn preflight_checks_attributes_of_selected_commit() {
+    let mut s = Sample::new();
+    fs::write(s.root.join(".gitattributes"), "other filter=lfs\n").unwrap();
+    // 先写入未配置过滤器的普通内容，再只为目标提交绑定属性。
+    fs::write(s.root.join("other"), "content").unwrap();
+    git(
+        &s.root,
+        &[
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.required=false",
+            "add",
+            ".gitattributes",
+            "other",
+        ],
+    );
+    git(
+        &s.root,
+        &[
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.required=false",
+            "commit",
+            "-m",
+            "filtered",
+        ],
+    );
+    git(&s.root, &["branch", "filtered"]);
+    git(
+        &s.root,
+        &[
+            "-c",
+            "filter.lfs.process=",
+            "-c",
+            "filter.lfs.clean=",
+            "-c",
+            "filter.lfs.required=false",
+            "switch",
+            "topic",
+        ],
+    );
+    s.expected = repository(&s.root).unwrap().write_token;
+    let error = preview(&s.root, &s.expected, &s.path, "filtered", false).unwrap_err();
+    assert!(error.contains("过滤器"), "{error}");
+    assert!(!Path::new(&s.path).exists());
+}
+
+/// packed-refs 没有对应的同名目录，仍须拦住大小写近似的同名标签和父子引用冲突。
+#[test]
+fn reject_packed_name_collisions() {
+    let s = Sample::new();
+    git(&s.root, &["tag", "Release"]);
+    git(&s.root, &["branch", "namespace/child"]);
+    git(&s.root, &["pack-refs", "--all", "--no-prune"]);
+    for branch in ["release", "NAMESPACE"] {
+        assert!(preview(&s.root, &s.expected, &s.path, branch, true).is_err());
+    }
+    assert!(!Path::new(&s.path).exists());
+}
+
 /// 新建分支只取来源提交，不带出暂存、未暂存、未跟踪内容，也不自动关联上游。
 #[test]
 fn new_branch_keeps_dirty_source() {
@@ -308,4 +376,95 @@ fn reject_hidden_configuration_and_hooks() {
     fs::write(s.root.join(".git/hooks/post-checkout"), "exit 1").unwrap();
     assert!(s.confirm(&p).is_err());
     assert!(!Path::new(&s.path).exists());
+}
+
+/// 目标上级若被改为联接或链接，不能沿地址探测、更不能把工作树写到链接实际指向的目录。
+#[test]
+fn junction_is_never_followed() {
+    let s = Sample::new();
+    let alias = s.home.join("alias");
+    let real = s.home.join("real");
+    fs::create_dir(&real).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // 所有路径都是本测试的固定目录名，不接受任意命令或用户路径。
+        let output = Command::new("cmd.exe")
+            .current_dir(&s.home)
+            .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+            .args(["/d", "/c", "mklink", "/J", "alias", "real"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    assert!(preview(
+        &s.root,
+        &s.expected,
+        alias.join("child").to_str().unwrap(),
+        "fresh",
+        true
+    )
+    .is_err());
+    assert!(preview(&s.root, &s.expected, alias.to_str().unwrap(), "fresh", true).is_err());
+    assert_eq!(fs::read_dir(real).unwrap().count(), 0);
+}
+
+/// 从已有的关联工作树和项目子目录发起，仓库级互斥仍须覆盖主工作树的写入。
+#[test]
+fn linked_project_and_shared_guard() {
+    let s = Sample::new();
+    let linked = s.home.join("linked");
+    git(
+        &s.root,
+        &["worktree", "add", linked.to_str().unwrap(), "topic"],
+    );
+    let project = linked.join("sub");
+    fs::create_dir(&project).unwrap();
+    let expected = repository(&project).unwrap().write_token;
+    let p = preview(&project, &expected, &s.path, "fresh", true).unwrap();
+    assert_eq!(p.oid, git(&s.root, &["rev-parse", "topic"]));
+    let confirm = || apply(&project, &expected, &s.path, "fresh", true, &p.token);
+    let lock = WriteGuard::worktree(&s.root.join(".git")).unwrap();
+    assert!(confirm().is_err());
+    assert!(!Path::new(&s.path).exists());
+    drop(lock);
+    assert_eq!(confirm().unwrap(), None);
+    assert_eq!(git(&linked, &["branch", "--show-current"]), "topic");
+    assert_eq!(git(Path::new(&s.path), &["rev-parse", "HEAD"]), p.oid);
+}
+
+/// 确认后来源 HEAD 已移动时，过期条件不能创建任何目录或分支。
+#[test]
+fn moved_head_prevents_writes() {
+    let s = Sample::new();
+    let p = preview(&s.root, &s.expected, &s.path, "fresh", true).unwrap();
+    git(&s.root, &["commit", "--allow-empty", "-m", "next"]);
+    assert!(s.confirm(&p).is_err());
+    assert!(!Path::new(&s.path).exists());
+    assert_eq!(git(&s.root, &["branch", "--list", "fresh"]), "");
+}
+
+/// 模拟文件检出期间有另一个客户端创建目标分支。保留已经检出的独立工作树与外部引用，
+/// 不切换它、不按名字删除文件，也不把其他客户端刚创建的分支强行改到预览提交上。
+#[test]
+fn concurrent_branch_creation_preserves_partial_worktree() {
+    let s = Sample::new();
+    let source = Location::discover(&s.root).unwrap();
+    let plan = inspect(&s.root, &s.expected, &s.path, "fresh", true, &source).unwrap();
+    let target = Path::new(&s.path);
+    let directory = create_directory(&plan.parent.directory, target).unwrap();
+    git(&s.root, &["branch", "fresh", "topic"]);
+    assert!(plan
+        .populate(&source, &s.root, &s.expected, directory)
+        .is_err());
+    assert_eq!(git(target, &["branch", "--show-current"]), "");
+    assert_eq!(git(target, &["rev-parse", "HEAD"]), plan.preview.oid);
+    assert_eq!(fs::read_to_string(target.join("file")).unwrap(), "second");
+    assert_eq!(
+        git(&s.root, &["rev-parse", "fresh"]),
+        git(&s.root, &["rev-parse", "topic"])
+    );
+    assert_eq!(git(&s.root, &["branch", "--show-current"]), "main");
 }

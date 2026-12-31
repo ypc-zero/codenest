@@ -11,7 +11,7 @@ use crate::git::{
     config::Location,
     hidden,
     history::incoming,
-    is_link, merge_backup, recovery_export, tracking,
+    is_link, merge_backup, recovery_export, run_with_input, tracking,
 };
 use serde::Serialize;
 use std::{
@@ -62,6 +62,8 @@ struct Plan {
     _dirs: Vec<File>,
     /// Git 内容过滤器覆盖项，传给所有写命令。
     tree: Worktree,
+    /// 检出文件需要时间，绑定分支前再次比较完整配置和来源目录身份。
+    config_version: u64,
 }
 
 /// 失效链接、权限不足等均不能解释为缺失。
@@ -226,16 +228,14 @@ fn storage(location: &Location, branch: &str) -> Result<Vec<File>, String> {
 
 /// 条件包含的配置可能仅在新路径或新分支上激活。新建时额外拒绝遗留的同名分支配置，
 /// 即便没有创建上游的命令也不能让新分支意外继承跟踪关系。完整配置只用于本地版本比较。
-fn policy(
-    root: &Path,
-    branch: &str,
-    new_branch: bool,
-    version: &mut impl Hasher,
-) -> Result<Worktree, String> {
+fn policy(location: &Location, branch: &str, new_branch: bool) -> Result<u64, String> {
+    let root = &location.root;
+    let mut version = DefaultHasher::new();
+    location.config(&mut version)?;
     let mut cmd = git_command(root);
     cmd.args(["config", "--null", "--list", "--includes"]);
     let config = bounded(cmd, METADATA_LIMIT, "仓库配置").map_err(|_| "无法核对 Git 配置。")?;
-    config.hash(version);
+    config.hash(&mut version);
     let section = format!("branch.{branch}");
     for item in config.split(|b| *b == 0) {
         let key = std::str::from_utf8(item.split(|b| *b == b'\n').next().unwrap_or_default())
@@ -252,7 +252,14 @@ fn policy(
                     | "extensions.refstorage"
                     | "extensions.partialclone"
             )
-            || (key.starts_with("filter.") && !key.starts_with("filter.lfs."))
+            || (key.starts_with("filter.")
+                && !matches!(
+                    key,
+                    "filter.lfs.clean"
+                        | "filter.lfs.smudge"
+                        | "filter.lfs.process"
+                        | "filter.lfs.required"
+                ))
         {
             return Err(
                 "检测到条件配置、钩子、自定义过滤器或特殊仓库布局，请在外部 Git 中核对。".into(),
@@ -266,16 +273,7 @@ fn policy(
             return Err("新分支已有残留配置，可能隐式关联上游，请更换名称。".into());
         }
     }
-    let tree = Worktree::discover(root)?;
-    if tree.root != root
-        || tree
-            .filter_options
-            .iter()
-            .any(|s| !s.starts_with("filter.lfs.") || s.matches('=').count() != 1)
-    {
-        return Err(CHANGED.into());
-    }
-    Ok(tree)
+    Ok(version.finish())
 }
 
 /// 枚举固定提交里的路径，提前拒绝设备名、大小写冲突、管理目录别名和路径越界。
@@ -299,8 +297,74 @@ fn inventory(root: &Path, oid: &str) -> Result<(), String> {
             validate_folder(part)?;
         }
     }
+    let count = paths.len();
     advance_guard::protect_target_paths(paths)
-        .map_err(|_| "目标提交存在大小写重名或文件与目录冲突。".into())
+        .map_err(|_| "目标提交存在大小写重名或文件与目录冲突。")?;
+    // Git for Windows 默认配置 LFS，不能因此拒绝所有仓库。按目标提交的属性只拒绝实际
+    // 依赖内容过滤器的文件，不运行 smudge，也不将 LFS 指针当作已成功检出的文件。
+    if !bytes.is_empty() {
+        let mut cmd = git_command(root);
+        cmd.args(["--no-replace-objects", "check-attr", "--stdin", "-z"])
+            .arg(format!("--source={oid}"))
+            .arg("filter");
+        let result = run_with_input(&mut cmd, STATUS_LIMIT, Some(bytes))?;
+        if !result.status.success()
+            || result.stdout.len() > STATUS_LIMIT
+            || !result.stderr.is_empty()
+        {
+            return Err("无法离线核实目标提交的内容过滤器。".into());
+        }
+        let mut fields = std::str::from_utf8(&result.stdout)
+            .map_err(|_| UNSAFE)?
+            .split_terminator('\0');
+        for _ in 0..count {
+            if fields.next().is_none()
+                || fields.next() != Some("filter")
+                || !matches!(fields.next(), Some("unspecified" | "unset"))
+            {
+                return Err(
+                    "目标提交依赖 Git LFS 或其他内容过滤器，请在外部 Git 中确认检出内容。".into(),
+                );
+            }
+        }
+        if fields.next().is_some() {
+            return Err(CHANGED.into());
+        }
+    }
+    Ok(())
+}
+
+/// 同时复核松散引用和已打包的名称。Windows 上等价的大小写、目录前缀和同名标签都可能
+/// 在打包前后产生不同结果，不能单凭一次短名解析就创建新引用。
+fn available(root: &Path, branch: &str, old: Option<&str>) -> Result<(), String> {
+    verify_target(root, branch, old)?;
+    verify_resolution(root, branch, old)?;
+    let full = format!("refs/heads/{branch}");
+    if tracking::query(root, &["symbolic-ref", "-q", "--no-recurse", &full])?.is_some() {
+        return Err("分支名已被符号引用占用。".into());
+    }
+    let mut cmd = git_command(root);
+    cmd.args(["for-each-ref", "--format=%(refname)"]);
+    let bytes = bounded(cmd, METADATA_LIMIT, "本地引用名称")?;
+    let folded = full.to_uppercase();
+    let children = format!("{folded}/");
+    let tag = format!("refs/tags/{branch}").to_uppercase();
+    for name in std::str::from_utf8(&bytes).map_err(|_| UNSAFE)?.lines() {
+        if old.is_some() && name == full {
+            continue;
+        }
+        let name = name.to_uppercase();
+        if name == tag
+            || name == folded
+            || name.starts_with(&children)
+            || folded
+                .strip_prefix(&name)
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Err("分支名称与现有引用重名或存在层级冲突，请核对后重试。".into());
+        }
+    }
+    Ok(())
 }
 
 /// 预览与确认共用一次完整核验。写入令牌覆盖来源 HEAD 和暂存内容，未暂存及未跟踪改动留在原地。
@@ -328,13 +392,19 @@ fn inspect(
     }
     let dirs = storage(location, branch)?;
     let mut version = DefaultHasher::new();
-    location.config(&mut version)?;
-    let tree = policy(root, branch, new_branch, &mut version)?;
+    let config_version = policy(location, branch, new_branch)?;
+    config_version.hash(&mut version);
+    let tree = Worktree::discover(root)?;
+    if tree.root != *root
+        || tree
+            .filter_options
+            .iter()
+            .any(|s| !s.starts_with("filter.lfs.") || s.matches('=').count() != 1)
+    {
+        return Err(CHANGED.into());
+    }
     check_overlap(root, &dest)?;
     let full = format!("refs/heads/{branch}");
-    if tracking::query(root, &["symbolic-ref", "-q", "--no-recurse", &full])?.is_some() {
-        return Err("分支名已被符号引用占用。".into());
-    }
     let snapshot = checked_snapshot(project, expected)?;
     if let Some(reason) = blocked_reason(&location.git_dir, &snapshot)? {
         return Err(reason);
@@ -358,8 +428,7 @@ fn inspect(
     incoming::validate_commits(root, &[&head, &oid])?;
     inventory(root, &oid)?;
     let target = (!new_branch).then_some(oid.as_str());
-    verify_target(root, branch, target)?;
-    verify_resolution(root, branch, target)?;
+    available(root, branch, target)?;
     if Location::discover(project)? != *location {
         return Err(CHANGED.into());
     }
@@ -376,6 +445,7 @@ fn inspect(
         _roots: roots,
         _dirs: dirs,
         tree,
+        config_version,
     })
 }
 
@@ -479,10 +549,17 @@ impl Plan {
             return Err(CHANGED.into());
         }
         let target = &linked.root;
-        let mut index = self.command(target);
+        // 不让两条写命令之间被换走的 .git 文件把索引或 HEAD 操作转到来源工作树。
+        let linked_command = || {
+            let mut cmd = self.command(target);
+            cmd.env("GIT_DIR", &linked.git_dir)
+                .env("GIT_WORK_TREE", target);
+            cmd
+        };
+        let mut index = linked_command();
         index.args(["read-tree", oid]);
         execute(index, None).map_err(|e| format!("已登记分离工作树，建立新索引失败。{e}"))?;
-        let mut checkout = self.command(target);
+        let mut checkout = linked_command();
         checkout.args(["checkout-index", "--all", "--index"]);
         execute(checkout, None)
             .map_err(|e| format!("已登记分离工作树，文件可能只检出了一部分。{e}"))?;
@@ -492,18 +569,21 @@ impl Plan {
         if let Some(reason) = blocked_reason(&source.git_dir, &snapshot)? {
             return Err(reason);
         }
-        if Location::discover(project)? != *source || Location::discover(target)? != linked {
+        if Location::discover(project)? != *source
+            || Location::discover(target)? != linked
+            || policy(source, branch, *new_branch)? != self.config_version
+        {
             return Err(CHANGED.into());
         }
+        let _latest = storage(source, branch)?;
         let old = (!new_branch).then_some(oid.as_str());
-        verify_target(&source.root, branch, old)?;
-        verify_resolution(&source.root, branch, old)?;
+        available(&source.root, branch, old)?;
         let action = if *new_branch { "create" } else { "verify" };
         let full = format!("refs/heads/{branch}");
         let input = format!(
             "start\n{action} {full} {oid}\nsymref-update HEAD {full} oid {oid}\nprepare\ncommit\n"
         );
-        let mut bind = self.command(target);
+        let mut bind = linked_command();
         bind.args([
             "update-ref",
             "--no-deref",
