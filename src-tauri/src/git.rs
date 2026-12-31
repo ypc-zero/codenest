@@ -87,6 +87,9 @@ mod transfer;
 mod transport;
 #[path = "git_upstream_setup.rs"]
 mod upstream_setup;
+
+#[path = "git_stash_save.rs"]
+pub mod stash_save;
 #[path = "git_write.rs"]
 pub mod write;
 
