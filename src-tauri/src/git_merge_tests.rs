@@ -6,6 +6,52 @@ use std::collections::BTreeMap;
 #[path = "git_merge_apply_tests.rs"]
 mod apply_tests;
 
+/// 新入口不能绕过已有引用事务钩子，原有无冲突合并则由事务层执行并复核。
+#[test]
+fn start_preserves_reference_hook_policy() {
+    let sample = diverged(true);
+    let root = &sample.0;
+    let hooks = root.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    sample.git(&["config", "core.hooksPath", hooks.to_str().unwrap()]);
+    fs::write(hooks.join("reference-transaction"), "#!/bin/sh\nexit 1\n").unwrap();
+    let (expected, view) = inspect(root);
+    let before = files(root);
+    let result = preview(root, &expected, &view.comparison).unwrap();
+    assert!(result.start.is_none());
+    assert_eq!(files(root), before);
+}
+
+/// 跨模块验证真实启动后的现场能直接交给统一复核，手动消除文本标记后无需单独暂存。
+#[test]
+fn start_then_continue_checks_parents_and_index() {
+    use crate::git::merge_flow;
+    let sample = diverged(true);
+    let root = &sample.0;
+    let (expected, view) = inspect(root);
+    let result = preview(root, &expected, &view.comparison).unwrap();
+    let start = result.start.unwrap();
+    advance::merge::start::apply_start(root, &expected, &view.comparison, &start.token).unwrap();
+    fs::write(root.join("tracked"), "resolved\n").unwrap();
+    let expected = crate::git::repository(root).unwrap().write_token;
+    let token = merge_flow::flow(root, &expected).unwrap().token;
+    let req = merge_flow::Request {
+        expected,
+        token,
+        choices: vec![],
+    };
+    let review = merge_flow::review(root, &req).unwrap();
+    assert!(!sample.git(&["ls-files", "-u"]).is_empty());
+    merge_flow::apply(root, &req, &review.ticket).unwrap();
+    assert_eq!(
+        sample.git(&["show", "-s", "--format=%P"]).trim(),
+        format!("{} {}", result.head, result.target)
+    );
+    assert_eq!(sample.git(&["show", "HEAD:tracked"]).trim(), "resolved");
+    assert!(sample.git(&["ls-files", "-u"]).is_empty());
+    assert!(sample.git(&["diff", "--cached", "--name-only"]).is_empty());
+}
+
 /// 预计冲突时只提供独立的发起确认。真实执行后按 Git 标记和索引核对，保留原始备份且不能重放。
 #[test]
 fn start_conflict_is_separate_and_preserves_originals() {

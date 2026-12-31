@@ -90,7 +90,7 @@ impl Image {
         let dir = git_directory(root, "--absolute-git-dir")?;
         check_admin(&dir)?;
         crate::git::config::Location::discover(root)?.verify_checkout(root, &dir)?;
-        apply::policy(root, &plan.snapshot.branch)?;
+        apply::policy(root, &plan.snapshot.branch, true)?;
         let root_pin = Parent::open(root)?;
         let admin = Parent::open(&dir)?;
         // 对于修改/删除或二进制冲突，模拟树可能保留当前版本。另检查两端差异，避免漏保全。
