@@ -19,6 +19,10 @@ pub mod advance;
 mod advance_content;
 #[path = "git_advance_guard.rs"]
 mod advance_guard;
+
+#[path = "git_worktrees.rs"]
+pub mod worktrees;
+
 #[path = "git_branches.rs"]
 pub mod branches;
 #[path = "git_clone.rs"]
