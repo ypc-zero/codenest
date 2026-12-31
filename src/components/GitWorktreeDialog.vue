@@ -108,10 +108,10 @@ async function review(kind: WorktreeRequest['action']) {
   if (confirmation.value) await nextTick(() => cancel.value?.focus())
 }
 
-/** 隐式回车不会进入写入，确认时重新检查是否仍允许移除。 */
-function submit() {
+/** 隐式回车和连续双击不会进入写入，确认时重新检查是否仍允许移除。 */
+function submit(event: MouseEvent) {
   const request = confirmation.value?.request
-  if (!request || loading.value || (request.action === 'remove' && blocked.value)) return
+  if (event.detail > 1 || !request || loading.value || (request.action === 'remove' && blocked.value)) return
   if (request.action === 'lock') request.reason = reason.value.trim()
   loading.value = true
   emit('apply', request)
@@ -149,7 +149,7 @@ function back() {
     <DialogContent class="worktree-dialog sm:max-w-lg" @open-auto-focus.prevent="(field ?? cancel)?.focus()"
       @escape-key-down="$event.isComposing && $event.preventDefault()">
       <DialogHeader>
-        <DialogTitle><GitBranch class="ic ic-sm" /> {{ action ? labels[action] + '工作树' : entry ? '工作树详情' : '新建工作树' }}</DialogTitle>
+        <DialogTitle><span class="tree-title"><GitBranch class="ic ic-sm" />{{ action ? labels[action] + '工作树' : entry ? '工作树详情' : '新建工作树' }}</span></DialogTitle>
         <DialogDescription>
           <template v-if="action === 'remove'">将删除下面的整个工作树目录和 Git 登记。保留本地分支和项目记录。请勿同时编辑该目录。</template>
           <template v-else-if="action === 'lock'">锁定后 Git 会保护工作树登记，文件仍可正常编辑。</template>
@@ -164,7 +164,7 @@ function back() {
           <dt>{{ action === 'add' && newBranch ? '新分支' : '分支' }}</dt>
           <dd><bdi>{{ confirmation?.branch ?? (entry && treeLabel(entry)) }}</bdi></dd>
           <dt>提交</dt><dd class="mono">{{ confirmation?.oid ?? entry?.oid ?? '尚无提交' }}</dd>
-          <template v-if="entry?.reason"><dt><LockKeyhole class="ic ic-xs" /> 锁定原因</dt><dd>{{ entry.reason }}</dd></template>
+          <template v-if="entry?.reason"><dt><span class="tree-title"><LockKeyhole class="ic ic-xs" />锁定原因</span></dt><dd>{{ entry.reason }}</dd></template>
           <template v-if="!action && detail">
             <dt>改动</dt><dd>{{ detail.busy ? '有待核对操作 · ' : '' }}已暂存 {{ detail.staged }} · 未暂存 {{ detail.unstaged }} · 未跟踪 {{ detail.untracked }}</dd>
           </template>
@@ -183,6 +183,7 @@ function back() {
           </div>
           <p v-if="repo.mergeState">当前仓库存在待处理操作，请先处理后再管理工作树。</p>
           <p v-else-if="blocked">{{ blocked }}</p>
+          <p v-else-if="canManage && !error">改动统计不含被忽略的文件。移除前会另外核对目录内容。</p>
         </template>
       </template>
       <template v-else>
@@ -213,7 +214,7 @@ function back() {
       </template>
       <p v-if="loading" role="status">正在核对工作树…</p>
       <p v-if="error" role="alert">{{ error }}</p>
-      <div class="buttons">
+      <div class="buttons" :class="{ 'removal-confirm': action === 'remove' }">
         <button ref="cancel" type="button" class="btn" @click="action ? back() : emit('close')">{{ action ? '返回' : entry ? '关闭' : '取消' }}</button>
         <button v-if="action" class="btn" type="button" :class="action === 'remove' ? 'danger' : 'primary'"
           :disabled="loading || (action === 'remove' && !!blocked)" @click="submit">{{ labels[action] }}</button>
@@ -231,6 +232,7 @@ function back() {
 /* Dialog 通过 Portal 挂载，约束滚动区并允许长路径、提交号及按钮在高缩放时换行。 */
 :global(.worktree-dialog[data-slot="dialog-content"]) { max-height: calc(100dvh - 32px); overflow: auto; gap: 12px; }
 .facts { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 8px 16px; padding: 12px; border: 1px solid var(--line); border-radius: var(--r-ctl); }
+.tree-title { display: inline-flex; gap: 6px; align-items: center; vertical-align: middle; }
 .facts, label, p { font-size: 12px; overflow-wrap: anywhere; }
 .facts dt, p { color: var(--ink-2); }
 .facts dd { user-select: text; white-space: pre-wrap; }
@@ -238,6 +240,8 @@ function back() {
 .path-field input { flex: 1 1 180px; }
 .f-input { width: 100%; min-width: 0; }
 .buttons { justify-content: flex-end; padding-top: 12px; border-top: 1px solid var(--line); }
+/* 进入确认后将移除按钮与上一步入口错开，避免第二击落在相同位置。 */
+.removal-confirm .danger { margin-right: auto; order: -1; }
 .btn[aria-pressed="true"] { background: var(--sel-bg); border-color: var(--ink-2); }
 .btn { max-width: 100%; overflow-wrap: anywhere; white-space: normal; height: auto; min-height: 28px; }
 .warning, [role="alert"] { color: var(--danger-ink); }

@@ -4,6 +4,7 @@ import { Check, ChevronDown, ChevronRight, CloudDownload, Ellipsis, Pencil, Plus
 import type { TagTarget } from '@/lib/gitTags'
 import type { StashTarget } from '@/lib/gitStash'
 import { treeLabel, type WorktreeTarget } from '@/lib/gitWorktrees'
+import { projectPathLabel } from '@/lib/projects'
 import { previewGit } from '@/lib/git'
 import { branchNameError } from '@/composables/useGitBranches'
 import type { ManageBranchRequest } from '@/lib/gitBranches'
@@ -248,7 +249,7 @@ onBeforeUnmount(clearPending)
             <div v-for="(item, index) in treeRows" :key="item.token + ':' + index" class="entry extra">
               <button type="button" data-row :disabled="busy" :aria-label="'查看工作树 ' + item.path"
                 :title="[item.path, item.branch, item.reason].filter(Boolean).join('\n')" @click="emit('worktree', { kind: 'view', entry: item })">
-                <bdi class="tree-name">{{ treeLabel(item) }}<small>{{ item.path }}</small></bdi>
+                <bdi class="tree-name">{{ treeLabel(item) }}<small><span dir="ltr">{{ projectPathLabel(item.path) }}</span></small></bdi>
                 <small v-if="item.current" class="current">当前</small>
                 <small v-else-if="item.main">主树</small>
                 <small v-if="item.prunable || !item.available">不可用</small>
@@ -370,7 +371,8 @@ onBeforeUnmount(clearPending)
 .heading button, .entry button { padding: 5px; min-height: 27px; }
 [data-row] { flex: 1; gap: 5px; text-align: left; }
 [data-row] bdi { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.tree-name small { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl; unicode-bidi: plaintext; }
+/* 长路径保留末级目录名，文字本身仍按从左到右的顺序排列。 */
+.tree-name small { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl; text-align: left; }
 small, .ic { flex: none; }
 small, p { color: var(--ink-2); }
 p { margin: 5px; }
