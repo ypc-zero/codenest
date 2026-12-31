@@ -52,6 +52,8 @@ const GitInitialize = defineAsyncComponent(() => import('./GitInitialize.vue'))
 const GitAdvanceDialog = defineAsyncComponent(() => import('./GitAdvanceDialog.vue'))
 /** 只有当前文件差异核对成功后才加载确认弹窗。 */
 const GitConflictWriteDialog = defineAsyncComponent(() => import('./GitConflictWriteDialog.vue'))
+/** 精细暂存确认按需加载，普通文件与历史预览不挂载弹窗。 */
+const GitPartialDialog = defineAsyncComponent(() => import('./GitPartialDialog.vue'))
 /** 仅发现待核对备份时加载弹窗，普通工作树不需要这个分块。 */
 const GitMergeRecoveryDialog = defineAsyncComponent(() => import('./GitMergeRecoveryDialog.vue'))
 /** 首次打开恢复预览时加载，关闭后保留实例以处理焦点返回。 */
@@ -66,6 +68,7 @@ const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind 
   return tool ? [tool] : []
 }))
 const {
+  fineStage, confirmPartial,
   repository, directory, repositoryError, repositoryLoading, diff, conflict, diffError, diffLoading, selected,
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
@@ -165,6 +168,31 @@ const operationTitles: Record<GitMergeState['phase'], string> = {
 }
 /** 现场保留期间暂停改动页的普通写入，刷新后按最新快照恢复，保留原有提交草稿。 */
 const writeDisabled = computed(() => previewGit || updating.value || !!mergeState.value)
+/** 只有当前可操作的改动页保留精细选择，切到历史或被上层对话框覆盖时撤销旧确认。 */
+const partialActive = computed(() => props.active && props.visible && currentView.value === 'changes'
+  && !writeDisabled.value && !conflicted.value && !!repository.value?.writeToken)
+const { selection: picks, review: partialReview, loading: preparing, unavailable, error: partialError } = fineStage
+watch(partialActive, active => { if (!active) fineStage.reset() }, { flush: 'sync' })
+/** 入口在读取期间变为取消按钮，用户已移开焦点时不抢回焦点。 */
+const partialEntry = ref<HTMLButtonElement>()
+// 在 Vue 卸载入口之前记录焦点归属；等 start 返回后入口可能已被移除。
+watch(picks, (value, previous) => {
+  if (value && !previous && partialEntry.value && document.activeElement === partialEntry.value) void nextTick(focusPartial)
+})
+
+/** 从确认框返回选择时定位上次操作的块或行，已切仓、刷新或完成写入则保持原焦点。 */
+function focusPartial() {
+  if (partialActive.value && picks.value && !partialReview.value) {
+    fileSplit.value?.querySelector<HTMLInputElement>('[data-pick][tabindex="0"]')?.focus()
+  }
+}
+
+/** 主动取消才将焦点交回入口，窗口失焦和切仓只销毁内存中的预览。 */
+async function exitPartial() {
+  fineStage.reset()
+  await nextTick()
+  if (partialActive.value) partialEntry.value?.focus({ preventScroll: true })
+}
 /** 只放开普通合并中的单文件核对，不解除暂存、提交及其他合并现场的保护。 */
 const desktopConflict = computed(() => !previewGit && isTauri() && mergeState.value?.phase === 'conflicted')
 /** 普通双头合并在索引已清理时仍须提供继续与中止。 */
@@ -564,9 +592,13 @@ watch([() => props.project.id, () => props.project.path], () => {
 function syncOnFocus() {
   if (!pickingParent) void synchronize()
 }
-onMounted(() => window.addEventListener('focus', syncOnFocus))
+onMounted(() => {
+  window.addEventListener('focus', syncOnFocus)
+  window.addEventListener('blur', fineStage.reset)
+})
 onUnmounted(() => {
   window.removeEventListener('focus', syncOnFocus)
+  window.removeEventListener('blur', fineStage.reset)
   identityState.reset()
   remoteState.reset()
   advanceState.reset()
@@ -732,8 +764,8 @@ onUnmounted(() => {
                 <button class="btn xs" type="button" :disabled="updating" @click="fileAction('open', selected)">在编辑器中打开</button>
                 <button class="btn xs primary" type="button" :disabled="updating" @click="openStash({ kind: 'resolve', path: selected.path })">核对并暂存…</button>
               </template>
-              <button v-if="!mergeState && selected.status !== 'U'" type="button" class="btn xs" :disabled="writeDisabled"
-                @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消暂存' : '暂存' }}</button>
+              <button v-if="!mergeState && selected.status !== 'U' && !picks && !preparing" type="button" class="btn xs" :disabled="writeDisabled"
+                @click="toggleStaged(selected)">{{ selected.layer === 'staged' ? '取消整文件暂存' : '暂存整文件' }}</button>
             </header>
             <div v-if="diffLoading" class="empty-state" role="status">{{ selected.status === 'U' ? '正在读取冲突详情…' : '正在读取文件…' }}</div>
             <div v-else-if="diffError" class="empty-state" role="alert">
@@ -746,7 +778,27 @@ onUnmounted(() => {
               :detail="conflict" :project-id="project.id" :expected="repository.writeToken"
               :writable="conflictActive" :reviewing="reviewingConflict" @review="reviewConflict"
               @cancel-review="cancelConflictReview" @stale="invalidateConflict" />
-            <GitDiffPreview v-else-if="diff" :diff="diff" />
+            <template v-else-if="diff">
+              <div v-if="!previewGit && !mergeState" class="partial-tools" @keydown.esc.stop.prevent="exitPartial">
+                <span v-if="conflicted" role="status">仍有冲突，暂不能精细暂存。</span>
+                <span v-else-if="unavailable" role="status">{{ unavailable }}</span>
+                <template v-else-if="picks">
+                  <span role="status">已选 {{ picks.selected.size }} 行</span>
+                  <span class="keys">↑↓ 移动 · 空格选择 · Ctrl+Enter 预览</span>
+                  <button class="btn xs" type="button" @click="exitPartial">取消选择</button>
+                  <button class="btn xs primary" type="button" aria-haspopup="dialog" :disabled="!picks.selected.size || !partialActive"
+                    @click="fineStage.inspect">{{ selected.layer === 'staged' ? '预览取消暂存' : '预览暂存' }}</button>
+                </template>
+                <template v-else>
+                  <button ref="partialEntry" class="btn xs" type="button" :disabled="!partialActive"
+                    @click="preparing ? exitPartial() : fineStage.start()">{{ preparing ? '取消读取' : '按块或按行选择' }}</button>
+                  <span v-if="preparing" role="status">正在核对文件版本…</span>
+                  <span v-if="partialError" role="alert">{{ partialError }}</span>
+                </template>
+              </div>
+              <GitDiffPreview :diff="fineStage.diff.value ?? diff" :selection="picks"
+                @focus-row="fineStage.focus" @toggle="fineStage.toggle" @review="fineStage.inspect" @cancel="exitPartial" />
+            </template>
           </template>
         </section>
       </div>
@@ -767,6 +819,8 @@ onUnmounted(() => {
       :allow-tag="!!repository && !writeDisabled" @tag="openTag({ action: 'create', commit: $event })"
       :initial-resource="browsing" @scope="browsing = $event === 'current' ? '' : $event" />
     <GitIdentityDialog :state="identityState" />
+    <GitPartialDialog v-if="partialActive && partialReview" :review="partialReview"
+      @cancel="partialReview = undefined" @confirm="partialActive && confirmPartial($event)" @restore-focus="focusPartial" />
     <GitConflictWriteDialog v-if="conflictActive && conflictReview" :review="conflictReview"
       @cancel="cancelConflictReview" @confirm="conflictActive && confirmConflict($event)"
       @restore-focus="conflictActive && !conflictReview && fileSplit?.querySelector<HTMLButtonElement>('[data-conflict-review]')?.focus()" />
@@ -827,6 +881,10 @@ onUnmounted(() => {
 .st-chip.U { background: var(--danger-bg); color: var(--danger-ink); }
 .stage-btn { flex-shrink: 0; }
 .diff-hd .mono { min-width: 0; flex: 1; font-size: 11.6px; }
+.partial-tools { display: flex; flex-wrap: wrap; gap: 5px 9px; align-items: center; padding: 5px 10px;
+  border-bottom: 1px solid var(--line); font-size: 11.5px; color: var(--ink-2); overflow-wrap: anywhere; }
+.partial-tools .keys { margin-right: auto; color: var(--ink-3); }
+.partial-tools [role="alert"] { color: var(--danger-ink); }
 .diff-hd.unresolved .mono { max-height: 3.2em; line-height: 1.5; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .empty-state { min-height: 0; overflow: auto; padding: 12px; overflow-wrap: anywhere; }
 .write-result { margin: 0; padding: 5px 11px; max-height: 5em; overflow: auto; color: var(--ok); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
