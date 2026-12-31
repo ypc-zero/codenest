@@ -1,4 +1,4 @@
-//! 单文件精细暂存。借鉴 VS Code staging.ts 的选区求交和 Lazygit patch.go 的检查/执行分离。
+//! 单文件精细暂存与丢弃原文重建。借鉴 VS Code staging.ts 的选区求交和 Lazygit patch.go 的检查/执行分离。
 //! 使用系统 Git 的临时索引和对象库，按固定行坐标重建 blob，不允许补丁在相似上下文间漂移。
 //! 预览直接供 GitDiffPreview 渲染。确认时只接收行号，不信任客户端返回的补丁、模式或对象号。
 
@@ -11,8 +11,12 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
+#[path = "git_partial_discard.rs"]
+mod discard;
 #[path = "git_partial_lines.rs"]
 mod lines;
+
+pub(super) use discard::discard_content;
 
 /// 对应同一份统一差异的完整预览。调用方应在文件、层或仓库快照切换后清空选区。
 #[derive(Debug, Serialize)]
@@ -64,9 +68,19 @@ struct Source {
     oid: String,
     /// 首次新增文件在完全取消暂存时应移出索引。
     added: bool,
+    /// 仅工作区层具有原文摘要。丢弃前重新读取时，必须与参与预览令牌计算的字节一致。
+    disk_digest: Option<[u8; 32]>,
 }
 
-/// 读取指定路径在该层的统一补丁。工作区层用于暂存，暂存层用于取消暂存。
+impl Source {
+    /// 只读预览所绑定的真实索引对象。不展开替换引用，也不执行检出转换。
+    fn index_blob(&self, tree: &Worktree) -> Result<Vec<u8>, String> {
+        let cmd = tree.command(&["--no-replace-objects", "cat-file", "blob", &self.oid]);
+        bounded(cmd, STATUS_LIMIT, "索引文件（32 MiB）")
+    }
+}
+
+/// 读取指定路径在该层的统一补丁。工作区层用于暂存和丢弃，暂存层用于取消暂存。
 pub fn preview(
     project: &Path,
     expected: &str,
@@ -157,13 +171,16 @@ fn source(tree: &Worktree, expected: &str, path: &str, layer: GitLayer) -> Resul
     let mut cmd = tree.command(&["--no-replace-objects", "diff"]);
     cmd.args(PATCH_OPTIONS)
         .args(["--full-index", "--no-renames"]);
-    if layer == GitLayer::Staged {
+    let disk_digest = if layer == GitLayer::Staged {
         digest.update(b"staged");
         cmd.arg("--cached");
+        None
     } else {
         digest.update(b"unstaged");
-        digest.update(disk_digest(tree, path)?);
-    }
+        let raw = disk_digest(tree, path)?;
+        digest.update(raw);
+        Some(raw)
+    };
     cmd.args(["--", path]);
     let bytes = bounded(cmd, PREVIEW_LIMIT, "精细暂存差异（256 KiB）")?;
     let content = lines::text(&bytes)?;
@@ -181,6 +198,7 @@ fn source(tree: &Worktree, expected: &str, path: &str, layer: GitLayer) -> Resul
         mode: mode.into(),
         oid: oid.into(),
         added: change.status == 'A',
+        disk_digest,
     })
 }
 
@@ -243,9 +261,14 @@ pub fn apply(
     if current.preview.token != token {
         return Err("文件或补丁已变化，请重新预览并选择。".into());
     }
-    let cmd = tree.command(&["--no-replace-objects", "cat-file", "blob", &current.oid]);
-    let base = bounded(cmd, STATUS_LIMIT, "索引文件（32 MiB）")?;
-    let bytes = lines::compose(&current.preview, layer, ranges, lines::text(&base)?)?;
+    let base = current.index_blob(&tree)?;
+    // 两种索引写入都以当前索引为基底。只有取消暂存使用 HEAD → 索引补丁的新侧。
+    let direction = if layer == GitLayer::Staged {
+        lines::Direction::Reverse
+    } else {
+        lines::Direction::Forward
+    };
+    let bytes = lines::compose(&current.preview, direction, ranges, lines::text(&base)?)?;
     let outside = write::other_staged(&edit, root, &[path])?;
     update(&edit, root, path, &current, bytes)?;
     if write::other_staged(&edit, root, &[path])? != outside {
