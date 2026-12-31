@@ -3,6 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { open, save } from '@tauri-apps/plugin-dialog'
 import type { CloneResult } from '@/lib/gitClone'
+import { selectedTree, type WorktreeEntry } from '@/lib/gitWorktrees'
 import type { Action, Project, ScanProgress, Snapshot, Tool } from '@/lib/types'
 import { previewAction, previewData } from '@/lib/preview'
 import { storageKey } from '@/lib/storage'
@@ -238,6 +239,18 @@ export async function addProject(): Promise<string | null> {
     return result.snapshot
   })
   return projectId
+}
+
+/** 复用保存队列和项目去重。仅用户主动添加时才允许写入新记录。 */
+export function openWorktreeProject(projectId: string, expected: string, entry: WorktreeEntry, add: boolean) {
+  const selection = selectedTree(entry)
+  return enqueue(async () => {
+    const result = await invoke<{ snapshot: Snapshot; projectId: string; created: boolean }>('git_worktree_open',
+      { projectId, expected, selection, add })
+    data.value = result.snapshot
+    if (result.created) notify('工作树已添加到项目列表。')
+    return result.projectId
+  })
 }
 
 /** 后台扫描的回执不能顶掉尚未由用户手动关闭的错误。 */

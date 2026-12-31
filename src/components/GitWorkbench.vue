@@ -27,6 +27,9 @@ import GitAddRemoteDialog from './GitAddRemoteDialog.vue'
 import GitTagDialog from './GitTagDialog.vue'
 import type { TagRequest, TagTarget } from '@/lib/gitTags'
 import type { StashRequest, StashTarget } from '@/lib/gitStash'
+import type { WorktreeRequest, WorktreeTarget } from '@/lib/gitWorktrees'
+/** 工作树管理按需加载，项目总览不承担详情页开销。 */
+const GitWorktreeDialog = defineAsyncComponent(() => import('./GitWorktreeDialog.vue'))
 /** 仅使用搁置管理时加载分层预览。 */
 const GitStashDialog = defineAsyncComponent(() => import('./GitStashDialog.vue'))
 import { useGitAddRemote } from '@/composables/useGitAddRemote'
@@ -55,8 +58,8 @@ const GitMergeRecoveryDialog = defineAsyncComponent(() => import('./GitMergeReco
 const GitRecoveryPreviewDialog = defineAsyncComponent(() => import('./GitRecoveryPreviewDialog.vue'))
 
 /** visible 表示前台标签，active 还要求上层无模态框。关闭设置不会触发多余的仓库读取。 */
-const props = defineProps<{ project: Project; visible: boolean; active: boolean }>()
-const emit = defineEmits<{ back: []; draft: [changed: boolean]; status: [value: GitTabStatus | null] }>()
+const props = defineProps<{ project: Project; visible: boolean; active: boolean; tabPaths: string[] }>()
+const emit = defineEmits<{ back: []; draft: [changed: boolean]; status: [value: GitTabStatus | null]; openGit: [id: string] }>()
 /** 项目覆盖设置优先，缺少可用工具时隐藏相应入口。 */
 const shortcuts = computed(() => (['editor', 'terminal'] as const).flatMap(kind => {
   const tool = defaultTool(props.project, kind)
@@ -67,7 +70,7 @@ const {
   reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
   writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-  addRemote, switchBranch, manageBranch, changeTag, manageStash, select, toggleStaged, commit, dispose, finishMerge, aborting,
+  addRemote, switchBranch, manageBranch, changeTag, manageStash, manageWorktree, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
 watch(() => [props.active, props.project.id, repository.value?.root], () => { enterMerge.value = false })
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
@@ -263,6 +266,50 @@ function applyStash(request: StashRequest) {
   void manageStash(request)
 }
 
+/** 打开详情不改变当前检出。保存入口节点，供宽窗和窄窗在 Esc 后恢复焦点。 */
+const worktreeTarget = ref<WorktreeTarget>()
+/** 原生选择器短暂夺取窗口焦点，不应在选择父目录后丢失新建表单。 */
+let pickingParent = false
+let worktreeTrigger: HTMLElement | null = null
+function openWorktree(target: WorktreeTarget) {
+  if (!props.active || !repository.value || updating.value || worktreeTarget.value || previewGit) return
+  if (target.kind === 'add' && writeDisabled.value) return
+  worktreeTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (resourceDock.overlay) resourceDock.close()
+  worktreeTarget.value = target
+}
+
+/** 若原行已被刷新替换，回到资源搜索。窄窗则回到打开面板的按钮。 */
+function closeWorktree() {
+  pickingParent = false
+  const trigger = worktreeTrigger
+  worktreeTarget.value = undefined
+  worktreeTrigger = null
+  void nextTick(() => {
+    if (!props.active || worktreeTarget.value) return
+    if (trigger?.isConnected && trigger.offsetHeight && !trigger.matches(':disabled')) trigger.focus()
+    else if (tree.value) tree.value.focusSearch()
+    else document.querySelector<HTMLButtonElement>('[aria-controls="git-resource-host"]')?.focus()
+  })
+}
+
+/** 仅消费当前弹窗的确认。执行交给统一写入队列，失败也刷新分支占用。 */
+function applyWorktree(request: WorktreeRequest) {
+  const target = worktreeTarget.value
+  if (!target || !props.active || writeDisabled.value || request.expected !== repository.value?.writeToken) return
+  if (request.action === 'add' ? target.kind !== 'add' : target.kind !== 'view' ||
+    target.entry.path !== request.selection.path || target.entry.token !== request.selection.token) return
+  closeWorktree()
+  void manageWorktree(request)
+}
+
+/** 已收录项目只切换已有标签。切仓后返回的旧请求不能抢走前台。 */
+function showWorktree(id: string) {
+  if (!props.active || worktreeTarget.value?.kind !== 'view') return
+  closeWorktree()
+  emit('openGit', id)
+}
+
 /** 标签确认仅属于打开时的项目和快照，外部刷新、切仓与并发写入都会撤销它。 */
 const tagTarget = ref<TagTarget>()
 let tagTrigger: HTMLElement | null = null
@@ -293,6 +340,7 @@ function applyTag(request: TagRequest) {
 }
 
 watch([revision, repository, updating, () => props.active, () => props.project.id], () => {
+  if (worktreeTarget.value) closeWorktree()
   stashTarget.value = undefined
   tagTarget.value = undefined
   tagTrigger = null
@@ -513,9 +561,12 @@ watch([() => props.project.id, () => props.project.path], () => {
   void open(props.project.id, props.project.path)
 }, { immediate: true })
 // 从外部编辑器或终端返回时，只有前台标签执行同步。无需常驻轮询或扫描其他项目。
-onMounted(() => window.addEventListener('focus', synchronize))
+function syncOnFocus() {
+  if (!pickingParent) void synchronize()
+}
+onMounted(() => window.addEventListener('focus', syncOnFocus))
 onUnmounted(() => {
-  window.removeEventListener('focus', synchronize)
+  window.removeEventListener('focus', syncOnFocus)
   identityState.reset()
   remoteState.reset()
   advanceState.reset()
@@ -531,7 +582,8 @@ onUnmounted(() => {
         :revision="revision" :busy="updating" :browsing="browsing" :overlay="resourceDock.overlay"
         :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()"
         :remotes="remoteState.tracking.value?.remotes" :remote-loading="remoteState.loading.value" :remote-failure="remoteState.error.value"
-        @compare="compareBranch" @manage="manageBranch" @tag="openTag" @stash="openStash" @configure="configureRemote" @fetch="previewFetch" />
+        @compare="compareBranch" @manage="manageBranch" @tag="openTag" @stash="openStash" @worktree="openWorktree"
+        @configure="configureRemote" @fetch="previewFetch" />
     </Teleport>
     <header class="git-bar">
       <div class="git-bar-l">
@@ -578,6 +630,7 @@ onUnmounted(() => {
     <p v-else-if="writing === 'addRemote' && !feedback" class="write-result" role="status">正在保存远端配置…</p>
     <p v-else-if="writing === 'tag' && !feedback" class="write-result" role="status">正在更新本地标签…</p>
     <p v-else-if="writing === 'stash' && !feedback" class="write-result" role="status">正在核对搁置和工作树，请等待操作完成…</p>
+    <p v-else-if="writing === 'worktree' && !feedback" class="write-result" role="status">正在复核并更新工作树，请勿同时修改目标目录…</p>
     <p v-else-if="feedback" class="write-result" :class="{ warning: feedback.warning }"
       :role="feedback.error ? 'alert' : 'status'">{{ feedback.text }}<button
       v-if="identityRejected && repository" class="btn xs" :disabled="updating" type="button" @click="editIdentity">配置提交身份</button></p>
@@ -724,6 +777,9 @@ onUnmounted(() => {
       @restore-focus="active && !recovery.opened.value && previewTrigger?.focus({ preventScroll: true })" />
     <GitLinkUpstreamDialog :state="linkState" />
     <GitAddRemoteDialog :state="addRemoteState" />
+    <GitWorktreeDialog v-if="worktreeTarget && repository" :project-id="project.id" :repo="repository"
+      :target="worktreeTarget" :tabs="tabPaths" @picking="pickingParent = $event"
+      @close="closeWorktree" @open-git="showWorktree" @apply="applyWorktree" />
     <GitStashDialog v-if="stashTarget && repository" :project-id="project.id" :repo="repository" :target="stashTarget"
       @close="stashTarget = undefined" @apply="applyStash" />
     <GitTagDialog v-if="tagTarget && repository" :project-id="project.id" :expected="repository.writeToken"

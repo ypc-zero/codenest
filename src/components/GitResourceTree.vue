@@ -3,6 +3,7 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { Check, ChevronDown, ChevronRight, CloudDownload, Ellipsis, Pencil, Plus, Search, Star, Tag, Trash2, X } from '@lucide/vue'
 import type { TagTarget } from '@/lib/gitTags'
 import type { StashTarget } from '@/lib/gitStash'
+import { treeLabel, type WorktreeTarget } from '@/lib/gitWorktrees'
 import { previewGit } from '@/lib/git'
 import { branchNameError } from '@/composables/useGitBranches'
 import type { ManageBranchRequest } from '@/lib/gitBranches'
@@ -19,6 +20,7 @@ const emit = defineEmits<{
   /** 只发起确认或预览，实际写入与联网入口由当前工作台统一控制。 */
   tag: [target: TagTarget]
   stash: [target: StashTarget]
+  worktree: [target: WorktreeTarget]
   configure: [remote?: string]
   fetch: [remote: string]
 }>()
@@ -26,6 +28,7 @@ const emit = defineEmits<{
 const { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate,
   tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
   stashOpen, stashRows, stashError, retryStash,
+  treesOpen, treeRows, treeError, retryTrees,
   create, reading, remoteError, readRemote, refresh, failure } = useGitResourceTree(props)
 const { choice, newName, invalidName, canConfirm, blockedReason, summary, headLabel, isCurrent, loading, error } = local
 /** 菜单与确认页覆盖列表，返回时保留原滚动位置。 */
@@ -131,7 +134,7 @@ onBeforeUnmount(clearPending)
     <div v-show="!panel" class="explorer">
       <label class="search-box">
         <Search class="ic ic-xs" />
-        <input ref="input" v-model="search" placeholder="搜索 Git 资源" aria-label="搜索分支" aria-description="同时搜索标签、搁置与远端" spellcheck="false" />
+        <input ref="input" v-model="search" placeholder="搜索 Git 资源" aria-label="搜索分支" aria-description="同时搜索标签、搁置、工作树与远端" spellcheck="false" />
         <button v-if="search" type="button" aria-label="清空搜索" @click="search = ''; focusSearch()"><X class="ic ic-xs" /></button>
       </label>
       <button v-if="browsing" class="btn xs ghost" type="button" @click="browse('')">回到当前分支</button>
@@ -224,6 +227,32 @@ onBeforeUnmount(clearPending)
               <button type="button" data-row :disabled="busy" :aria-label="'查看搁置 ' + item.index"
                 :title="[item.subject, item.date, item.oid].join('\n')" @click="emit('stash', { kind: 'view', entry: item })">
                 <small class="mono">@{{ '{' + item.index + '}' }}</small><bdi>{{ item.subject || item.oid.slice(0, 10) }}</bdi>
+              </button>
+            </div>
+          </template>
+        </div>
+        <div v-if="!previewGit" role="group" aria-label="工作树">
+          <div class="heading">
+            <button type="button" data-row :aria-expanded="treesOpen" :aria-disabled="!!keyword"
+              @click="!keyword && toggle('worktrees', treesOpen)">
+              <component :is="treesOpen ? ChevronDown : ChevronRight" class="ic ic-xs" />工作树 <small>{{ treeRows?.length }}</small>
+            </button>
+            <button type="button" aria-label="新建工作树" title="在新目录检出本地分支…"
+              :disabled="busy || !!repo.mergeState || repo.headState === 'unborn'"
+              @click="emit('worktree', { kind: 'add' })"><Plus class="ic ic-sm" /></button>
+          </div>
+          <template v-if="treesOpen">
+            <p v-if="treeError" role="alert">{{ treeError }} <button class="btn xs" @click="retryTrees++">重试</button></p>
+            <p v-else-if="!treeRows">正在读取…</p>
+            <p v-else-if="!treeRows.length">{{ keyword ? '没有匹配的工作树' : '没有可显示的工作树' }}</p>
+            <div v-for="item in treeRows" :key="item.path" class="entry extra">
+              <button type="button" data-row :disabled="busy" :aria-label="'查看工作树 ' + item.path"
+                :title="[item.path, item.branch, item.reason].filter(Boolean).join('\n')" @click="emit('worktree', { kind: 'view', entry: item })">
+                <bdi class="tree-name">{{ treeLabel(item) }}<small>{{ item.path }}</small></bdi>
+                <small v-if="item.current" class="current">当前</small>
+                <small v-else-if="item.main">主树</small>
+                <small v-if="item.prunable || !item.available">不可用</small>
+                <small v-else-if="item.locked">已锁</small>
               </button>
             </div>
           </template>
@@ -341,6 +370,7 @@ onBeforeUnmount(clearPending)
 .heading button, .entry button { padding: 5px; min-height: 27px; }
 [data-row] { flex: 1; gap: 5px; text-align: left; }
 [data-row] bdi { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.tree-name small { display: block; overflow: hidden; text-overflow: ellipsis; direction: rtl; unicode-bidi: plaintext; }
 small, .ic { flex: none; }
 small, p { color: var(--ink-2); }
 p { margin: 5px; }

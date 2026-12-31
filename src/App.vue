@@ -158,7 +158,7 @@ onUnmounted(() => { unlisten?.(); window.removeEventListener('keydown', shortcut
         @open-palette="palette = '>'" @open-add="add" @open-clone="openClone" />
       <!-- 保留各仓库历史位置、提交草稿和差异选择，只向前台工作台派发快捷键。 -->
       <GitWorkbench v-for="project in tabs" v-show="active === project.id" :key="project.id" :project="project"
-        :visible="active === project.id"
+        :visible="active === project.id" :tab-paths="tabs.map(tab => tab.path)" @open-git="selectTab"
         :active="active === project.id && !settings && !cloning && palette === null && !prompt"
         @status="updateGitTabs(gitTabs, project.id, $event)"
         @draft="$event ? drafts.add(project.id) : drafts.delete(project.id)" @back="back" />

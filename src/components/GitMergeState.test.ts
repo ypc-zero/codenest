@@ -31,7 +31,7 @@ async function render(mergeState?: GitMergeState, files = changes) {
   view.selected.value = files[0] ?? null
   vi.spyOn(workbench, 'useGitWorkbench').mockReturnValue({ ...view, open: vi.fn() })
   try {
-    return await renderToString(h(GitWorkbench, { project, visible: true, active: true }))
+    return await renderToString(h(GitWorkbench, { project, visible: true, active: true, tabPaths: [project.path] }))
   } finally {
     view.dispose()
   }

@@ -214,7 +214,7 @@ describe('改动页中的未解决分组', () => {
     view.conflict.value = detail({ path: conflicts[0].path })
     vi.spyOn(workbench, 'useGitWorkbench').mockReturnValue({ ...view, open: vi.fn() })
     /** 真实分组、详情、工具栏和提交按钮的服务端渲染结果。 */
-    const html = await renderToString(h(GitWorkbench, { project, visible: true, active: true }))
+    const html = await renderToString(h(GitWorkbench, { project, visible: true, active: true, tabPaths: [project.path] }))
     expect(html.indexOf('aria-label="未解决"')).toBeLessThan(html.indexOf('aria-label="已暂存"'))
     expect(html).toContain('改动 203')
     expect(html).toMatch(/未解决<span[^>]*>101<\/span>/)

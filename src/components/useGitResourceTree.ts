@@ -3,6 +3,7 @@ import { useGitBranches } from '@/composables/useGitBranches'
 import type { GitRepository } from '@/lib/git'
 import { loadGitTags, type GitTag } from '@/lib/gitTags'
 import { loadStashes, type StashEntry } from '@/lib/gitStash'
+import { loadWorktrees, type WorktreeEntry } from '@/lib/gitWorktrees'
 import { loadGitRemoteBranches, resourcePreferences as preferences, saveResourcePreferences,
   type BranchRequest, type LocalBranch, type RemoteBranch } from '@/lib/gitBranches'
 
@@ -251,7 +252,7 @@ export function useGitResourceTree(props: ResourceProps) {
     })
   })
 
-  /** 标签和搁置共用懒加载与失效策略。搜索只临时展开，输入时不反复查询 Git。 */
+  /** 标签、搁置和工作树共用懒加载与失效策略。搜索只临时展开，输入时不反复查询 Git。 */
   function lazyRows<T>(key: string, load: (id: string, expected: string) => Promise<T[]>, failureText: string) {
     const open = computed(() => expanded(key, false))
     const data = shallowRef<T[]>()
@@ -287,7 +288,14 @@ export function useGitResourceTree(props: ResourceProps) {
   const stashRows = computed(() => stashes.value?.filter(item =>
     ('stash@{' + item.index + '} ' + item.subject + ' ' + item.oid).toLowerCase().includes(keyword.value)))
 
-  return { stashOpen, stashRows, stashError, retryStash, tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
+  /** 搜索不扫描每棵树的文件。锁定原因也可帮助定位外接盘与临时工作。 */
+  const { open: treesOpen, data: trees, error: treeError, retry: retryTrees } =
+    lazyRows<WorktreeEntry>('worktrees', loadWorktrees, '工作树读取失败，请刷新后重试。')
+  const treeRows = computed(() => trees.value?.filter(item =>
+    [item.path, item.branch, item.oid, item.reason].join(' ').toLowerCase().includes(keyword.value)))
+
+  return { treesOpen, treeRows, treeError, retryTrees,
+    stashOpen, stashRows, stashError, retryStash, tagsOpen, tagRows, tagError, retryTags, configsOpen, configRows,
     local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate, create,
     reading, remoteError, readRemote, refresh, failure }
 }

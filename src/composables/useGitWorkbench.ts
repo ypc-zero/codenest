@@ -6,6 +6,7 @@ import {
 import { switchGitBranch, manageGitBranch, type ManageBranchRequest, type BranchRequest } from '@/lib/gitBranches'
 import { changeGitTag, type TagRequest } from '@/lib/gitTags'
 import { writeStash, type StashRequest } from '@/lib/gitStash'
+import { directoryPrefix, writeWorktree, type WorktreeRequest } from '@/lib/gitWorktrees'
 import { fetchGitRemote, type FetchRequest } from '@/lib/gitRemote'
 import { fastForwardGit, type AdvanceRequest } from '@/lib/gitAdvance'
 import { applyGitMerge, startGitMerge, type MergeRequest } from '@/lib/gitMerge'
@@ -36,7 +37,7 @@ const unreadWriteFeedback = new Map<string, WriteFeedback>()
 let querySequence = 0
 
 /** 获取、推送、首次发布可能更新跟踪引用，快进还会更新工作树。所有操作共享同一工作树的写入锁。 */
-type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'tag' | 'stash' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
+type WriteKind = 'stage' | 'unstage' | 'commit' | 'branch' | 'tag' | 'stash' | 'worktree' | 'initialize' | 'identity' | 'fetch' | 'conflict' | keyof typeof previewLabels
 
 /** 每次预览写入都带有独立的结果文案，切换项目后仍提示用户回到原仓库核对。 */
 const previewLabels = { advance: '快进', merge: '合并', push: '推送', publish: '发布', link: '关联上游', addRemote: '添加远端' } as const
@@ -51,11 +52,6 @@ interface WriteFeedback {
   /** 直接呈现的中文结果，拒绝时保留原生命令的完整原因。 */ text: string
   /** 失败或现有本地操作需要人工恢复时使用错误提示。 */ error: boolean
   /** 推送已经成功、仍需核对跟踪信息时使用单独的警告色。 */ warning?: boolean
-}
-
-/** 只用于筛选 Windows 目录刷新通知。尾部分隔符保证“项目二”不会被当作“项目”的子目录。 */
-function directoryPrefix(path: string) {
-  return path.replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase() + '/'
 }
 
 /** 一个工作台实例的查询状态。仓库和差异分别计数，避免迟到的结果或错误覆盖新选择。 */
@@ -310,7 +306,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       // 钩子和提交已经完成时，恢复索引的后续提示必须保留，但已提交的说明仍需清空。
       if (warning) {
         attention = true
-        completedWithWarning = updatesTracking || kind === 'merge' || kind === 'tag' || kind === 'stash'
+        completedWithWarning = updatesTracking || kind === 'merge' || kind === 'tag' || kind === 'stash' || kind === 'worktree'
         // 首次发布的原生警告已说明成功，原样呈现即可，避免让用户误以为发生了第二次推送。
         result = kind === 'merge' ? result + warning + ' ' + verifyMerge
           : kind === 'push' ? '推送成功，请核对跟踪状态。' + warning : warning
@@ -328,7 +324,7 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     const outcome: WriteFeedback = completedWithWarning ? { text: result, error: false, warning: true } : { text: result, error: attention }
     if (version !== contextVersion && (attention || kind === 'merge' || kind === 'conflict')) unreadWriteFeedback.set(key, outcome)
     /** 远端引用或跟踪配置变化后读回本机状态。保持所选文件、改动层和提交草稿。 */
-    const trackingOnly = kind === 'fetch' || kind === 'tag' || kind === 'stash' || updatesTracking
+    const trackingOnly = kind === 'fetch' || kind === 'tag' || kind === 'stash' || kind === 'worktree' || updatesTracking
     const refsChanged = kind === 'branch' || kind === 'commit' || kind === 'initialize' || trackingOnly
       || kind === 'advance' || kind === 'merge' || attention
     finishedWrite.value = { owner, root, kind, refsChanged }
@@ -557,6 +553,20 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
       (request.edit ? '已更新远端地址“' : '已添加远端“') + request.remote + '”。需要更新跟踪分支时，请单独获取。')
   }
 
+  /** 工作树操作会改变分支占用及公共引用，读回时保留原工作台的文件选择和草稿。 */
+  async function manageWorktree(request: WorktreeRequest) {
+    const repo = repository.value
+    if ((isVisible && !isVisible()) || !repo || repo.mergeState || !request.expected || request.expected !== repo.writeToken) return false
+    const id = projectId
+    const results = {
+      add: '已创建关联工作树，当前检出保持不变。',
+      lock: '工作树已锁定，仍可正常编辑文件。',
+      unlock: '工作树已解锁。',
+      remove: '已移除关联工作树目录，保留本地分支和项目记录。',
+    }
+    return write('worktree', () => writeWorktree(id, request), results[request.action])
+  }
+
   /** 搁置保留提交草稿；应用冲突后只允许本进程已核对的单文件确认。 */
   async function manageStash(request: StashRequest) {
     const repo = repository.value
@@ -689,6 +699,6 @@ export function useGitWorkbench(isVisible?: () => boolean, publish?: (status: Gi
     reviewingConflict, conflictReview, reviewConflict, cancelConflictReview, confirmConflict, invalidateConflict,
     writing, peerWriting, feedback, message, stagedCount, conflicted, historyRevision,
     open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
-    addRemote, switchBranch, manageBranch, changeTag, manageStash, select, toggleStaged, commit, dispose, finishMerge, aborting,
+    addRemote, switchBranch, manageBranch, changeTag, manageStash, manageWorktree, select, toggleStaged, commit, dispose, finishMerge, aborting,
   }
 }
