@@ -1,4 +1,8 @@
-//! 本地分支选择与切换。只列真实本地分支，写入前重新核对工作树、目标引用及关联工作树占用。
+//! 本地与远端分支选择和切换。写入前重新核对工作树、目标引用及关联工作树占用。
+
+#[path = "git_remote_branches.rs"]
+mod remote;
+pub use remote::{remote_list, switch_tracking, RemoteBranch};
 
 use super::{
     bounded, git_command, run, validate_oid,
@@ -187,9 +191,14 @@ fn verify_resolution(root: &Path, name: &str, target_oid: Option<&str>) -> Resul
         // 名称已通过 --branch 且不能以连字符开头。末尾的 -- 使同名文件不会被解释成路径参数。
         cmd.args(["--revs-only", name, "--symbolic-full-name", name, "--"]);
         let output = run(cmd, ERROR_LIMIT)?;
+        let full = if name.starts_with("refs/remotes/") {
+            name.to_owned()
+        } else {
+            format!("refs/heads/{name}")
+        };
         if output.status.success()
             && output.stderr.is_empty()
-            && output.stdout == format!("{oid}\nrefs/heads/{name}\n").as_bytes()
+            && output.stdout == format!("{oid}\n{full}\n").as_bytes()
         {
             return Ok(());
         }
@@ -437,10 +446,22 @@ pub fn switch(
     create: bool,
     target_oid: Option<&str>,
 ) -> Result<Option<String>, String> {
+    switch_checked(project, expected, name, create, target_oid, None)
+}
+
+/// 共用工作树保护和切换结果复核。只有远端入口允许从指定上游新建分支。
+fn switch_checked(
+    project: &Path,
+    expected: &str,
+    name: &str,
+    create: bool,
+    target_oid: Option<&str>,
+    remote: Option<remote::Selection<'_>>,
+) -> Result<Option<String>, String> {
     match (create, target_oid) {
         (true, None) => {}
         (false, Some(oid)) => validate_oid(oid)?,
-        (true, Some(_)) => return Err("新建分支只能从当前 HEAD 开始，请勿指定目标提交。".into()),
+        (true, Some(_)) => return Err("新建分支时请勿指定本地目标提交。".into()),
         (false, None) => return Err("缺少目标分支的提交标识，请刷新分支列表。".into()),
     }
     let root = Worktree::find_root(project)?;
@@ -460,7 +481,8 @@ pub fn switch(
         .as_deref()
         .ok_or("当前分支尚无首次提交。")?;
     verify_target(&root, name, target_oid)?;
-    if let Some(target) = target_oid {
+    let destination = target_oid.or(remote.map(|r| r.oid));
+    if let Some(target) = destination {
         protect_project(project, &root, head, target)?;
     }
     verify_resolution(&root, name, target_oid)?;
@@ -470,11 +492,16 @@ pub fn switch(
     if let Some(reason) = blocked_reason(&git_dir, &latest)? {
         return Err(reason);
     }
-    if let Some(target) = target_oid {
+    if let Some(selection) = remote {
+        if !latest.changes.is_empty() {
+            return Err("请先处理暂存区、工作区和未跟踪文件的改动。".into());
+        }
+        selection.verify(&root, name, target_oid)?;
+    } else if let Some(target) = target_oid {
         protect_deletions(&root, &latest, target)?;
     }
-    let oid = target_oid.unwrap_or(head);
-    let leaving_detached = !create && snapshot.head_state == "detached";
+    let oid = destination.unwrap_or(head);
+    let leaving_detached = destination.is_some() && snapshot.head_state == "detached";
     let mut cmd = git_command(&root);
     // 复用 Git 的离线环境，并阻止 Git LFS 在工作树检出时另行下载大文件。
     cmd.env("GIT_LFS_SKIP_SMUDGE", "1").args([
@@ -489,7 +516,11 @@ pub fn switch(
         "--no-recurse-submodules",
     ]);
     if create {
-        cmd.args(["--no-track", "--create", name, oid]);
+        if let Some(selection) = remote {
+            cmd.args(["--track=direct", "--create", name, selection.reference]);
+        } else {
+            cmd.args(["--no-track", "--create", name, oid]);
+        }
     } else {
         cmd.args(["--", name]);
     }
@@ -497,5 +528,14 @@ pub fn switch(
     if leaving_detached {
         result = result.map(|message| detached_notice(message, head));
     }
-    switch_result(&root, name, oid, result)
+    let notice = switch_result(&root, name, oid, result)?;
+    if let Some(selection) = remote {
+        if let Err(reason) = selection.verify(&root, name, Some(oid)) {
+            return Ok(Some(format!(
+                "{}切换后无法确认上游，请刷新核对。{reason}",
+                notice.unwrap_or_default()
+            )));
+        }
+    }
+    Ok(notice)
 }
