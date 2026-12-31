@@ -17,7 +17,7 @@ const pathLabel = computed(() => result.value?.outcome === 'clean' ? '相对 HEA
 <template>
   <section class="merge-preview" aria-label="合并预检" tabindex="0">
     <h3>合并预检</h3>
-    <p>将固定上游 <bdi class="mono">{{ view.upstream }}</bdi> 并入当前分支
+    <p>将{{ view.comparison.reference ? '所选分支' : '固定上游' }} <bdi class="mono">{{ view.upstream }}</bdi> 并入当前分支
       <bdi class="mono">{{ view.branch }}</bdi>。仅在本机模拟，不写入仓库、工作树或暂存区。</p>
     <p class="root">工作树 <bdi class="mono" dir="ltr">{{ view.root }}</bdi></p>
     <div v-if="panel.status === 'loading'" class="verdict" role="status">
@@ -34,7 +34,7 @@ const pathLabel = computed(() => result.value?.outcome === 'clean' ? '相对 HEA
         <strong v-else-if="result.outcome === 'conflict'">预计有冲突</strong>
         <strong v-else>预检受阻，无法判断是否有冲突</strong>
         <p v-if="result.reason">{{ result.reason }}</p>
-        <p v-else-if="result.outcome === 'blocked'">请核对工作树和上游状态后重新预览。</p>
+        <p v-else-if="result.outcome === 'blocked'">请核对工作树和{{ view.comparison.reference ? '所选分支' : '上游' }}状态后重新预览。</p>
         <p v-if="result.truncated">路径清单已截断，仅显示部分结果。</p>
         <p v-else-if="!result.paths.length && result.outcome === 'conflict'">Git 未列出具体冲突路径，仍判定为冲突。</p>
         <p v-else-if="!result.paths.length && result.outcome === 'clean'">相对 HEAD 预计没有文件净变动。</p>

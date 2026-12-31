@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { invoke, isTauri } from '@tauri-apps/api/core'
-import { fastForwardGit, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, previewGitAdvance } from './gitAdvance'
+import { fastForwardGit, loadIncomingDiff, loadIncomingFiles, loadIncomingPage, previewGitAdvance, previewGitBranch } from './gitAdvance'
 
 /** 所有测试均使用模拟的桌面接口，避免启动真正的 Git。 */
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(), isTauri: vi.fn() }))
@@ -17,6 +17,17 @@ describe('上游比较和快进的命令边界', () => {
     vi.mocked(isTauri).mockReturnValue(true)
   })
   afterEach(() => { vi.unstubAllGlobals() })
+
+  it('指定分支只传完整引用与固定提交，确认快进另带写令牌', async () => {
+    /** 故意混入其他参数，确保不会把命令选项或项目覆盖值传入原生端。 */
+    const selection = { reference: 'refs/remotes/origin/topic', oid: 'a'.repeat(64) }
+    await previewGitBranch('甲', request.expected, selection.reference, selection.oid)
+    await fastForwardGit('甲', { ...request, reference: selection.reference, target: selection.oid })
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      ['git_branch_compare', { projectId: '甲', expected: request.expected, ...selection }],
+      ['git_branch_forward', { projectId: '甲', expected: request.expected, token: request.token, ...selection }],
+    ])
+  })
 
   it('读取单独发命令，确认不能透传任何 Git 目标和额外选项', async () => {
     await previewGitAdvance('甲', '索引')

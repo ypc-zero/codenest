@@ -13,7 +13,7 @@ const props = defineProps<{ state: ReturnType<typeof useGitAdvance>; busy: boole
 const emit = defineEmits<{ restoreFocus: [] }>()
 const {
   opened, checking, confirming, applying, preview, outgoing, publishing, action, pushPreview, pushSummary, total, problem, commits, hasMore, paging, pageError,
-  diverged, side: selectedSide, comparison, switchSide,
+  comparingBranch, diverged, side: selectedSide, comparison, switchSide,
   canPreviewMerge, mergePanel, mergeDetails, canMerge, checkMerge, dismissMerge,
   net, files, listing, listError, commit, canConfirm, inspect, more, listFiles, showFile, review, back, confirm, close,
   pushBlock, cancelling, cancelProblem, cancelPush,
@@ -22,13 +22,17 @@ const { selected, parent, detail, detailLoading, detailError, file, diff, diffLo
   clearCommit, clearFile, selectCommit } = commit
 
 /** 标题保留打开时的入口名称，分叉的浏览侧由独立的选择器说明。 */
-const title = computed(() => outgoing.value ? action.value + '预览' : '上游预览')
+const title = computed(() => comparingBranch.value ? '分支比较' : outgoing.value ? action.value + '预览' : '上游预览')
+/** 本地分支也可以是合入来源，用检出状态区分两端。 */
+const source = computed(() => comparingBranch.value ? '所选分支' : '上游')
+/** 当前分支与所选本地分支可能同属本机。 */
+const receiver = computed(() => comparingBranch.value ? '当前分支' : '本地')
 /** 二次确认直接命名即将执行的操作，便于键盘和读屏用户辨认。 */
 const confirmTitle = computed(() => mergeDetails.value?.start ? '确认发起合并' : mergePanel.value ? '确认创建合并提交' : '确认' + action.value)
 /** 预览和确认都明确说明联网后的限制，不能依据本地记录断言远端不存在该分支。 */
 const publishPolicy = '只新建同名分支，远端若已存在将拒绝，成功后设置上游。'
 /** 标题、文件和补丁一起跟随浏览侧，写入方向只看原始预检。 */
-const side = computed(() => selectedSide.value === 'local' ? '本地' : '上游')
+const side = computed(() => selectedSide.value === 'local' ? receiver.value : source.value)
 /** 方向键切到左侧时聚焦本地按钮，原生按钮同时保留 Tab、空格和回车操作。 */
 const localSide = ref<HTMLButtonElement>()
 /** 右侧按钮与上游历史对应，切换后仍可继续使用方向键。 */
@@ -146,6 +150,7 @@ watch(mergePanel, async panel => {
       </header>
       <DialogDescription class="sr-only">
         {{ confirming && mergeDetails?.start ? '核对两个提交与保护范围。确认后写入工作树和索引，不创建提交。'
+          : comparingBranch ? '离线比较两个分支的独有提交。确认后将所选分支并入当前分支。'
           : confirming && mergePanel ? '核对两个父提交和身份。确认后在本地创建合并提交，不推送。'
           : diverged ? '分支已分叉。可分别查看本地和上游的独有提交，仅使用本机记录。'
           : publishing ? '核对本分支的可达历史和最终文件。确认发布后才会连接远端。'
@@ -153,16 +158,16 @@ watch(mergePanel, async panel => {
       </DialogDescription>
 
       <p v-if="problem" class="notice error" role="alert">{{ problem }}</p>
-      <p v-else-if="!preview" class="notice" role="status">{{ outgoing ? '正在核对' + action + '目标和本地提交…' : '正在核对上游和工作区…' }}</p>
+      <p v-else-if="!preview" class="notice" role="status">{{ outgoing ? '正在核对' + action + '目标和本地提交…' : '正在核对' + source + '和工作区…' }}</p>
       <template v-else-if="confirming">
         <section v-if="mergeDetails" class="confirm-scope merge-confirm" aria-label="本地合并确认" tabindex="0">
-          <p>将上游 <bdi class="mono">{{ preview.upstream }}</bdi> 并入当前分支 <bdi class="mono">{{ preview.branch }}</bdi>。
-            <strong v-if="mergeDetails.start">预计有冲突。先备份原件和索引，再更新工作树与暂存区。不会提交或推送。请在改动页处理实际冲突。</strong>
-            <span v-else>仅在本地创建双亲合并提交，更新当前分支、索引和工作树，<strong>不会推送</strong>。</span></p>
+          <p>将{{ source }} <bdi class="mono">{{ preview.upstream }}</bdi> 并入当前分支 <bdi class="mono">{{ preview.branch }}</bdi>。
+            <strong v-if="mergeDetails.start">预计有冲突。先备份原件和索引，再更新工作树与暂存区。{{ comparingBranch ? '仅在本地操作，不会提交。' : '不会提交或推送。' }}请在改动页处理实际冲突。</strong>
+            <span v-else>仅在本地创建双亲合并提交，更新当前分支、索引和工作树，<strong>{{ comparingBranch ? '不会连接远端' : '不会推送' }}</strong>。</span></p>
           <dl>
             <dt>工作树</dt><dd class="mono" dir="ltr">{{ preview.root }}</dd>
             <dt>第一父提交 · 本地</dt><dd class="mono" dir="ltr">{{ preview.comparison.head }}</dd>
-            <dt>第二父提交 · 上游</dt><dd class="mono" dir="ltr">{{ preview.comparison.target }}</dd>
+            <dt>第二父提交 · {{ source }}</dt><dd class="mono" dir="ltr">{{ preview.comparison.target }}</dd>
             <template v-if="mergeDetails.start">
               <dt>明文备份</dt><dd class="mono"><bdi>{{ mergeDetails.backup }}</bdi></dd>
             </template>
@@ -200,7 +205,7 @@ watch(mergePanel, async panel => {
         </section>
         <section v-else class="confirm-scope">
           <p>将 <bdi class="mono">{{ preview.branch }}</bdi> 快进到 <bdi class="mono">{{ preview.upstream }}</bdi>
-            已获取的提交。共引入 <strong>{{ preview.behind }}</strong> 个提交，更新 <strong>{{ net?.length }}</strong> 个文件。</p>
+            {{ comparingBranch ? '的固定提交' : '已获取的提交' }}。共引入 <strong>{{ preview.behind }}</strong> 个提交，更新 <strong>{{ net?.length }}</strong> 个文件。</p>
           <dl>
             <dt>工作树</dt><dd class="mono" dir="ltr">{{ preview.root }}</dd>
             <dt>当前提交</dt><dd class="mono">{{ preview.comparison.head }}</dd>
@@ -221,17 +226,21 @@ watch(mergePanel, async panel => {
         </footer>
       </template>
       <template v-else>
-        <template v-if="diverged">
-          <dl class="ends fork-ends" aria-label="分叉比较端点">
+        <template v-if="diverged || comparingBranch">
+          <dl class="ends fork-ends" :aria-label="comparingBranch ? '分支比较端点' : '分叉比较端点'">
             <dt>本地 HEAD</dt>
             <dd><code dir="ltr">{{ localOid }}</code><bdi class="mono" :title="preview.branch">{{ preview.branch }}</bdi></dd>
-            <dt>上游</dt>
+            <dt>{{ source }}</dt>
             <dd><code dir="ltr">{{ upstreamOid }}</code><bdi class="mono" :title="preview.upstream">{{ preview.upstream }}</bdi></dd>
             <dt>共同祖先</dt>
             <dd><code v-if="preview.comparison.base" dir="ltr">{{ preview.comparison.base }}</code>
               <span v-else>无法确定唯一的共同祖先，两侧仅可按提交查看。</span></dd>
           </dl>
-          <div v-if="mergePanel" class="fork-controls">
+          <div v-if="!diverged" class="fork-controls">
+            <span>当前分支独有 {{ preview.ahead }} · 所选分支独有 {{ preview.behind }}</span>
+            <span>{{ preview.behind ? '离线比较 · 将所选分支并入当前分支' : preview.ahead ? '当前分支已包含所选提交，无需合入。' : '两个分支指向同一提交。' }}</span>
+          </div>
+          <div v-else-if="mergePanel" class="fork-controls">
             <button ref="mergeBack" type="button" class="btn xs" @click="dismissMerge">
               {{ mergePanel.status === 'loading' ? '取消显示' : '返回比较' }}
             </button>
@@ -243,11 +252,11 @@ watch(mergePanel, async panel => {
               @keydown.left.prevent="focusSide('local')" @keydown.right.prevent="focusSide('upstream')">
               <button ref="localSide" class="side-local" type="button" :class="{ active: selectedSide === 'local' }"
                 :aria-pressed="selectedSide === 'local'" :disabled="busy" @click="switchSide('local')">
-                本地独有 <span class="tab-num">{{ preview.ahead }}</span>
+                {{ receiver }}独有 <span class="tab-num">{{ preview.ahead }}</span>
               </button>
               <button ref="upstreamSide" class="side-upstream" type="button" :class="{ active: selectedSide === 'upstream' }"
                 :aria-pressed="selectedSide === 'upstream'" :disabled="busy" @click="switchSide('upstream')">
-                上游独有 <span class="tab-num">{{ preview.behind }}</span>
+                {{ source }}独有 <span class="tab-num">{{ preview.behind }}</span>
               </button>
             </div>
             <span v-else>当前仅可查看{{ side }}独有的历史。</span>
@@ -349,18 +358,19 @@ watch(mergePanel, async panel => {
           <span v-if="canMerge && mergeDetails?.start">预检未写入仓库。下一步核对保护范围，确认后才产生实际冲突。</span>
           <span v-else-if="canMerge">预检未写入仓库。下一步核对提交和身份，确认后才在本地合并。</span>
           <span v-else-if="mergePanel">仅供查看。预检不会写入仓库。</span>
-          <span v-else-if="canPreviewMerge">双方已分叉，无法快进。合并预检仅模拟将上游并入当前分支，不写入仓库。</span>
+          <span v-else-if="canPreviewMerge">双方已分叉，无法快进。合并预检仅模拟将{{ source }}并入当前分支，不写入仓库。</span>
           <span v-else-if="preview.blockedReason || pushBlock" :class="{ warning: total }" role="status">{{ preview.blockedReason || pushBlock }}</span>
           <span v-else-if="diverged" class="warning" role="status">双方已分叉，只能查看历史和文件变化。</span>
           <span v-else-if="listError || pageError || (outgoing && (detailError || diffError))" class="warning">请先重新读取完整的{{ title }}。</span>
           <span v-else-if="publishing">仅查看本机记录，确认发布后才会连接远端。</span>
           <span v-else-if="outgoing">仅比较本机记录，远端可能已有新提交。</span>
+          <span v-else-if="comparingBranch && (!preview.behind || !preview.token)">仅比较本机记录，不连接远端。</span>
           <span v-else>仅比较本机记录。确认后将快进整个分支。</span>
           <button class="btn" type="button" @click="close">关闭</button>
           <button v-if="canMerge" ref="enterReview" type="button" class="btn primary merge-review" :disabled="busy" @click="review">
             <GitCompare class="ic ic-sm" />{{ mergeDetails?.start ? '发起合并…' : '创建合并提交…' }}
           </button>
-          <button v-else-if="!diverged && (outgoing || preview.token)" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
+          <button v-else-if="!diverged && (outgoing || preview.token) && (!comparingBranch || preview.behind)" ref="enterReview" type="button" class="btn primary" :disabled="!canConfirm" @click="review">
             <Upload v-if="outgoing" class="ic ic-sm" />
             <FastForward v-else class="ic ic-sm" />{{ action }}当前分支…
           </button>
