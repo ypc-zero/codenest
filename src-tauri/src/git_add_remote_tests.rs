@@ -6,10 +6,10 @@ use crate::git::{fetch, push, repository, transport};
 use tempfile::TempDir;
 
 /// 统一使用无真实凭据的测试地址，私有路径只允许出现在样本仓库的公共配置中。
-const URL: &str = "https://example.invalid/私有项目/仓库.git";
+pub(super) const URL: &str = "https://example.invalid/私有项目/仓库.git";
 
 /// 仅在传入的临时目录构造和查询样本，失败时不打印命令参数、输出或原始诊断。
-fn git(root: &Path, args: &[&str]) -> String {
+pub(super) fn git(root: &Path, args: &[&str]) -> String {
     let result = transport::isolated(root)
         .args([
             "-c",
@@ -32,7 +32,7 @@ fn git(root: &Path, args: &[&str]) -> String {
 }
 
 /// 每个样本独占一个包含中文和空格的目录，创建固定名称的未诞生分支。
-fn sample() -> TempDir {
+pub(super) fn sample() -> TempDir {
     let dir = tempfile::Builder::new()
         .prefix("codenest-远端 ")
         .tempdir()
@@ -42,12 +42,12 @@ fn sample() -> TempDir {
 }
 
 /// 从真实状态查询取得工作台使用的确认基线。
-fn expected(root: &Path) -> String {
+pub(super) fn expected(root: &Path) -> String {
     repository(root).unwrap().write_token
 }
 
 /// 比较主工作树共享配置的原始字节，避免只看 Git 解析结果漏掉注释等内容变化。
-fn config(root: &Path) -> Vec<u8> {
+pub(super) fn config(root: &Path) -> Vec<u8> {
     fs::read(root.join(".git/config")).unwrap()
 }
 
@@ -879,7 +879,7 @@ fn changes_during_prepare_abort_but_post_install_changes_only_warn() {
     let included = root.join(".git/fixture.inc");
     let original = config(root);
     let baseline = expected(root);
-    let input = Addition {
+    let input = RemoteInput {
         project: root,
         expected: &baseline,
         remote: "origin",
@@ -921,7 +921,7 @@ fn replaced_draft_never_overwrites_config_or_removes_another_lock() {
     let root = dir.path();
     let original = config(root);
     let baseline = expected(root);
-    let input = Addition {
+    let input = RemoteInput {
         project: root,
         expected: &baseline,
         remote: "origin",

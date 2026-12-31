@@ -1,5 +1,9 @@
-//! 离线添加一个全新的 Git 远端。只向工作树共享的 config 追加地址和获取规则，
-//! 不运行传输命令、不创建跟踪引用，也不替已有分支补全上游。
+//! 离线添加远端或编辑单一普通远端的地址。仅操作工作树共享的 config，
+//! 不运行传输命令、不改动跟踪引用，也不替已有分支补全上游。
+
+#[path = "git_add_remote/edit.rs"]
+mod edit;
+pub use edit::{apply_edit, preview_edit, EditPreview};
 
 use super::{
     clone_source, clone_stage,
@@ -33,7 +37,7 @@ const REWRITE: &str = "Git 配置会重写此地址或启用其他配置，请�
 /// 残缺配置、跟踪引用和远端组同样占用名称，不能只看可用远端列表。
 const CONFLICT: &str = "名称与已有远端、远端组、跟踪引用或分支设置冲突，请核对配置或更换名称。";
 /// 原工作树、提交、索引、引用或配置发生变化时，必须重新确认。
-const CHANGED: &str = "工作树、引用或 Git 配置已变化，请刷新后重新预览添加远端。";
+const CHANGED: &str = "工作树、引用或 Git 配置已变化，请刷新后重新预览远端操作。";
 /// Git 读取失败时的固定提示，不输出配置值、目录或子进程错误。
 const CONFIG: &str = "无法安全核对 Git 仓库和远端配置，请检查后重试。";
 /// 只有原子替换成功、重新核对失败时才返回此警告，不能误导用户重复提交。
@@ -56,7 +60,7 @@ pub struct Preview {
 }
 
 /// 单次调用借用的表单输入，不实现调试输出或序列化，也不随确认快照留存。
-struct Addition<'a> {
+struct RemoteInput<'a> {
     /// 工作台当前选择的项目，用于每次复查原来的仓库归属。
     project: &'a Path,
     /// 由工作台状态查询生成的写入版本，兼容未诞生分支和分离 HEAD。
@@ -77,16 +81,23 @@ struct Snapshot {
     view: Preview,
 }
 
-/// Git 的条件包含可按远端地址触发。模拟时仅给只读配置进程提供临时地址，
-/// 安装后则要求新增的两条记录都来自本机仓库配置。
+/// 新增时可以注入命令级配置模拟新地址。编辑时旧地址仍在文件中，追加地址
+/// 无法模拟移除旧地址的效果，因此对按地址匹配的条件包含直接停止操作。
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Phase {
+enum Phase<'a> {
     /// 尚未创建远端，任何同名记录都应当拒绝。
     Original,
     /// 只为检测地址触发的条件包含，允许一条临时命令级地址。
     Simulated,
     /// 文件已经安装，必须精确读回一条本地地址和一条本地获取规则。
     Saved,
+    /// 编辑前后均须匹配公共文件中唯一的地址和原来的获取规则。
+    Edit {
+        /// 预览和持锁复查时为原地址，安装后为新地址。
+        address: &'a str,
+        /// 经现有获取范围校验的原始映射，编辑前后都不变。
+        fetch: &'a str,
+    },
 }
 
 /// 读取公共配置时的工作树定位方式。把位置和解析方式都计入确认版本，
@@ -177,7 +188,12 @@ fn children(directory: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// Git 解析配置的输出可能含凭据。只交给本模块在内存中核对，错误分支不使用原始诊断。
 fn read(command: Command) -> Result<Vec<u8>, String> {
-    let result = run(command, METADATA_LIMIT).map_err(|_| CONFIG)?;
+    checked_output(run(command, METADATA_LIMIT))
+}
+
+/// 配置文件查询与内存草稿解析共用输出上限，丢弃所有可能带地址的错误和警告。
+fn checked_output(result: Result<super::GitOutput, String>) -> Result<Vec<u8>, String> {
+    let result = result.map_err(|_| CONFIG)?;
     if !result.status.success() || !result.stderr.is_empty() || result.stdout.len() > METADATA_LIMIT
     {
         return Err(CONFIG.into());
@@ -185,20 +201,20 @@ fn read(command: Command) -> Result<Vec<u8>, String> {
     Ok(result.stdout)
 }
 
-impl Addition<'_> {
+impl RemoteInput<'_> {
     /// 目标总是所选远端下的全部同名分支，不接受来自界面的自定义引用或规则。
     fn fetch_spec(&self) -> String {
         format!("+refs/heads/*:refs/remotes/{}/*", self.remote)
     }
 
     /// 使用 Git 的包含、条件包含和工作树作用域解析，保留配置来源、顺序、重复项和嵌入换行。
-    /// 去掉仅本次允许新增的两项后，其他生效配置在预览、持锁复查和读回时必须完全一致。
+    /// 除本次写入的字段，其他生效配置在预览、持锁复查和读回时必须完全一致。
     fn settings(
         &self,
         checkout: &Checkout,
         admin: &Path,
         source: &clone_source::Source,
-        phase: Phase,
+        phase: Phase<'_>,
     ) -> Result<u64, String> {
         // Git for Windows 按 UTF-8 字节限制显式 GIT_DIR，中文路径可能提前超限。
         // 在已核验的管理目录中使用相对路径，以该工作树的实际检出位置匹配条件配置。
@@ -216,6 +232,7 @@ impl Addition<'_> {
             "--list",
         ]);
         let rule = self.fetch_spec();
+        let editing = matches!(phase, Phase::Edit { .. });
         if phase == Phase::Simulated {
             // 临时参数只传给这个离线子进程，不写文件，也不把地址放在命令行上。
             command
@@ -244,18 +261,23 @@ impl Addition<'_> {
             if let Some(rest) = key.strip_prefix("remote.") {
                 if let Some((name, field)) = rest.rsplit_once('.') {
                     if overlaps(name, self.remote) {
-                        let allowed = match phase {
-                            Phase::Original => false,
-                            Phase::Simulated => scope == b"command",
-                            Phase::Saved => scope == b"local",
+                        let (required_scope, address, mapping) = match phase {
+                            Phase::Original => return Err(CONFLICT.into()),
+                            Phase::Simulated => ("command", self.address, rule.as_str()),
+                            Phase::Saved => ("local", self.address, rule.as_str()),
+                            Phase::Edit { address, fetch } => ("local", address, fetch),
                         };
-                        if !allowed || name != self.remote {
+                        if scope != required_scope.as_bytes() || name != self.remote {
                             return Err(CONFLICT.into());
                         }
                         match field {
-                            "url" if !url && value == self.address => url = true,
-                            "fetch" if !fetch && value == rule => fetch = true,
+                            "url" if !url && value == address => url = true,
+                            "fetch" if !fetch && value == mapping => fetch = true,
                             _ => return Err(CONFLICT.into()),
+                        }
+                        if editing {
+                            // 只排除地址值。其来源、键名、顺序和映射仍参与安装后的比较。
+                            (scope, origin, key, mapping).hash(&mut version);
                         }
                         continue;
                     }
@@ -266,7 +288,7 @@ impl Addition<'_> {
                     {
                         return Err(CONFLICT.into());
                     }
-                } else if rest == "pushdefault" && overlaps(value, self.remote) {
+                } else if !editing && rest == "pushdefault" && overlaps(value, self.remote) {
                     return Err(CONFLICT.into());
                 }
             } else if let Some(group) = key.strip_prefix("remotes.") {
@@ -280,7 +302,11 @@ impl Addition<'_> {
             } else if let Some((branch, field)) =
                 key.strip_prefix("branch.").and_then(|s| s.rsplit_once('.'))
             {
-                if matches!(field, "remote" | "pushremote") && overlaps(value, self.remote) {
+                // 已有远端允许被分支引用。完整分支配置仍进入版本，不允许趁编辑改绑上游。
+                if !editing
+                    && matches!(field, "remote" | "pushremote")
+                    && overlaps(value, self.remote)
+                {
                     return Err(CONFLICT.into());
                 }
                 if field == "remote" {
@@ -300,7 +326,8 @@ impl Addition<'_> {
                 return Err(CONFLICT.into());
             } else if key.starts_with("url.")
                 && (key.ends_with(".insteadof") || key.ends_with(".pushinsteadof"))
-                && (self.address.starts_with(value)
+                && (matches!(phase, Phase::Edit { address, .. } if address.starts_with(value))
+                    || self.address.starts_with(value)
                     || source.address.starts_with(value)
                     || local.as_ref().is_some_and(|path| path.starts_with(value)))
             {
@@ -313,6 +340,14 @@ impl Addition<'_> {
                     || key.starts_with("includeif.worktree/i:"))
             {
                 return Err(CONFIG.into());
+            }
+            if editing
+                && key
+                    .strip_prefix("includeif.")
+                    .and_then(|s| s.split_once(':'))
+                    .is_some_and(|(kind, _)| kind.eq_ignore_ascii_case("hasconfig"))
+            {
+                return Err(REWRITE.into());
             }
             conditional |= key.starts_with("includeif.hasconfig:remote.*.url:");
             (scope, origin, item).hash(&mut version);
@@ -368,7 +403,7 @@ impl Addition<'_> {
         &self,
         location: &Location,
         source: &clone_source::Source,
-        phase: Phase,
+        phase: Phase<'_>,
         version: &mut impl Hasher,
     ) -> Result<(), String> {
         let mut admins = children(&location.common.join("worktrees"))?;
@@ -392,11 +427,19 @@ impl Addition<'_> {
 
     /// 同时处理已打包的引用、符号别名及旧式远端文件。悬空的远端 HEAD 不会出现在
     /// for-each-ref 中，因此还要检查磁盘上的首层目录项，不跟随链接或读取旧地址。
-    fn check_refs(&self, location: &Location, version: &mut impl Hasher) -> Result<(), String> {
+    fn check_refs(
+        &self,
+        location: &Location,
+        phase: Phase<'_>,
+        version: &mut impl Hasher,
+    ) -> Result<(), String> {
+        let editing = matches!(phase, Phase::Edit { .. });
         for directory in ["refs/remotes", "remotes", "branches"] {
             for path in children(&location.common.join(directory))? {
                 let name = path.file_name().and_then(|s| s.to_str()).ok_or(CONFIG)?;
-                if name.eq_ignore_ascii_case(self.remote)
+                // 编辑时保留已有跟踪目录和别名，仍拒绝旧式远端文件和同名锁。
+                if ((directory != "refs/remotes" || !editing)
+                    && name.eq_ignore_ascii_case(self.remote))
                     || name
                         .strip_suffix(".lock")
                         .is_some_and(|n| n.eq_ignore_ascii_case(self.remote))
@@ -415,6 +458,11 @@ impl Addition<'_> {
         )
         .map_err(|_| CONFIG)?
         .ok_or(CONFIG)?;
+        // 编辑不会占用新的引用前缀，但仍绑定全部引用、符号别名和实际解析的上游。
+        refs.hash(version);
+        if editing {
+            return Ok(());
+        }
         let namespace = format!("refs/remotes/{}/", self.remote.to_ascii_lowercase());
         for row in std::str::from_utf8(&refs).map_err(|_| CONFIG)?.lines() {
             let mut fields = row.split('\0');
@@ -428,7 +476,6 @@ impl Addition<'_> {
                 return Err(CONFLICT.into());
             }
         }
-        refs.hash(version);
         Ok(())
     }
 
@@ -492,7 +539,7 @@ impl Addition<'_> {
 
     /// 两次提交前检查和安装后检查共用相同的状态范围。地址按原始字节参与版本，
     /// 因此即使是同主机的另一条路径、或指向同一目录的不同写法，也必须再次预览。
-    fn context(&self, location: &Location, phase: Phase) -> Result<(u64, String), String> {
+    fn context(&self, location: &Location, phase: Phase<'_>) -> Result<(u64, String), String> {
         if self.address.len() > super::PREVIEW_LIMIT {
             return Err(ADDRESS.into());
         }
@@ -516,7 +563,7 @@ impl Addition<'_> {
             self.check_local(location, local, &mut version)?;
         }
         self.check_settings(location, &source, phase, &mut version)?;
-        self.check_refs(location, &mut version)?;
+        self.check_refs(location, phase, &mut version)?;
         let tree = checked_snapshot(self.project, self.expected).map_err(|_| CHANGED)?;
         if Path::new(&tree.root) != location.root {
             return Err(CHANGED.into());
@@ -613,6 +660,11 @@ impl Addition<'_> {
         {
             return Some(WARNING.into());
         }
+        (!self.matches_urls(location, self.address)).then(|| WARNING.into())
+    }
+
+    /// 使用 Git 自身对两个方向分别展开全部地址，多行、重写、诊断或读取失败都不能通过。
+    fn matches_urls(&self, location: &Location, address: &str) -> bool {
         for args in [
             &["remote", "get-url", "--all", "--", self.remote][..],
             &["remote", "get-url", "--push", "--all", "--", self.remote][..],
@@ -621,12 +673,12 @@ impl Addition<'_> {
                 .ok()
                 .flatten()
                 .as_deref()
-                != Some(self.address)
+                != Some(address)
             {
-                return Some(WARNING.into());
+                return false;
             }
         }
-        None
+        true
     }
 }
 
@@ -637,7 +689,7 @@ pub fn preview(
     remote: &str,
     address: &str,
 ) -> Result<Preview, String> {
-    let input = Addition {
+    let input = RemoteInput {
         project,
         expected,
         remote,
@@ -656,7 +708,7 @@ pub fn apply(
     address: &str,
     token: &str,
 ) -> Result<Option<String>, String> {
-    let input = Addition {
+    let input = RemoteInput {
         project,
         expected,
         remote,
