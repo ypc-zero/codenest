@@ -3,7 +3,7 @@
 
 use super::{confirmed, guard, read, Location, StashList, INVALID, LOG, STALE};
 use crate::git::{
-    merge_backup, transport, write::checked_snapshot, write::execute, METADATA_LIMIT,
+    branches, merge_backup, transport, write::checked_snapshot, write::execute, METADATA_LIMIT,
 };
 use std::{
     fs,
@@ -179,10 +179,17 @@ pub(super) fn one(
         .transpose()?;
     guard::snapshot(project, location, expected)?;
     locked(location, tip, last, || {
-        checked_snapshot(project, expected)?;
-        if Location::discover(project)? != *location {
+        let current = checked_snapshot(project, expected)?;
+        if Location::discover(project)? != *location
+            || current.merge_state.is_some()
+            || branches::blocked_reason(&location.git_dir, &current)?.is_some()
+            || !guard::absent(&location.common.join("logs/refs/stash.lock"))
+            || !guard::absent(&location.git_dir.join("MERGE_AUTOSTASH"))
+        {
             return Err(STALE.into());
         }
+        location.verify_checkout(&location.root, &location.git_dir)?;
+        super::deletable(location)?;
         confirmed(location, token, index, oid)?;
         if let Some(draft) = draft {
             draft.install(&location.common)?;

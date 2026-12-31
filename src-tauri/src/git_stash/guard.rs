@@ -2,8 +2,9 @@
 
 use super::{Location, INVALID, STALE};
 use crate::git::{
-    advance_content, advance_guard, bounded, branches, git_command, merge_backup, tracking,
-    validate_oid, write::checked_snapshot, GitRepository, Worktree, ERROR_LIMIT, STATUS_LIMIT,
+    advance_content, advance_guard, bounded, branches, git_command, merge_backup, run, tracking,
+    transport::Sandbox, validate_oid, write::checked_snapshot, GitRepository, Worktree,
+    ERROR_LIMIT, STATUS_LIMIT,
 };
 use std::{fs, io, path::Path, process::Command};
 
@@ -56,6 +57,7 @@ pub(super) fn snapshot(
                 "index.lock",
                 "MERGE_HEAD.lock",
                 "MERGE_AUTOSTASH",
+                // 即使无冲突，原生 apply 也可能保留 AUTO_MERGE 树。仅锁表示该引用正在写入。
                 "AUTO_MERGE.lock",
                 "reftable/tables.list.lock",
             ][..],
@@ -118,6 +120,11 @@ pub(super) fn command(root: &Path) -> Result<Command, String> {
 
 /// ls-files -v 能识别 assume-unchanged 和 skip-worktree。快照可能看不到这些标记下的真实改动。
 fn index(root: &Path) -> Result<(), String> {
+    if tracking::line(root, &["config", "--bool", "--get", "core.sparseCheckout"])?.as_deref()
+        == Some("true")
+    {
+        return Err(UNSAFE.into());
+    }
     let mut cmd = git_command(root);
     cmd.args(["ls-files", "--cached", "--stage", "-v", "-z", "--"]);
     let entries = bounded(cmd, STATUS_LIMIT, "搁置应用前的索引")?;
@@ -158,6 +165,70 @@ fn untracked(root: &Path, parent: &str) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
+/// 切换分支或产生新提交后，目录改名可能把搁置内容移到原记录未出现过的路径。
+/// 以第一父提交为固定合并基点，复用系统 Git 在隔离对象库预测实际树，不向原仓写入合并对象。
+/// 目录与文件冲突可能按两侧的名称生成临时路径，apply 与 merge-tree 使用不同标签，无法确认时拒绝。
+fn projected(
+    root: &Path,
+    sandbox: &Sandbox,
+    base: &str,
+    head: &str,
+    target: &str,
+) -> Result<String, String> {
+    let mut cmd = command(root)?;
+    cmd.env("GIT_OBJECT_DIRECTORY", sandbox.directory().join("objects"))
+        .env("GIT_INDEX_FILE", sandbox.directory().join("index"))
+        .args([
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            "--name-only",
+            "-z",
+            &format!("--merge-base={base}"),
+            head,
+            target,
+        ]);
+    let output = run(cmd, STATUS_LIMIT)?;
+    if !matches!(output.status.code(), Some(0 | 1))
+        || output.stdout.len() > STATUS_LIMIT
+        || !output.stderr.is_empty()
+        || !output.stdout.ends_with(&[0])
+    {
+        return Err("无法在本地预测搁置合并结果，请在终端核对。".into());
+    }
+    let text = std::str::from_utf8(&output.stdout).map_err(|_| INVALID)?;
+    let mut fields = text.split_terminator('\0');
+    let tree = fields.next().ok_or(INVALID)?;
+    validate_oid(tree)?;
+    if !output.status.success() {
+        // 二进制或修改/删除冲突可能保留当前版本，因而不出现在最终净差异中。另核对原路径来源。
+        let known = advance_content::recovery_paths(root, head, target)?;
+        let known: std::collections::BTreeSet<_> = known.iter().map(|(s, _)| s.as_str()).collect();
+        for path in fields {
+            if !known.contains(path) {
+                return Err("搁置合并会生成无法确认的冲突路径，请在终端核对。".into());
+            }
+        }
+    }
+    Ok(tree.into())
+}
+
+/// 除同名路径外还要防止落入被忽略的嵌套仓库。已跟踪的子模块由索引模式提前拦截。
+fn protect_parents(root: &Path, paths: &[&str]) -> Result<(), String> {
+    for path in paths {
+        for parent in Path::new(path)
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if !absent(&root.join(parent).join(".git")) {
+                return Err(format!("搁置会进入其他 Git 仓库，请先核对：{path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 核对搁置树和可选索引树的覆盖范围。除 Git 状态以外，按真实路径重新计算本机旧文件的内容标识，
 /// 即使文件时间戳没有变化也不能静默覆盖。每个父提交必须由固定的完整对象解析取得。
 pub(super) fn files(
@@ -171,6 +242,12 @@ pub(super) fn files(
     let head = repo.head_oid.as_deref().ok_or(STALE)?;
     if !repo.changes.is_empty() {
         return Err("应用搁置需要干净的工作树，请先处理暂存、未暂存和未跟踪文件。".into());
+    }
+    // 真实 apply 会更新索引并可能写入 AUTO_MERGE。允许上次顺利应用留下的树，拒绝路径别名。
+    merge_backup::original(&location.git_dir, "AUTO_MERGE", 128).map_err(|_| UNSAFE)?;
+    if !absent(&location.git_dir.join("index")) {
+        merge_backup::open_checked(&location.git_dir.join("index"), false, false)
+            .map_err(|_| UNSAFE)?;
     }
     index(root)?;
     let mut cmd = git_command(root);
@@ -198,14 +275,30 @@ pub(super) fn files(
     } else {
         Vec::new()
     };
+    let sandbox = (parents[1] != head)
+        .then(|| Sandbox::simulation(root))
+        .transpose()?;
+    let objects = || {
+        let mut cmd = git_command(root);
+        if let Some(temp) = &sandbox {
+            cmd.env("GIT_OBJECT_DIRECTORY", temp.directory().join("objects"));
+        }
+        cmd
+    };
     for target in std::iter::once(oid).chain(restore_index.then_some(parents[2])) {
-        branches::protect_project_in(project, root, head, target, || {
-            let mut cmd = git_command(root);
+        let tree = match &sandbox {
+            Some(temp) => projected(root, temp, parents[1], head, target)?,
+            None => target.to_owned(),
+        };
+        branches::protect_project_in(project, root, head, &tree, || {
+            let mut cmd = objects();
             cmd.arg("--no-replace-objects");
             cmd
         })?;
-        let paths = advance_content::merged_paths(root, head, target, || git_command(root))?;
-        merge_backup::validate_paths(paths.iter().chain(&extra).map(String::as_str).collect())
+        let paths = advance_content::merged_paths(root, head, &tree, objects)?;
+        let all: Vec<_> = paths.iter().chain(&extra).map(String::as_str).collect();
+        protect_parents(root, &all)?;
+        merge_backup::validate_paths(all)
             .map_err(|_| "搁置路径存在冲突、特殊名称或超出保护范围。")?;
     }
     Ok(())
