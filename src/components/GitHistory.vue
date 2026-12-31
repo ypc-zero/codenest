@@ -9,9 +9,9 @@ import { appearance } from '@/composables/useAppearance'
 import { commitGraphWidth } from '@/lib/commitGraph'
 
 /** 历史查询按已保存的项目标识定位本地仓库。 */
-const props = defineProps<{ projectId: string; initialResource?: string }>()
+const props = defineProps<{ projectId: string; initialResource?: string; allowTag?: boolean }>()
 /** 将历史下拉框和外部引用刷新后的真实范围同步给同一标签的资源树。 */
-const emit = defineEmits<{ scope: [name: string] }>()
+const emit = defineEmits<{ scope: [name: string]; tag: [commit: string] }>()
 const {
   snapshot, scope, remotes, labels, rows, lanes, hasMore, loading, listError,
   selected, parent, detail, detailLoading, detailError, file, diff, diffLoading, diffError,
@@ -98,6 +98,7 @@ defineExpose({ reload, synchronize, browse, busy: loading })
           <select :value="scope" :disabled="!snapshot" aria-label="历史范围" @change="applyFilter(($event.target as HTMLSelectElement).value, remotes)">
             <option value="current">当前检出（HEAD）</option>
             <option value="all">全部分支</option>
+            <option v-if="scope.startsWith('refs/tags/')" :value="scope">标签 · {{ scope.slice(10) }}</option>
             <optgroup v-if="localBranches.length" label="本地分支"><option v-for="item in localBranches" :key="item.name" :value="item.name">{{ item.label }}</option></optgroup>
             <optgroup v-if="remotes && remoteBranches.length" label="远端跟踪分支"><option v-for="item in remoteBranches" :key="item.name" :value="item.name">{{ item.label }}</option></optgroup>
           </select>
@@ -136,6 +137,7 @@ defineExpose({ reload, synchronize, browse, busy: loading })
         <div v-if="!selected" class="waiting"><GitCommitHorizontal :size="24" aria-hidden="true" /><p>选择一条提交，查看说明和文件改动。</p></div>
         <template v-else>
           <div class="commit-summary">
+            <button v-if="allowTag" type="button" class="btn xs history-create-tag" @click="emit('tag', selected.oid)">创建标签…</button>
             <h3>{{ selected.subject || '（无提交说明）' }}</h3>
             <p class="detail-meta">{{ selected.author }} · <time :datetime="selected.date" :title="selected.date">{{ displayDate(selected.date) }}</time> · <code :title="selected.oid">{{ selected.oid.slice(0, 8) }}</code></p>
             <div v-if="labels.get(selected.oid)?.length" class="summary-labels">
@@ -184,6 +186,7 @@ defineExpose({ reload, synchronize, browse, busy: loading })
 </template>
 
 <style scoped>
+.history-create-tag { float: right; margin-left: 8px; }
 .hist-filt { flex-wrap: wrap; justify-content: flex-start; }
 .hist-filt .tag { margin-left: auto; }
 .hist-filt label, .parent-field { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; }

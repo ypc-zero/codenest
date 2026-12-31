@@ -52,6 +52,18 @@ describe('Git 历史页的引用、图和详情', () => {
     vi.mocked(loadCommitDetail).mockImplementation(async (_id, oid, parent) => detail(oid === merge.oid ? merge : side, parent))
   })
 
+  it('标签定位到目标提交，标签消失后不能替换成其他引用', async () => {
+    const view = useGitHistory()
+    const old = commit('old', 'base')
+    vi.mocked(loadHistoryPage).mockResolvedValueOnce({ commits: [old, base], hasMore: false })
+    await view.open('A', 'refs/tags/v1')
+    expect(loadHistoryPage).toHaveBeenCalledWith('A', ['old'], 0, 60)
+    expect(view.selected.value?.oid).toBe('old')
+    await view.open('A', 'refs/tags/missing')
+    expect(view.selected.value).toBeNull()
+    expect(view.listError.value).toContain('标签已不存在')
+  })
+
   it('侧栏首次进入直接读取远端完整引用，慢响应不能覆盖随后选中的本地分支', async () => {
     const view = useGitHistory()
     const slow = deferred<HistoryRefs>()

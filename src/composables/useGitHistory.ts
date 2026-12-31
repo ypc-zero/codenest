@@ -99,7 +99,7 @@ export function useGitHistory() {
   /** 被删除的分支或被隐藏的远端筛选回到 HEAD，避免保留空的筛选值。 */
   function currentTips(refs: HistoryRefs) {
     if (scope.value !== 'current' && scope.value !== 'all' && !refs.refs.some(item =>
-      item.name === scope.value && (item.kind === 'local' || (remotes.value && item.kind === 'remote')),
+      item.name === scope.value && (item.kind === 'local' || item.kind === 'tag' || (remotes.value && item.kind === 'remote')),
     )) scope.value = 'current'
     return revisionTips(refs, scope.value, remotes.value)
   }
@@ -113,7 +113,14 @@ export function useGitHistory() {
       return
     }
     await readPage(version)
-    if (version !== listVersion || !previous || selected.value) return
+    if (version !== listVersion || selected.value) return
+    // 标签单击表示定位目标提交，不能误选之前浏览过的同一条历史中的父提交。
+    if (scope.value.startsWith('refs/tags/')) {
+      const target = rows.value.find(row => row.commit.oid === tips[0])
+      if (target) void selectCommit(target.commit)
+      return
+    }
+    if (!previous) return
     const match = rows.value.find(row => row.commit.oid === previous.oid)
     if (match) void selectCommit(match.commit, previousParent)
   }
@@ -142,9 +149,9 @@ export function useGitHistory() {
       if (version !== listVersion) return
       snapshot.value = refs
       // 已被外部删除的目标不能静默替换成另一条同名分支，也不显示上一次的提交。
-      if (resource && !refs.refs.some(item => item.name === resource && item.kind !== 'tag')) {
+      if (resource && !refs.refs.some(item => item.name === resource)) {
         scope.value = 'current'
-        listError.value = '浏览的分支已不存在，请刷新仓库后重新选择。'
+        listError.value = resource.startsWith('refs/tags/') ? '标签已不存在，请重新选择。' : '浏览的分支已不存在，请刷新仓库后重新选择。'
         loading.value = false
         return
       }
