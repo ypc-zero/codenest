@@ -87,18 +87,16 @@ fn available(location: &Location, repo: &GitRepository) -> Result<(), String> {
 /// 避免移除后丢失只能通过该工作树 HEAD 或其日志定位的提交。
 fn retained(root: &Path, branch: Option<&str>, oid: &str) -> Result<(), String> {
     let full = branch.map(|name| format!("refs/heads/{name}"));
-    let mut cmd = git_command(root);
-    cmd.args([
-        "--no-replace-objects",
+    let mut args = vec![
         "for-each-ref",
         "--format=%(refname)%00%(objectname)%00%(symref)",
-    ]);
+    ];
     if let Some(name) = &full {
-        cmd.arg(name);
+        args.push(name);
     } else {
-        cmd.args(["--contains", oid, "refs/heads/"]);
+        args.extend(["--contains", oid, "refs/heads/"]);
     }
-    let bytes = super::bounded(cmd, super::METADATA_LIMIT, "本地分支清单")?;
+    let bytes = tracking::query(root, &args)?.ok_or(STALE)?;
     for row in std::str::from_utf8(&bytes).map_err(|_| STALE)?.lines() {
         let mut fields = row.split('\0');
         let name = fields.next().ok_or(STALE)?;
@@ -154,18 +152,20 @@ fn removal_command(current: &Location, target: &Location) -> Result<Command, Str
     Ok(command)
 }
 
-/// 在同一仓库互斥范围内从头定位。文件核对可能耗时，前后分别固定登记、目录及原始索引，
-/// 不允许在校验旧文件时换入新的分支、管理目录或同名检出。
+/// 预览与持仓库锁的确认都从头定位。文件核对可能耗时，前后分别固定登记、目录及原始索引，
+/// 不允许在校验旧文件时换入新的分支、管理目录或同名检出。确认阶段另做末次磁盘检查。
 fn inspect(
     project: &Path,
     current: &Location,
     expected: &str,
     path: &str,
+    confirmation: Option<&str>,
 ) -> Result<(Preview, Location, Command), String> {
     let target = ownership::target(project, current, path)?;
     let before = ownership::version(current, &target)?;
     let command = removal_command(current, &target)?;
-    files::check(&target)?;
+    let index = files::index(&target)?;
+    files::check(&target, &index)?;
     let snapshot = super::repository(&target.root)?;
     available(&target, &snapshot)?;
     if !snapshot.changes.is_empty() {
@@ -189,9 +189,20 @@ fn inspect(
     if ownership::version(current, &target)? != before {
         return Err(STALE.into());
     }
-    let data =
-        serde_json::to_vec(&(project, expected, path, &branch, &oid, before)).map_err(|_| STALE)?;
+    let data = serde_json::to_vec(&(project, expected, path, &branch, &oid, &before))
+        .map_err(|_| STALE)?;
     let token = format!("{:x}", Sha256::digest(data));
+    if let Some(confirmed) = confirmation {
+        if confirmed != token {
+            return Err(STALE.into());
+        }
+        // Git 自己的最终 status 不报告被忽略的条目。引用查询和文件哈希结束后
+        // 再查一次磁盘与锁，尽量缩短外部程序新增文件到 Git 原生移除之间的窗口。
+        files::check(&target, &index)?;
+        if ownership::version(current, &target)? != before {
+            return Err(STALE.into());
+        }
+    }
     Ok((
         Preview {
             path: path.to_owned(),
@@ -207,7 +218,7 @@ fn inspect(
 /// 只读预览，输入为受信任项目路径、工作台写入令牌和选中工作树的绝对路径。
 pub fn preview(project: &Path, expected: &str, path: &str) -> Result<Preview, String> {
     let current = ownership::current(project)?;
-    inspect(project, &current, expected, path).map(|(view, _, _)| view)
+    inspect(project, &current, expected, path, None).map(|(view, _, _)| view)
 }
 
 /// 持有仓库级写锁直至结果复核结束。Git 是唯一删除者，非零退出或无法核对后置条件
@@ -221,10 +232,7 @@ pub fn apply(
     let current = ownership::current(project)?;
     let _guard = WriteGuard::repository(&current.common)?;
     let _common = clone_stage::Parent::open(&current.common).map_err(|_| UNSAFE)?;
-    let (view, target, command) = inspect(project, &current, expected, path)?;
-    if token != view.token {
-        return Err(STALE.into());
-    }
+    let (view, target, command) = inspect(project, &current, expected, path, Some(token))?;
     let warning = write::execute(command, None).map_err(|error| format!("{PARTIAL}\n{error}"))?;
     if !absent(&target.root)
         || !absent(&target.git_dir)

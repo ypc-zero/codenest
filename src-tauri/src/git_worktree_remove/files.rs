@@ -10,6 +10,7 @@ use std::{collections::BTreeSet, fs, path::Path};
 /// 管理目录也会被 Git 递归删除。只接受常规检出元数据和空的本地引用目录，
 /// 不放过未完成的操作、遗留锁、子模块目录、备份文件和链接。
 fn administration(dir: &Path) -> Result<(), String> {
+    /// 管理目录不允许存在会随移除而丢失的额外文件或状态。
     const BUSY: &str = "目标管理目录含锁、操作记录、子模块或未知内容，请先核对。";
     for item in fs::read_dir(dir).map_err(|_| BUSY)? {
         let entry = item.map_err(|_| BUSY)?;
@@ -38,6 +39,7 @@ fn administration(dir: &Path) -> Result<(), String> {
 /// 仅接受索引第零阶段的普通文件。ls-files -v 中小写表示假定不变，S 表示跳过工作树，
 /// 两者都可能掩盖本地改动。使用 NUL 区分记录，不把文件名中的空白当作分隔符。
 fn tracked(index: &[u8]) -> Result<BTreeSet<&str>, String> {
+    /// 模式、阶段、文件名编码和隐藏位必须全部能确认。
     const HIDDEN: &str = "目标含冲突、隐藏索引标记、链接或子模块，不能安全移除。";
     let mut names = BTreeSet::new();
     for row in std::str::from_utf8(index)
@@ -59,10 +61,9 @@ fn tracked(index: &[u8]) -> Result<BTreeSet<&str>, String> {
     Ok(names)
 }
 
-/// 不沿未登记目录向下探测。每个普通目录在索引中必须至少有一个后代，
-/// 每个普通文件必须恰好匹配一条记录；只有根下已经核对过的 .git 是管理入口。
-pub(super) fn check(target: &Location) -> Result<(), String> {
-    administration(&target.git_dir)?;
+/// 读取一次 NUL 分隔的完整清单。后续复查核对相同的原始索引身份与摘要，
+/// 最终磁盘遍历复用这份清单，不再启动一次 Git 索引查询。
+pub(super) fn index(target: &Location) -> Result<Vec<u8>, String> {
     if tracking::line(
         &target.root,
         &["config", "--bool", "--get", "core.sparseCheckout"],
@@ -74,8 +75,14 @@ pub(super) fn check(target: &Location) -> Result<(), String> {
     }
     let mut cmd = git_command(&target.root);
     cmd.args(["ls-files", "--cached", "--stage", "-v", "-z", "--"]);
-    let bytes = bounded(cmd, STATUS_LIMIT, "目标工作树索引")?;
-    let mut names = tracked(&bytes)?;
+    bounded(cmd, STATUS_LIMIT, "目标工作树索引")
+}
+
+/// 不沿未登记目录向下探测。每个普通目录在索引中必须至少有一个后代，
+/// 每个普通文件必须恰好匹配一条记录；只有根下已经核对过的 .git 是管理入口。
+pub(super) fn check(target: &Location, index: &[u8]) -> Result<(), String> {
+    administration(&target.git_dir)?;
+    let mut names = tracked(index)?;
     let mut pending = vec![String::new()];
     while let Some(prefix) = pending.pop() {
         let dir = target.root.join(prefix.trim_end_matches('/'));
@@ -120,6 +127,10 @@ pub(super) fn check(target: &Location) -> Result<(), String> {
 /// 的索引时间戳缓存。空树标识由本机按对象格式计算，不写对象库，也不借助远端。
 pub(super) fn content(root: &Path, oid: &str) -> Result<(), String> {
     let empty = tracking::line(root, &["hash-object", "-t", "tree", "--stdin"])?.ok_or(STALE)?;
+    // 反向检查提交中的每个 blob 确实在本机可用。否则即使磁盘文件可算出
+    // 一致的对象标识，它仍可能是本机唯一副本，不能移除。
+    advance_content::check(root, &empty, oid)
+        .map_err(|_| "目标提交的本地对象缺失或无法读取，请先检查仓库完整性。")?;
     advance_content::check(root, oid, &empty).map_err(|_| DIRTY)?;
     let mut command = git_command(root);
     command.args([
