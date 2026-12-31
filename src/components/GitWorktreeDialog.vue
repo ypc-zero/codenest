@@ -192,11 +192,12 @@ function back() {
         </div>
         <template v-if="newBranch">
           <label for="wt-branch">从当前提交新建分支</label>
-          <input id="wt-branch" ref="field" v-model="name" class="f-input mono" spellcheck="false" placeholder="例如 feature/review" @input="error = ''" />
+          <input id="wt-branch" ref="field" v-model="name" class="f-input mono" spellcheck="false" placeholder="例如 feature/review"
+            :readonly="loading" @input="error = ''" />
         </template>
         <template v-else>
           <label for="wt-existing">未被占用的本地分支</label>
-          <select id="wt-existing" v-model="existing" class="f-input" @change="error = ''">
+          <select id="wt-existing" v-model="existing" class="f-input" :disabled="loading" @change="error = ''">
             <option value="" disabled>{{ choices.length ? '选择分支' : '暂无可用分支' }}</option>
             <option v-for="row in choices" :key="row.name" :value="row.name">{{ row.name }} · {{ row.oid.slice(0, 10) }}</option>
           </select>
@@ -204,7 +205,8 @@ function back() {
         <p v-if="branch && problem" role="alert">{{ problem }}</p>
         <label for="wt-path">新目录的完整路径</label>
         <div class="path-field">
-          <input id="wt-path" v-model="path" class="f-input mono" spellcheck="false" placeholder="例如 D:\Code\review" @input="error = ''" />
+          <input id="wt-path" v-model="path" class="f-input mono" spellcheck="false" placeholder="例如 D:\Code\review"
+            :readonly="loading" @input="error = ''" />
           <button type="button" class="btn" :disabled="loading" @click="chooseParent"><FolderOpen class="ic ic-sm" />选父目录</button>
         </div>
         <p>请选择仓库之外的已有父目录，最后一级目录须尚未创建。</p>

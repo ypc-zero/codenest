@@ -245,7 +245,7 @@ onBeforeUnmount(clearPending)
             <p v-if="treeError" role="alert">{{ treeError }} <button class="btn xs" @click="retryTrees++">重试</button></p>
             <p v-else-if="!treeRows">正在读取…</p>
             <p v-else-if="!treeRows.length">{{ keyword ? '没有匹配的工作树' : '没有可显示的工作树' }}</p>
-            <div v-for="item in treeRows" :key="item.path" class="entry extra">
+            <div v-for="(item, index) in treeRows" :key="item.token + ':' + index" class="entry extra">
               <button type="button" data-row :disabled="busy" :aria-label="'查看工作树 ' + item.path"
                 :title="[item.path, item.branch, item.reason].filter(Boolean).join('\n')" @click="emit('worktree', { kind: 'view', entry: item })">
                 <bdi class="tree-name">{{ treeLabel(item) }}<small>{{ item.path }}</small></bdi>

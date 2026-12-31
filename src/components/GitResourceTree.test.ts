@@ -68,6 +68,28 @@ async function setup() {
 }
 
 describe('Git 资源树', () => {
+  it('只在展开或搜索时加载工作树，切仓后的迟到结果不能覆盖新列表', async () => {
+    const { tree, props } = await setup()
+    expect(invoke).not.toHaveBeenCalledWith('git_worktrees', expect.anything())
+    let finish!: (rows: unknown[]) => void
+    const pending = new Promise<unknown[]>(resolve => { finish = resolve })
+    const entry = { path: 'D:/新目录', branch: 'feature/new', oid: target.oid, token: 'v',
+      current: false, main: false, bare: false, locked: true, reason: '外接盘', available: true, prunable: false }
+    vi.mocked(invoke).mockImplementation(async command => command === 'git_worktrees'
+      ? props.projectId === 'P' ? pending : [entry] : command === 'git_local_branches' ? locals : [])
+    tree.toggle('worktrees', false)
+    await nextTick()
+    props.projectId = '其他项目'
+    await settle()
+    finish([])
+    for (const keyword of ['外接盘', 'feature', '新目录']) {
+      tree.search.value = keyword
+      await settle()
+      expect(tree.treeRows.value).toEqual([entry])
+    }
+    expect(vi.mocked(invoke).mock.calls.filter(([name]) => name === 'git_worktrees')).toHaveLength(2)
+  })
+
   it('按需加载标签，搜索不重复读取，外部刷新后丢弃迟到的标签', async () => {
     const { tree, props } = await setup()
     props.remotes = ['backup', 'origin']
