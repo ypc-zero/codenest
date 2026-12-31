@@ -282,6 +282,22 @@ fn related_renames(
     head: &str,
     other: &str,
 ) -> Result<Vec<ConflictRename>, String> {
+    let mut pairs = merge_renames(root, head, other)?;
+    let sources: Vec<_> = pairs
+        .iter()
+        .filter(|r| r.to == path)
+        .map(|r| r.from.clone())
+        .collect();
+    pairs.retain(|r| r.from == path || sources.contains(&r.from));
+    Ok(pairs)
+}
+
+/// 列表一次读取双方改名，避免逐个冲突重复遍历同一段历史。
+pub(super) fn merge_renames(
+    root: &Path,
+    head: &str,
+    other: &str,
+) -> Result<Vec<ConflictRename>, String> {
     history::incoming::validate_commits(root, &[head, other])?;
     let base = tracking::unique_merge_base(root, head, other).ok_or(NO_HISTORY)?;
     let mut pairs = Vec::new();
@@ -303,12 +319,6 @@ fn related_renames(
             },
         )?;
     }
-    let sources: Vec<_> = pairs
-        .iter()
-        .filter(|r| r.to == path)
-        .map(|r| r.from.clone())
-        .collect();
-    pairs.retain(|r| r.from == path || sources.contains(&r.from));
     Ok(pairs)
 }
 

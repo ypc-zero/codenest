@@ -89,6 +89,7 @@ impl Image {
         let root = Path::new(&plan.snapshot.root);
         let dir = git_directory(root, "--absolute-git-dir")?;
         check_admin(&dir)?;
+        crate::git::config::Location::discover(root)?.verify_checkout(root, &dir)?;
         apply::policy(root, &plan.snapshot.branch)?;
         let root_pin = Parent::open(root)?;
         let admin = Parent::open(&dir)?;

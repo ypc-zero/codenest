@@ -527,6 +527,7 @@ impl Scene {
     fn read(project: &Path, expected: &str, locked: bool) -> Result<Self, String> {
         let (work, dir) = Worktree::discover_with_dir(project)?;
         let root = &work.root;
+        super::config::Location::discover(root)?.verify_checkout(root, &dir)?;
         let repo = write::checked_snapshot(project, expected)?;
         if repo.head_state != "branch"
             || !matches!(
@@ -573,6 +574,7 @@ impl Scene {
             }
         }
         backup::validate_paths(paths.iter().copied().collect())?;
+        let renames = super::conflict::merge_renames(root, &head, &target).ok();
         let mut rows = Vec::new();
         for path in paths {
             if path.chars().any(hidden)
@@ -602,12 +604,15 @@ impl Scene {
             )?;
             // 改名冲突可能把其他路径的 blob 分配给某个阶段，不能把阶段缺失直接解释为删除。
             if actual.contains_key(path)
-                && (entries[2].as_ref() != initial.get(path)
+                && (renames
+                    .as_ref()
+                    .is_none_or(|pairs| pairs.iter().any(|r| r.from == path || r.to == path))
+                    || entries[2].as_ref() != initial.get(path)
                     || entries[3].as_ref() != incoming.get(path))
             {
                 file.state = "manual";
                 file.selectable = false;
-                file.note = Some("阶段与两端原路径不一致，请在外部核对改名并暂存。".into());
+                file.note = Some("无法排除改名或路径变化，请在外部核对后暂存。".into());
             }
             rows.push(Row {
                 file,
@@ -637,10 +642,28 @@ impl Scene {
             backup::open_checked(root, true, false)?.1,
             backup::open_checked(&dir, true, false)?.1,
         ));
+        // MERGE_HEAD 只记录提交。仅展示唯一匹配的引用作为提示，保留固定提交号。
+        let short = &target[..12];
+        let theirs = tracking::line(
+            root,
+            &[
+                "for-each-ref",
+                "--count=2",
+                "--format=%(refname:short)",
+                "--points-at",
+                &target,
+                "refs/heads",
+                "refs/remotes",
+            ],
+        )
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty() && !s.chars().any(hidden) && !s.contains(['\r', '\n']))
+        .map_or_else(|| short.to_owned(), |name| format!("{name} ({short})"));
         let view = Flow {
             token: format!("{stamp:016x}"),
             head,
-            theirs: target[..12].into(),
+            theirs,
             target,
             ours: repo.branch,
             files: vec![],

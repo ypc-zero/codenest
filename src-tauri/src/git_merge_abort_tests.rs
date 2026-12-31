@@ -129,7 +129,7 @@ fn stale_locks_and_backup_failure() {
     assert!(apply(&r.0, &token, &p.ticket).is_err());
     r.unchanged(&index, "late");
     r.write("a", "edit");
-    let p = review(&r.0, &token).unwrap();
+    assert!(apply(&r.0, &token, &p.ticket).is_err());
     for lock in [
         "index.lock",
         "HEAD.lock",
@@ -137,11 +137,13 @@ fn stale_locks_and_backup_failure() {
         "MERGE_AUTOSTASH",
     ] {
         let path = r.0.join(".git").join(lock);
+        let p = review(&r.0, &token).unwrap();
         fs::write(&path, "held").unwrap();
         assert!(apply(&r.0, &token, &p.ticket).is_err());
         r.unchanged(&index, "edit");
         fs::remove_file(path).unwrap();
     }
+    let p = review(&r.0, &token).unwrap();
     fs::write(&p.backup, "occupied").unwrap();
     assert!(apply(&r.0, &token, &p.ticket)
         .unwrap_err()

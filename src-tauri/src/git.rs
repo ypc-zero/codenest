@@ -51,8 +51,12 @@ pub mod ignore;
 pub mod init;
 #[path = "git_link_upstream.rs"]
 pub mod link_upstream;
+#[path = "git_merge_abort.rs"]
+pub mod merge_abort;
 #[path = "git_merge_backup.rs"]
 pub(super) mod merge_backup;
+#[path = "git_merge_flow.rs"]
+pub mod merge_flow;
 #[path = "git_merge_state.rs"]
 mod merge_state;
 #[path = "git_push.rs"]

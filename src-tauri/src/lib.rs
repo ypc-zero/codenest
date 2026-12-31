@@ -220,6 +220,73 @@ async fn git_merge_start(
     .await
 }
 
+/// 从真实合并索引读取每个文件的处理状态。
+#[tauri::command]
+async fn git_merge_flow(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::merge_flow::Flow, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_flow::flow(&dir, &expected)
+    })
+    .await
+}
+
+/// 在隔离索引中核对完整提交范围并登记一次性确认。
+#[tauri::command]
+async fn git_merge_review(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::merge_flow::Request,
+) -> Result<git::merge_flow::Review, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_flow::review(&dir, &request)
+    })
+    .await
+}
+
+/// 复核现场与所选路径后写入并校验合并提交。
+#[tauri::command]
+async fn git_merge_continue(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::merge_flow::Request,
+    ticket: String,
+) -> Result<String, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_flow::apply(&dir, &request, &ticket)
+    })
+    .await
+}
+
+/// 仅列出实际中止影响和恢复路径，不在预览阶段建立副本。
+#[tauri::command]
+async fn git_merge_abort_review(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+) -> Result<git::merge_abort::AbortReview, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_abort::review(&dir, &expected)
+    })
+    .await
+}
+
+/// 独立确认后保全期间编辑，执行 Git 中止并检查实际结果。
+#[tauri::command]
+async fn git_merge_abort_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    expected: String,
+    ticket: String,
+) -> Result<String, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::merge_abort::apply(&dir, &expected, &ticket)
+    })
+    .await
+}
+
 /// 从已登记项目定位专属管理目录，前端不能指定备份来源。
 #[tauri::command]
 async fn git_merge_recovery(
@@ -632,6 +699,7 @@ async fn git_open_file(
     root: String,
     path: String,
     reveal: bool,
+    tool_id: Option<String>,
 ) -> Result<(), String> {
     let (project, editor) = {
         let store = state.store.lock().map_err(|_| "数据锁异常")?;
@@ -644,17 +712,23 @@ async fn git_open_file(
         let editor = if reveal {
             None
         } else {
-            let id = project
-                .editor_id
-                .as_ref()
-                .or(store.data.settings.editor_id.as_ref())
-                .ok_or("请先设置默认编辑器")?;
-            let tool = store
-                .data
-                .tools
-                .iter()
-                .find(|tool| &tool.id == id && tool.enabled && tool.kind == "editor")
-                .ok_or("默认编辑器不可用，请检查打开方式")?;
+            // 指定工具只允许命中已登记且启用的编辑器。未指定时按项目、全局顺序回退。
+            let find = |id: &String| {
+                store
+                    .data
+                    .tools
+                    .iter()
+                    .find(|tool| &tool.id == id && tool.enabled && tool.kind == "editor")
+            };
+            let tool = match tool_id.as_ref() {
+                Some(id) => find(id),
+                None => project
+                    .editor_id
+                    .as_ref()
+                    .and_then(find)
+                    .or_else(|| store.data.settings.editor_id.as_ref().and_then(find)),
+            }
+            .ok_or("编辑器不可用，请检查打开方式")?;
             Some(tool.clone())
         };
         (project.clone(), editor)
@@ -1117,6 +1191,11 @@ pub fn run() {
             git_merge_preview,
             git_merge_apply,
             git_merge_start,
+            git_merge_flow,
+            git_merge_review,
+            git_merge_continue,
+            git_merge_abort_review,
+            git_merge_abort_apply,
             git_merge_recovery,
             git_merge_recovery_diff,
             git_merge_recovery_export,

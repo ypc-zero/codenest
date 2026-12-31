@@ -141,20 +141,9 @@ impl Session {
         let guard = WriteGuard::worktree(&dir)?;
         let parents = [Parent::open(&tree.root)?, Parent::open(&dir)?];
         let location = Location::discover(project)?;
-        if location.root != tree.root
-            || location.git_dir != dir
-            || (if dir == tree.root.join(".git") {
-                location.common != dir
-            } else {
-                location
-                    .linked_checkout(&dir)?
-                    .canonicalize()
-                    .map_err(|_| UNSAFE)?
-                    != tree.root.canonicalize().map_err(|_| UNSAFE)?
-            })
-        {
-            return Err(UNSAFE.into());
-        }
+        location
+            .verify_checkout(&tree.root, &dir)
+            .map_err(|_| UNSAFE)?;
         Ok(Self {
             tree,
             location,
@@ -525,13 +514,30 @@ impl Plan {
 
 /// 只读预览；取消时没有目录、索引或工作树改动。
 pub fn review(project: &Path, expected: &str) -> Result<AbortReview, String> {
-    Ok(Session::open(project)?
+    let review = Session::open(project)?
         .plan(expected, Uuid::new_v4())?
-        .review)
+        .review;
+    let mut pending = PENDING.lock().map_err(|_| STALE)?;
+    if pending.len() >= 32 {
+        pending.remove(0);
+    }
+    pending.push(review.ticket.clone());
+    Ok(review)
 }
+
+/// 本进程签发的中止确认，先消费再复核。过期、备份失败或重启后不可重放。
+static PENDING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 /// 只接受重新计算一致的凭证。备份写入后再重建一次现场，绝不根据前端传回的路径执行。
 pub fn apply(project: &Path, expected: &str, ticket: &str) -> Result<String, String> {
+    {
+        let mut pending = PENDING.lock().map_err(|_| STALE)?;
+        let pos = pending
+            .iter()
+            .position(|current| current == ticket)
+            .ok_or(STALE)?;
+        pending.remove(pos);
+    }
     let nonce = ticket
         .split_once('.')
         .and_then(|(s, _)| Uuid::parse_str(s).ok())

@@ -27,6 +27,24 @@ pub(super) struct Location {
 }
 
 impl Location {
+    /// 普通合并需要双向确认工作树与管理目录的归属，拒绝只指向其他仓库的 gitfile。
+    pub(super) fn verify_checkout(&self, root: &Path, dir: &Path) -> Result<(), String> {
+        if self.root != root
+            || self.git_dir != dir
+            || (if dir == root.join(".git") {
+                self.common != dir
+            } else {
+                self.linked_checkout(dir)?
+                    .canonicalize()
+                    .map_err(|_| CHANGED)?
+                    != root.canonicalize().map_err(|_| CHANGED)?
+            })
+        {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    }
+
     /// 一次查询定位子目录、关联工作树和分离的管理目录，不依赖已有提交或暂存区。
     pub(super) fn discover(project: &Path) -> Result<Self, String> {
         let mut locate = git_command(project);

@@ -11,7 +11,6 @@ import { storageKey } from '@/lib/storage'
 import { copyPath, defaultTool, launch, launching, notify, repairProject } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitConflictPreview from './GitConflictPreview.vue'
-import GitMergeFlow from './GitMergeFlow.vue'
 import GitHistory from './GitHistory.vue'
 import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
@@ -30,6 +29,10 @@ import { openGitFile, previewGit, type GitChange, type GitLayer, type GitMergeSt
 import type { Project } from '@/lib/types'
 import type { GitTabStatus } from '@/lib/gitTabs'
 
+/** 仅普通合并现场需要加载冲突列表及其复核逻辑。 */
+const GitMergeFlow = defineAsyncComponent(() => import('./GitMergeFlow.vue'))
+/** 只在本工作台主动发起成功时接续打开冲突列表。 */
+const enterMerge = ref(false)
 /** 仓库读取成功时不需要初始化表单和忽略模板，按目录检查结果加载。 */
 const GitInitialize = defineAsyncComponent(() => import('./GitInitialize.vue'))
 /** 首次打开 Git 工作台时加载比较与合并弹窗，避免首页提前解析。弹窗关闭动画期间保留实例以恢复焦点。 */
@@ -56,6 +59,7 @@ const {
   open, synchronize, initialize, saveIdentity, fetchRemote, fastForward, applyMerge, pushCurrent, publishBranch, linkUpstream,
   addRemote, switchBranch, select, toggleStaged, commit, dispose, finishMerge, aborting,
 } = useGitWorkbench(() => props.visible, status => emit('status', status))
+watch(() => [props.active, props.project.id, repository.value?.root], () => { enterMerge.value = false })
 /** 首次进入历史时才查询，两个视图各自保留滚动位置和已选文件。 */
 const currentView = ref<'changes' | 'history'>('changes')
 const historyVisited = ref(false)
@@ -73,7 +77,17 @@ const remoteState = useGitRemote({
 })
 /** 已有上游按跟踪关系比较，首次发布只使用单独选择的目标，二者都不沿用获取目标。 */
 const advanceState = useGitAdvance({
-  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, applyMerge, pushCurrent, publishBranch,
+  project: () => props.project, active: () => props.active, repository, updating, revision, synchronize, fastForward, pushCurrent, publishBranch,
+  /** 外部发起的合并仍由用户主动进入，避免遮住已经打开的文件差异。 */
+  async applyMerge(request) {
+    const project = props.project.id
+    const root = repository.value?.root
+    await applyMerge(request)
+    if (request.start && props.active && props.project.id === project && repository.value?.root === root && ordinaryMerge.value) {
+      currentView.value = 'changes'
+      enterMerge.value = true
+    }
+  },
   /** 预览与确认共用当前分支允许发布的远端清单。 */
   publishRemotes: remoteState.publishRemotes,
   /** 重读仓库后等待新跟踪状态，禁止在旧清单上重新预览。 */
@@ -422,7 +436,7 @@ onUnmounted(() => {
     <p v-if="peerWriting" class="write-result" role="status">其他标签正在更新此工作树，完成后自动刷新。</p>
     <p v-else-if="writing === 'branch' && !feedback" class="write-result" role="status">正在切换本地分支…</p>
     <p v-else-if="writing === 'advance' && !feedback" class="write-result" role="status">正在快进当前分支…</p>
-    <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">{{ aborting ? '正在保护文件并中止合并…' : '正在创建本地合并提交…' }}</p>
+    <p v-else-if="writing === 'merge' && !feedback" class="write-result" role="status">{{ aborting ? '正在保护文件并中止合并…' : '正在核对并更新合并现场…' }}</p>
     <p v-else-if="writing === 'conflict' && !feedback" class="write-result" role="status">正在更新冲突文件，请勿同时编辑…</p>
     <p v-else-if="writing === 'push' && !feedback" class="write-result" role="status">正在推送当前分支…</p>
     <p v-else-if="writing === 'publish' && !feedback" class="write-result" role="status">正在发布当前分支…</p>
@@ -450,12 +464,13 @@ onUnmounted(() => {
         :role="mergeState.phase === 'recovery' ? 'alert' : 'status'">
         <TriangleAlert class="ic ic-sm" aria-hidden="true" />
         <div>
-          <strong>{{ operationTitles[mergeState.phase] }} · {{ ordinaryMerge ? '暂存和提交已停用' : '改动只读' }}</strong>
+          <strong>{{ operationTitles[mergeState.phase] }} · {{ ordinaryMerge ? '普通暂存和提交已停用' : '改动只读' }}</strong>
           <p v-if="mergeState.phase === 'recovery'">请先保全当前编辑和未跟踪文件，不要直接重试合并或提交。
             备份位于当前工作树管理目录下的 <code>codenest-merge-recovery</code>。请用 <code>git status</code> 和提交历史核对现场，处理后刷新。</p>
           <p v-else-if="!ordinaryMerge">请先备份操作期间的改动，包括未跟踪文件。中止可能丢失这些改动，无法保证恢复原状。在终端用 <code>git status</code> 核对，处理后刷新。</p>
         </div>
         <GitMergeFlow v-if="ordinaryMerge && repository && visible && active && currentView === 'changes'"
+          :auto-open="enterMerge && !advanceState.opened.value" @entered="enterMerge = false"
           :key="JSON.stringify([project.id, repository.root])" :project="project" :repo="repository"
           :updating="updating" :synchronize="synchronize" :write="finishMerge" @builtin="showBuiltin" />
         <button v-if="mergeState.phase === 'recovery'" ref="recoveryTrigger" type="button" class="btn xs"

@@ -9,6 +9,7 @@ import GitDiffPreview from './GitDiffPreview.vue'
 
 /** 仅由真实桌面的普通合并入口挂载，随项目、工作树或视图变化卸载。 */
 const props = defineProps<{
+  /** 发起合并并关闭预检后，仅接续一次新现场。 */ autoOpen?: boolean
   /** 当前项目和工具偏好。 */ project: Project
   /** 当前工作树快照。 */ repo: GitRepository
   /** 读回或写入时禁止使用先前的快照。 */ updating: boolean
@@ -16,7 +17,7 @@ const props = defineProps<{
   /** 复用仓库写锁。 */ write: MergeWriter
 }>()
 /** 交还工作台使用原来的未解决文件选中与预览逻辑。 */
-const emit = defineEmits<{ builtin: [change: GitChange] }>()
+const emit = defineEmits<{ builtin: [change: GitChange]; entered: [] }>()
 /** 只有可用的项目配置才能覆盖全局编辑器。 */
 const editor = computed(() => defaultTool(props.project, 'editor') ?? defaultTool({ ...props.project, editorId: null }, 'editor'))
 /** 其他启用的编辑器按设置中的顺序列出。 */
@@ -50,6 +51,12 @@ watch(confirmation, async () => {
 })
 /** 刷新时收起已过期的菜单，保留同一现场的有效选择。 */
 watch(flow, () => { menu.value = undefined })
+/** 父级已在启动后读回工作树，直接用新快照请求文件状态。 */
+watch(() => props.autoOpen, active => {
+  if (!active) return
+  opened.value = true
+  emit('entered')
+}, { immediate: true })
 
 /** 仅拦截最内层菜单的退出键，其他情况由弹窗处理返回或关闭。 */
 function escapeMenu(event: KeyboardEvent) {

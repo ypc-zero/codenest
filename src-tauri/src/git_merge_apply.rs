@@ -89,6 +89,8 @@ pub(super) fn policy(root: &Path, branch: &str) -> Result<(), String> {
     .filter(|p| p.is_absolute())
     .ok_or(POLICY)?;
     for name in [
+        "pre-commit",
+        "reference-transaction",
         "pre-merge-commit",
         "prepare-commit-msg",
         "commit-msg",
