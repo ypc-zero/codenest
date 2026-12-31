@@ -172,6 +172,33 @@ async fn git_partial_apply(
     .await
 }
 
+/// 在项目所属工作树内核实未暂存选区或原件，展示实际写回的完整补丁。
+#[tauri::command]
+async fn git_discard_review(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::discard::Request,
+) -> Result<git::discard::Review, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::discard::review(&dir, &request)
+    })
+    .await
+}
+
+/// 仅消费预览签发的单次确认，不允许前端提交正文或指定备份目录。
+#[tauri::command]
+async fn git_discard_apply(
+    state: State<'_, AppState>,
+    project_id: String,
+    request: git::discard::Request,
+    ticket: String,
+) -> Result<git::discard::Applied, String> {
+    run_project_git(&state, &project_id, move |dir| {
+        git::discard::apply(&dir, &request, &ticket)
+    })
+    .await
+}
+
 /// 普通本地提交只使用现有暂存内容。已创建提交的情况下，返回可选的索引恢复提示供界面显示。
 #[tauri::command]
 async fn git_commit_staged(
@@ -1527,6 +1554,8 @@ pub fn run() {
             git_set_staged,
             git_partial_preview,
             git_partial_apply,
+            git_discard_review,
+            git_discard_apply,
             git_commit_staged,
             git_tracking,
             git_advance_preview,

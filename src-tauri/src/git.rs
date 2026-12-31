@@ -45,6 +45,8 @@ mod conflict_backup;
 mod conflict_file;
 #[path = "git_conflict_save.rs"]
 pub mod conflict_save;
+#[path = "git_discard.rs"]
+pub mod discard;
 #[path = "git_fetch.rs"]
 pub mod fetch;
 #[path = "git_fetch_process.rs"]

@@ -1,4 +1,4 @@
-//! 单文件冲突试选的写回前备份。上层解析工作树专属 Git 目录，并从现场与结果计算键。
+//! 单文件写回前备份。冲突与丢弃分开存放，固定目录名仅由后端决定。
 //! 只在新目录中写入固定名称。旧目录、失败残留及返回值释放后的副本均保留原样。
 
 use super::{
@@ -17,9 +17,9 @@ use std::{
 /// 顺序同时约定创建和持有句柄的次序。最后写入清单，避免把部分副本当成完整备份。
 const NAMES: [&str; 3] = ["original", "result", "manifest.json"];
 /// 不向界面透传路径、冲突内容或底层克隆和恢复模块的错误。
-const INVALID: &str = "无法核对冲突备份的路径、标识或文本，请刷新冲突详情。";
+const INVALID: &str = "无法核对文件备份的路径、标识或文本，请刷新并重新核对。";
 /// 包括独占创建、同步、重读及并发保护失败。调用方必须停止写回并保留现场。
-const UNSAFE: &str = "无法安全保存或核对冲突备份，请保留现场并检查当前工作树的 Git 管理目录。";
+const UNSAFE: &str = "无法安全保存或核对文件备份，请保留现场并检查当前工作树的 Git 管理目录。";
 
 /// 持有此值期间才可使用原文执行写回或恢复。释放时只关闭句柄，不删除备份。
 pub(super) struct Backup {
@@ -80,10 +80,30 @@ fn valid_id(value: &str) -> bool {
 
 /// 纯路径计算，不探测磁盘、不创建目录。目录必须由上层从当前工作树解析。
 pub(super) fn location(dir: &Path, key: &str) -> Result<PathBuf, String> {
-    if !valid_id(key) {
-        return Err(INVALID.into());
+    Kind::Conflict.location(dir, key)
+}
+
+/// 两类写入共享路径及原件保护，旧版冲突备份沿用原位置和原清单格式。
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    /// 普通合并中写回冲突试选结果。
+    Conflict,
+    /// 仅撤回工作树中已确认的未暂存文本。
+    Discard,
+}
+
+impl Kind {
+    /// 每份备份位于当前工作树的专属管理目录，不允许客户端提供父目录或前缀。
+    pub(super) fn location(self, dir: &Path, key: &str) -> Result<PathBuf, String> {
+        if !valid_id(key) {
+            return Err(INVALID.into());
+        }
+        let name = match self {
+            Self::Conflict => "conflict",
+            Self::Discard => "discard",
+        };
+        Ok(dir.join(format!("codenest-{name}-{key}")))
     }
-    Ok(dir.join(format!("codenest-conflict-{key}")))
 }
 
 /// 与冲突试选一致，按字节限制每份文本。空文件有效，拒绝二进制及无效 UTF-8。
@@ -131,6 +151,7 @@ fn checked_file(path: &Path, expected: &[u8], create: bool) -> Result<File, Stri
 /// 统一创建、复用与只读加载的终检。先固定目录，按顺序保护原文、结果与清单。
 /// 结果和清单按预期字节核验，不按磁盘声称的大小分配内存。
 fn checked(
+    kind: Kind,
     dir: &Path,
     key: &str,
     context: &str,
@@ -144,7 +165,7 @@ fn checked(
         Some(disk) if disk.as_bytes().get(1) == Some(&b':') => Path::new(disk),
         _ => dir,
     };
-    let root = location(dir, key)?;
+    let root = kind.location(dir, key)?;
     let parent = Parent::open(dir)?;
     // 仅在保存且目录确实缺失时尝试独占创建。竞争失败直接退出，绝不向旧目录补写。
     let created = match fs::symlink_metadata(&root) {
@@ -210,11 +231,7 @@ pub(super) fn save(
     before: &[u8],
     after: &[u8],
 ) -> Result<Backup, String> {
-    validate(key, context, path, after)?;
-    if !valid_text(before) {
-        return Err(INVALID.into());
-    }
-    checked(dir, key, context, path, Some(before), after).map_err(|_| UNSAFE.into())
+    Kind::Conflict.protect(dir, key, context, path, Some(before), after)
 }
 
 /// 按调用方提供的现场、路径和结果只读核验旧备份，绝不创建目录或根据清单打开文件。
@@ -225,8 +242,26 @@ pub(super) fn load(
     path: &str,
     after: &[u8],
 ) -> Result<Backup, String> {
-    validate(key, context, path, after)?;
-    checked(dir, key, context, path, None, after).map_err(|_| UNSAFE.into())
+    Kind::Conflict.protect(dir, key, context, path, None, after)
+}
+
+impl Kind {
+    /// 仅提供原件时允许独占创建；还原时必须已存在，且磁盘原文、结果和清单均通过校验。
+    pub(super) fn protect(
+        self,
+        dir: &Path,
+        key: &str,
+        context: &str,
+        path: &str,
+        before: Option<&[u8]>,
+        after: &[u8],
+    ) -> Result<Backup, String> {
+        validate(key, context, path, after)?;
+        if before.is_some_and(|bytes| !valid_text(bytes)) {
+            return Err(INVALID.into());
+        }
+        checked(self, dir, key, context, path, before, after).map_err(|_| UNSAFE.into())
+    }
 }
 
 /// 全部样本均在独立临时目录模拟工作树专属 Git 目录，不读写真实仓库。
