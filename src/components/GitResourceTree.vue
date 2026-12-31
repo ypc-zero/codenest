@@ -1,0 +1,192 @@
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { Check, ChevronDown, ChevronRight, Ellipsis, Plus, Search, Star, X } from '@lucide/vue'
+import { previewGit } from '@/lib/git'
+import { fullRef, handleResourceKey, resourceClicks, useGitResourceTree, type Branch, type ResourceProps } from './useGitResourceTree'
+
+/** 父级控制工作台尺寸、浏览范围和窄窗关闭后的焦点。 */
+const props = defineProps<ResourceProps>()
+const emit = defineEmits<{ browse: [fullRef: string]; close: [] }>()
+/** 本地确认与顶栏共用状态机，输入框只编辑本次确认。 */
+const { local, search, keyword, prefs, sections, toggle, selected, tracking, dismiss, activate,
+  create, reading, remoteError, readRemote, refresh, failure } = useGitResourceTree(props)
+const { choice, newName, invalidName, canConfirm, blockedReason, summary, headLabel, isCurrent, loading, error } = local
+/** 菜单与确认页覆盖列表，返回时保留原滚动位置。 */
+const panel = computed(() => !!selected.value || !!choice.value)
+const source = computed(() => selected.value && 'tracking' in selected.value ? selected.value : undefined)
+const input = ref<HTMLInputElement>()
+const cancel = ref<HTMLButtonElement>()
+const nameInput = ref<HTMLInputElement>()
+const list = ref<HTMLElement>()
+
+/** 进入覆盖面板时由父级调用。 */
+function focusSearch() {
+  dismiss()
+  void nextTick(() => input.value?.focus())
+}
+defineExpose({ focusSearch })
+
+/** 键盘、菜单与回到当前直接浏览，鼠标双击只打开一次确认。 */
+const { browse, clearPending } = resourceClicks(key => {
+  dismiss()
+  emit('browse', key)
+  if (props.overlay) emit('close')
+})
+
+/** 两种菜单入口共享同一分支快照。 */
+function open(item: Branch, confirm = false) {
+  clearPending()
+  if (confirm) activate(item)
+  else selected.value = item
+}
+
+/** 输入法组合期间保留候选操作，菜单优先消费 Esc，其余交给外层。 */
+function keyboard(event: KeyboardEvent) {
+  clearPending()
+  if (handleResourceKey(event, panel.value, dismiss)) return
+  if (panel.value || !['ArrowDown', 'ArrowUp'].includes(event.key)) return
+  const buttons = Array.from(list.value?.querySelectorAll<HTMLButtonElement>('button[data-row]') ?? [])
+  const current = buttons.indexOf(event.target as HTMLButtonElement)
+  const down = event.key === 'ArrowDown'
+  const index = current < 0 ? (down ? 0 : buttons.length - 1) : current + (down ? 1 : -1)
+  event.preventDefault()
+  ;(buttons[index] ?? input.value)?.focus()
+}
+
+watch([() => props.projectId, () => props.repo, () => props.repo.writeToken, () => props.repo.root,
+  () => props.revision, () => props.busy, () => props.overlay, search], clearPending)
+watch([choice, selected], () => {
+  if (choice.value === 'create') nameInput.value?.focus()
+  else if (panel.value) cancel.value?.focus()
+  else if (!props.busy && document.activeElement === document.body) input.value?.focus()
+}, { flush: 'post' })
+onBeforeUnmount(clearPending)
+</script>
+
+<template>
+  <section class="resources" aria-label="Git 资源" @keydown="keyboard" @pointerdown="clearPending">
+    <div v-show="!panel" class="explorer">
+      <label class="search-box">
+        <Search class="ic ic-xs" />
+        <input ref="input" v-model="search" placeholder="搜索分支" aria-label="搜索分支" spellcheck="false" />
+        <button v-if="search" type="button" aria-label="清空搜索" @click="search = ''; focusSearch()"><X class="ic ic-xs" /></button>
+      </label>
+      <button v-if="browsing" class="btn xs ghost" type="button" @click="browse('')">回到当前分支</button>
+      <div ref="list" class="scroll">
+        <p v-if="failure" role="alert">{{ failure }}</p>
+        <p v-if="blockedReason" role="status">{{ blockedReason }}</p>
+        <p v-if="error" role="alert">{{ error }} <button class="btn xs" type="button" @click="refresh">重试</button></p>
+        <p v-if="remoteError" role="alert">{{ remoteError }} <button class="btn xs" type="button" @click="readRemote">重试</button></p>
+        <div v-for="group in sections" :key="group.key" role="group" :aria-label="group.label">
+          <div class="heading">
+            <button type="button" data-row :aria-expanded="group.open" :aria-disabled="!!keyword"
+              @click="!keyword && toggle(group.key, group.open)">
+              <component :is="group.open ? ChevronDown : ChevronRight" class="ic ic-xs" />
+              {{ group.label }} <small>{{ group.items?.length }}</small>
+            </button>
+            <button v-if="group.key === 'local'" type="button" aria-label="新建本地分支" title="从当前提交新建本地分支"
+              :disabled="busy || loading || !!error || !!blockedReason" @click="create()"><Plus class="ic ic-sm" /></button>
+          </div>
+          <template v-if="group.open">
+            <p v-if="group.key === 'local' ? loading : group.key === 'remote' && reading">正在读取…</p>
+            <p v-if="group.items?.length === 0">{{ keyword ? '没有匹配的分支' : '暂无分支' }}</p>
+            <div v-for="row in group.rows" :key="row.key" class="entry"
+              :class="{ active: row.item && browsing === row.key }"
+              :style="{ paddingLeft: Math.min(row.depth + 1, 5) * 12 + 'px' }">
+              <button v-if="!row.item" type="button" data-row :aria-expanded="row.open" :aria-disabled="!!keyword"
+                :title="row.label" @click="!keyword && toggle(row.key, row.open)">
+                <component :is="row.open ? ChevronDown : ChevronRight" class="ic ic-xs" /><bdi>{{ row.label }}</bdi>
+              </button>
+              <template v-else>
+                <button type="button" data-row :aria-label="row.key" :aria-pressed="browsing === row.key"
+                  :title="[row.key, row.item.oid, 'worktreePath' in row.item && row.item.worktreePath].filter(Boolean).join('\n')"
+                  @click="browse(row.key, $event)" @dblclick="open(row.item, true)" @contextmenu.prevent="open(row.item)"
+                  @keydown.shift.f10.prevent="open(row.item)" @keydown.context-menu.prevent="open(row.item)">
+                  <Check v-if="'worktreePath' in row.item && isCurrent(row.item)" class="ic ic-xs current" />
+                  <bdi class="mono">{{ row.label }}</bdi>
+                  <small v-if="'worktreePath' in row.item && isCurrent(row.item)" class="current">当前</small>
+                  <small v-else-if="'worktreePath' in row.item && row.item.worktreePath">占用</small>
+                  <small v-if="browsing === row.key">浏览</small>
+                </button>
+                <button type="button" :aria-label="'操作 ' + row.key" title="分支操作" @click="open(row.item)">
+                  <Star v-if="prefs.stars.has(row.key)" class="ic ic-xs current" fill="currentColor" />
+                  <Ellipsis v-else class="ic ic-xs" />
+                </button>
+              </template>
+            </div>
+          </template>
+        </div>
+      </div>
+    </div>
+    <div v-if="panel" class="scroll actions" role="group" aria-label="分支操作">
+      <button ref="cancel" class="btn xs" type="button" @click="dismiss">返回列表</button>
+      <strong v-if="selected"><bdi>{{ fullRef(selected) }}</bdi></strong>
+      <p>当前 <bdi>{{ headLabel }}</bdi> · {{ summary }}</p>
+      <p v-if="blockedReason || error || loading">{{ blockedReason || error || '正在核对本地分支…' }}</p>
+      <template v-if="selected && !choice">
+        <button class="btn xs" type="button" @click="browse(fullRef(selected))">查看历史</button>
+        <button class="btn xs" type="button" @click="toggle(fullRef(selected)); dismiss()">
+          {{ prefs.stars.has(fullRef(selected)) ? '取消收藏' : '收藏分支' }}
+        </button>
+        <template v-if="!blockedReason && !error && !loading && !busy">
+          <template v-if="source">
+            <p>{{ tracking.length ? '已跟踪此远程分支' : '暂无本地分支跟踪此引用' }}</p>
+            <div v-for="{ branch, target } in tracking" :key="branch.name">
+              <p v-if="!target">{{ branch.name }} 状态已变化，请刷新仓库</p>
+              <p v-else-if="isCurrent(target)">{{ branch.name }} 已检出</p>
+              <p v-else-if="target.worktreePath">{{ branch.name }} 被占用 · {{ target.worktreePath }}</p>
+              <button v-else class="btn xs" type="button" @click="local.choose(target)">切换到 {{ branch.name }}</button>
+            </div>
+            <button class="btn xs" type="button" @click="create(source)">新建本地跟踪分支</button>
+          </template>
+          <template v-else-if="'worktreePath' in selected">
+            <p v-if="isCurrent(selected)">已检出当前分支</p>
+            <p v-else-if="selected.worktreePath">其他工作树占用 · {{ selected.worktreePath }}</p>
+            <button v-else class="btn xs" type="button" @click="local.choose(selected)">切换分支</button>
+          </template>
+        </template>
+      </template>
+      <template v-if="choice">
+        <p>操作范围为整个工作树</p><bdi class="mono">{{ repo.root }}</bdi>
+        <p v-if="source">{{ choice === 'create' ? '起点和上游' : '核对上游' }} · {{ fullRef(source) }} · {{ source.oid }}</p>
+        <template v-if="choice === 'create'">
+          <p v-if="!source">从当前提交创建并切换</p>
+          <input ref="nameInput" v-model="newName" class="f-input mono" aria-label="新分支名称" placeholder="新分支名称" spellcheck="false" />
+          <p v-if="invalidName" role="status">{{ invalidName }}</p>
+        </template>
+        <p v-else>切换到 <bdi>{{ choice.name }}</bdi> · {{ choice.oid }}</p>
+        <p v-if="repo.headState === 'detached'">如需保留分离 HEAD 上的提交，请先从当前提交新建分支。</p>
+        <p v-if="repo.changes.length">将尝试保留本地改动。若切换会覆盖改动，Git 将拒绝操作。</p>
+        <p v-if="previewGit">演示模式下无法写入仓库。</p>
+        <button type="button" class="btn xs primary" :disabled="!canConfirm" @click="local.confirm">
+          {{ choice === 'create' ? '新建并切换' : '确认切换' }}
+        </button>
+      </template>
+    </div>
+  </section>
+</template>
+
+<style scoped>
+/* 由父级决定尺寸。列表与确认页分别滚动，路径再长也不撑开左栏。 */
+.resources, .explorer { height: 100%; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.resources { color: var(--ink); font-size: 12px; overflow-wrap: anywhere; }
+.search-box { margin: 8px; flex: none; }
+.scroll { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 0 6px 8px; }
+.heading, .entry, [data-row] { display: flex; align-items: center; min-width: 0; }
+.heading { margin-top: 4px; border-top: 1px solid var(--line); font-weight: 600; }
+.entry, .heading button { border-radius: var(--r-ctl); }
+.heading button, .entry button { padding: 5px; min-height: 27px; }
+[data-row] { flex: 1; gap: 5px; text-align: left; }
+[data-row] bdi { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+small, .ic { flex: none; }
+small, p { color: var(--ink-2); }
+p { margin: 5px; }
+.entry:hover, .heading button:hover, .entry button + button:hover { background: var(--hover-s); }
+.entry.active { background: var(--sel-bg); font-weight: 600; }
+.current { color: var(--ok); }
+.actions { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); padding: 10px; }
+.actions .btn { white-space: normal; height: auto; max-width: 100%; }
+.actions input { min-width: 0; }
+.actions bdi { user-select: text; }
+[role="alert"] { color: var(--danger-ink); }
+</style>
