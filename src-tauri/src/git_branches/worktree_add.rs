@@ -7,7 +7,7 @@ use super::{
 use crate::git::{
     advance_guard,
     clone_source::validate_folder,
-    clone_stage::{create_directory, Destination, Parent},
+    clone_stage::{create_directory, handle_identity, Destination, Parent},
     config::Location,
     hidden,
     history::incoming,
@@ -424,7 +424,13 @@ impl Plan {
     }
 
     /// 只在本次独占的新目录中登记分离工作树。索引来自完整 OID，checkout-index 默认不覆盖任何已有项。
-    fn populate(&self, source: &Location, project: &Path, expected: &str) -> Result<(), String> {
+    fn populate(
+        &self,
+        source: &Location,
+        project: &Path,
+        expected: &str,
+        directory: File,
+    ) -> Result<(), String> {
         let Preview {
             path,
             branch,
@@ -446,7 +452,15 @@ impl Plan {
             path,
             oid,
         ]);
-        execute(register, None)?;
+        execute(register, None).map_err(|e| format!("登记分离工作树失败。{e}"))?;
+        // Windows 的创建句柄持有 DELETE，Git 切换进工作目录时需要普通共享模式。
+        // 登记完成才换为禁止换名的长期保护句柄，并核对目录标识，不能接纳同名替换目录。
+        let id = handle_identity(&directory)?;
+        drop(directory);
+        let pin = Parent::open(target)?;
+        if handle_identity(&pin.directory)? != id {
+            return Err(CHANGED.into());
+        }
         let linked = Location::discover(target)?;
         if linked.common != source.common || linked.git_dir == source.git_dir {
             return Err(CHANGED.into());
@@ -464,12 +478,14 @@ impl Plan {
         if exists(&linked.git_dir.join("index"))? {
             return Err(CHANGED.into());
         }
+        let target = &linked.root;
         let mut index = self.command(target);
         index.args(["read-tree", oid]);
-        execute(index, None)?;
+        execute(index, None).map_err(|e| format!("已登记分离工作树，建立新索引失败。{e}"))?;
         let mut checkout = self.command(target);
         checkout.args(["checkout-index", "--all", "--index"]);
-        execute(checkout, None)?;
+        execute(checkout, None)
+            .map_err(|e| format!("已登记分离工作树，文件可能只检出了一部分。{e}"))?;
 
         // 文件检出期间外部客户端仍可改动引用。先复核占用与来源，再由 Git 原子校验目标旧值及新 HEAD。
         let snapshot = checked_snapshot(project, expected)?;
@@ -495,7 +511,7 @@ impl Plan {
             "-m",
             "CodeNest Worktree",
         ]);
-        execute(bind, Some(&input))?;
+        execute(bind, Some(&input)).map_err(|e| format!("文件已检出，分支绑定未确认。{e}"))?;
         if tracking::line(target, &["symbolic-ref", "--no-recurse", "HEAD"])?.as_deref()
             != Some(full.as_str())
         {
@@ -523,9 +539,9 @@ pub fn apply(
     if plan.preview.token != token {
         return Err(CHANGED.into());
     }
-    let _directory = create_directory(&plan.parent.directory, Path::new(path))
+    let directory = create_directory(&plan.parent.directory, Path::new(path))
         .map_err(|e| format!("无法独占新建目标目录，未添加工作树：{e}"))?;
-    match plan.populate(&location, project, expected) {
+    match plan.populate(&location, project, expected, directory) {
         Ok(()) => Ok(None),
         Err(error) => Err(format!("已新建目录“{path}”，工作树可能仅部分登记、检出或绑定分支“{branch}”。请刷新核对目录、工作树和分支，勿重复执行。未自动清理。\n{error}")),
     }
