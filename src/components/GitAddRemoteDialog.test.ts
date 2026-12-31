@@ -29,7 +29,7 @@ const checked: AddRemotePreview = {
 let scope: EffectScope
 
 /** 用真实控制器驱动弹窗，已存在的远端只提供名称，不传入地址列表。 */
-function dialog(names: string[] = []) {
+function dialog(names: string[] = [], remote?: string) {
   /** 独立记录用户确认，测试不执行本机写入。 */
   const addRemote = vi.fn<(request: AddRemoteRequest) => Promise<void>>().mockResolvedValue(undefined)
   /** 模拟仍无提交的工作树；浏览器样例和正式预检分别使用自己的根目录。 */
@@ -40,7 +40,7 @@ function dialog(names: string[] = []) {
     }),
     addRemote, restoreFocus: vi.fn(),
   }))!
-  state.open()
+  state.open(remote)
   /** 反复渲染同一个弹窗状态，检查整个标记而非只检查可见文字。 */
   function render() {
     return renderToString(h(GitAddRemoteDialog, { state }))
@@ -55,6 +55,63 @@ beforeEach(() => {
 })
 
 afterEach(() => { scope.stop() })
+
+describe('编辑远端地址弹窗', () => {
+  it('锁定已有名称，新地址初始为空，核对页仅显示新旧摘要并提示获取、推送和跟踪范围', async () => {
+    /** 测试以侧栏传入的名称打开，不向组件提供原地址。 */
+    const { state, render, addRemote } = dialog(['origin'], 'origin')
+    const form = await render()
+    expect(form).toContain('编辑远端地址')
+    expect(form).toContain('原地址已隐藏')
+    expect(form).toMatch(/<input[^>]*id="add-remote-name"[^>]*readonly/)
+    // Vue 服务端渲染会将空字符串简写成独立的 value 属性，两种标记都须保证没有预填地址。
+    expect(form).toMatch(/<input[^>]*id="add-remote-address"[^>]*\svalue(?:="")?(?:\s|>)/)
+    expect(form).not.toMatch(/添加远端|已存在|确认修改|sample-user/)
+    expect(invoke).not.toHaveBeenCalled()
+    state.input.address = address
+    /** 额外字段模拟异常返回的旧地址、获取规则和诊断，确认页不应暴露它们。 */
+    const previousEndpoint = 'HTTPS · old.invalid'
+    vi.mocked(invoke).mockResolvedValueOnce({ ...checked, previousEndpoint, previousAddress: 'https://old.invalid/旧路径' })
+    await state.inspect()
+    const review = await render()
+    for (const field of ['确认修改远端地址', '原地址摘要', previousEndpoint, '新地址摘要', checked.endpoint, '关联工作树',
+      '获取和推送', '不联网', '不改变已有跟踪关系', '返回修改']) expect(review).toContain(field)
+    expect(review).toMatch(/<button[^>]*type="button"[^>]*>确认修改<\/button>/)
+    expect(review).not.toMatch(/<form|<input|旧路径|sample-user|private-team|secret-repo|禁止展示的令牌|refs\/heads|确认添加/)
+    expect(addRemote).not.toHaveBeenCalled()
+    state.back()
+    expect(state.canConfirm.value).toBe(false)
+    expect(await render()).not.toContain(previousEndpoint)
+  })
+
+  it('新旧主机相同仍提示核对路径，写入时清空原始输入并阻止重复提交', async () => {
+    /** 即使路径不同，脱敏后的新旧主机也可能完全一致。 */
+    const { state, render } = dialog(['origin'], 'origin')
+    state.input.address = address
+    vi.mocked(invoke).mockResolvedValueOnce({ ...checked, previousEndpoint: checked.endpoint })
+    await state.inspect()
+    expect(await render()).toContain('即使摘要相同')
+    const writing = state.confirm()
+    const saving = await render()
+    expect(saving).toContain('正在修改远端地址')
+    expect(saving).not.toMatch(/确认修改|返回修改|<input|sample-user|secret-repo|禁止展示的令牌/)
+    await writing
+  })
+
+  it('演示只对样例远端展示固定摘要，确认按钮始终禁用', async () => {
+    vi.mocked(isTauri).mockReturnValue(false)
+    /** 复用内置 backup 的只读获取摘要，不能根据待修改名称拼接旧地址。 */
+    const { state, render, addRemote } = dialog(['origin', 'backup'], 'backup')
+    await state.inspect()
+    const review = await render()
+    expect(review).toContain('SSH · backup.example')
+    expect(review).toContain('HTTPS · git.example.com')
+    expect(review).toMatch(/<button[^>]*disabled[^>]*>确认修改/)
+    await state.confirm()
+    expect(invoke).not.toHaveBeenCalled()
+    expect(addRemote).not.toHaveBeenCalled()
+  })
+})
 
 describe('添加远端独立弹窗', () => {
   it('名称被占用时直接说明，只有预览可提交，地址输入不参与历史补全', async () => {

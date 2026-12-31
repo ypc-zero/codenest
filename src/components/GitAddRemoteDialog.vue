@@ -10,7 +10,7 @@ const props = defineProps<{
 }>()
 /** 直接绑定控制器的响应式状态，避免为展示复制仓库地址或保存确认令牌。 */
 const {
-  opened, phase, input, preview, problem, native, demo, originTaken, nameError, addressError, readingRemotes,
+  opened, editing, phase, input, preview, problem, native, demo, originTaken, nameError, addressError, readingRemotes,
   busy, canInspect, canConfirm, close, restoreFocus, inspect, back, confirm,
 } = props.state
 /** origin 不可用时从名称框开始，避免默认选中任何已有远端。 */
@@ -31,7 +31,7 @@ async function focusStep() {
   if (busy.value) progress.value?.focus()
   else if (preview.value) summary.value?.focus()
   else if (demo) previewButton.value?.focus()
-  else if (!input.remote || nameError.value) nameField.value?.focus()
+  else if (!editing.value && (!input.remote || nameError.value)) nameField.value?.focus()
   else addressField.value?.focus()
 }
 
@@ -62,10 +62,12 @@ watch(phase, step => { if (step !== 'checking') void focusStep() })
       <DialogHeader>
         <DialogTitle class="add-remote-title">
           <Cloud class="ic" aria-hidden="true" />
-          {{ busy ? '正在添加远端' : preview ? '确认添加远端' : '添加远端' }}
+          <template v-if="editing">{{ busy ? '正在修改远端地址' : preview ? '确认修改远端地址' : '编辑远端地址' }}</template>
+          <template v-else>{{ busy ? '正在添加远端' : preview ? '确认添加远端' : '添加远端' }}</template>
         </DialogTitle>
         <DialogDescription class="add-remote-description">
-          只新增远端地址和获取规则。关联工作树共享配置，已有远端保持不变。
+          <template v-if="editing">仅支持单一地址的普通远端。保存后，所有关联工作树对该远端的获取和推送都会使用新地址。</template>
+          <template v-else>只新增远端地址和获取规则。关联工作树共享配置，已有远端保持不变。</template>
         </DialogDescription>
       </DialogHeader>
       <p v-if="demo" class="add-remote-demo" role="status">只读演示，使用固定样例预览，不会写入 Git 配置。</p>
@@ -75,15 +77,16 @@ watch(phase, step => { if (step !== 'checking') void focusStep() })
           <label for="add-remote-name">远端名称</label>
           <input id="add-remote-name" ref="nameField" v-model="input.remote" class="f-input mono" required
             autocomplete="off" autocapitalize="off" spellcheck="false" dir="ltr" placeholder="例如 upstream"
-            :readonly="!native || phase !== 'edit'" :aria-invalid="!!nameError" aria-describedby="add-remote-name-help" />
+            :readonly="editing || !native || phase !== 'edit'" :aria-invalid="!!nameError" aria-describedby="add-remote-name-help" />
           <small id="add-remote-name-help" :class="{ invalid: nameError }">
             <template v-if="nameError">{{ nameError }}</template>
+            <template v-else-if="editing">名称固定，原地址已隐藏。请填写完整的新仓库地址。</template>
             <template v-else-if="originTaken && !input.remote">origin 已存在，请填写新的远端名称。</template>
             <template v-else>仅限单级名称，可用中英文、数字、点号、下划线和横线，不能以点号或横线开头。</template>
           </small>
         </div>
         <div class="add-remote-field">
-          <label for="add-remote-address">仓库地址</label>
+          <label for="add-remote-address">{{ editing ? '新仓库地址' : '仓库地址' }}</label>
           <input id="add-remote-address" ref="addressField" v-model="input.address" class="f-input mono" required
             autocomplete="off" autocapitalize="off" spellcheck="false" dir="ltr" placeholder="https://git.example.com/team/repo.git"
             :readonly="!native || phase !== 'edit'" :aria-invalid="!!addressError" aria-describedby="add-remote-address-help" />
@@ -95,23 +98,33 @@ watch(phase, step => { if (step !== 'checking') void focusStep() })
         <p v-if="problem && !nameError && !addressError" class="invalid" role="alert">{{ problem }}</p>
       </form>
 
-      <dl v-else ref="summary" class="add-remote-summary" tabindex="0" aria-label="将新增的远端配置">
+      <dl v-else ref="summary" class="add-remote-summary" tabindex="0" :aria-label="editing ? '远端地址变更摘要' : '将新增的远端配置'">
         <dt>当前工作树</dt><dd class="mono" dir="ltr">{{ preview.root }}</dd>
         <dt>远端名称</dt><dd class="mono" dir="ltr">{{ preview.remote }}</dd>
-        <dt>地址摘要</dt><dd dir="ltr">{{ preview.endpoint }}</dd>
-        <dt>获取规则</dt><dd class="mono" dir="ltr">{{ preview.fetchSpec }}</dd>
+        <template v-if="'previousEndpoint' in preview">
+          <dt>原地址摘要</dt><dd dir="ltr">{{ preview.previousEndpoint }}</dd>
+          <dt>新地址摘要</dt><dd dir="ltr">{{ preview.endpoint }}</dd>
+          <template v-if="preview.previousEndpoint === preview.endpoint">
+            <dt>请核对路径</dt><dd>摘要隐藏了仓库路径。即使摘要相同，也可能指向不同仓库。</dd>
+          </template>
+        </template>
+        <template v-else>
+          <dt>地址摘要</dt><dd dir="ltr">{{ preview.endpoint }}</dd>
+          <dt>获取规则</dt><dd class="mono" dir="ltr">{{ preview.fetchSpec }}</dd>
+        </template>
       </dl>
 
       <p class="add-remote-scope">
         <ShieldCheck class="ic ic-sm" aria-hidden="true" />
-        <span>不会连接远端、获取、推送或设置上游。保存后可在「远端与上游」手动获取。</span>
+        <span v-if="editing">预检和保存均不联网，只修改本地配置，不改变已有跟踪关系或获取规则。</span>
+        <span v-else>不会连接远端、获取、推送或设置上游。保存后可在「远端与上游」手动获取。</span>
       </p>
       <p v-if="busy" ref="progress" class="add-remote-progress" role="status" tabindex="-1">
         <LoaderCircle class="ic ic-sm animate-spin" aria-hidden="true" />正在核对并保存仓库配置…
       </p>
       <div v-else-if="preview" class="form-footer">
         <button type="button" class="btn add-remote-back" @click="back">返回修改</button>
-        <button type="button" class="btn primary add-remote-confirm" :disabled="!canConfirm" @click="confirm">确认添加</button>
+        <button type="button" class="btn primary add-remote-confirm" :disabled="!canConfirm" @click="confirm">{{ editing ? '确认修改' : '确认添加' }}</button>
       </div>
       <div v-else class="form-footer">
         <button type="button" class="btn" @click="close">取消</button>
