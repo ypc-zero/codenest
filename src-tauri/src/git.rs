@@ -109,19 +109,32 @@ pub struct StashKey {
 }
 
 /// 校验当前工作树和列表再按固定提交读取，不让前端传入任意修订表达式。
-fn stash_root(project: &Path, expected: &str, source: &StashKey) -> Result<std::path::PathBuf, String> {
+fn stash_root(
+    project: &Path,
+    expected: &str,
+    source: &StashKey,
+) -> Result<std::path::PathBuf, String> {
     let root = std::path::PathBuf::from(write::checked_snapshot(project, expected)?.root);
     stash::verify(&root, &source.token, source.index, &source.oid)?;
     Ok(root)
 }
 
 /// 查看完整搁置的分层清单，不允许通过序号读取已移动的记录。
-pub fn stash_files(project: &Path, expected: &str, source: &StashKey) -> Result<Vec<GitChange>, String> {
+pub fn stash_files(
+    project: &Path,
+    expected: &str,
+    source: &StashKey,
+) -> Result<Vec<GitChange>, String> {
     stash_view::files(&stash_root(project, expected, source)?, &source.oid)
 }
 
 /// 读取一项只读差异。路径、改动层和原名在生成补丁前再次按树核对。
-pub fn stash_diff(project: &Path, expected: &str, source: &StashKey, change: &GitChange) -> Result<GitDiff, String> {
+pub fn stash_diff(
+    project: &Path,
+    expected: &str,
+    source: &StashKey,
+    change: &GitChange,
+) -> Result<GitDiff, String> {
     stash_view::diff(&stash_root(project, expected, source)?, &source.oid, change)
 }
 

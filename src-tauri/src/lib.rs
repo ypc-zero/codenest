@@ -577,7 +577,15 @@ async fn git_stash_apply(
     restore_index: bool,
 ) -> Result<Option<String>, String> {
     run_project_git(&state, &project_id, move |dir| {
-        git::stash::apply(&dir, &expected, &source.token, source.index, &source.oid, drop_after, restore_index)
+        git::stash::apply(
+            &dir,
+            &expected,
+            &source.token,
+            source.index,
+            &source.oid,
+            drop_after,
+            restore_index,
+        )
     })
     .await
 }

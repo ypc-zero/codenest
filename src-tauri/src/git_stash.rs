@@ -216,7 +216,10 @@ pub fn apply(
             && repo.head_oid == before.head_oid
             && repo.branch == before.branch
         {
-            // 搁置冲突现场
+            // 仅本次真实应用失败、从干净索引进入冲突时登记。外部已有的 U 项维持只读。
+            if result.is_err() {
+                super::stash_resolve::remember(repo);
+            }
             return Err(
                 "应用搁置发生冲突，原搁置记录已保留。请在改动页处理冲突，不要重复应用。".into(),
             );
