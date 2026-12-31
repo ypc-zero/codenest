@@ -410,7 +410,7 @@ pub fn preview(
     })
 }
 
-/// 所有对象和索引命令都禁用替换对象、签名之外的外部钩子以及拆分索引回收。
+/// 所有对象和索引命令都禁用替换对象、外部钩子以及拆分索引回收。
 /// 命令可能以独立索引或真实索引的草稿为目标，不能让钩子接触任何一份索引。
 fn protected(mut command: Command, args: &[&str]) -> Command {
     command
@@ -453,6 +453,45 @@ fn overlay(command: Command, plan: &Plan, baseline: bool) -> Result<(), String> 
         input.extend_from_slice(row.as_bytes());
     }
     pipe(command, input).map(|_| ())
+}
+
+/// 按完整条目对比草稿与原索引，验证所有未选项保持原样、选区已精确回到 HEAD。
+/// 只有通过此检查的草稿才可安装；路径大小写或目录冲突造成的连带删除也会被发现。
+fn check_draft(plan: &Plan, edit: &IndexEdit<'_>) -> Result<(), String> {
+    let args = ["ls-files", "--stage", "-z"];
+    let before = bounded(plan.tree.command(&args), STATUS_LIMIT, "原索引条目")?;
+    let after = bounded(
+        edit.command(&plan.tree.root, &args),
+        STATUS_LIMIT,
+        "搁置索引草稿",
+    )?;
+    let mut expected = BTreeSet::new();
+    for row in std::str::from_utf8(&before)
+        .map_err(|_| UNSAFE)?
+        .split_terminator('\0')
+    {
+        let (_, path) = row.split_once('\t').ok_or(UNSAFE)?;
+        if !plan.targets.contains_key(path) {
+            expected.insert(row.to_owned());
+        }
+    }
+    for (path, target) in &plan.targets {
+        if let Some(entry) = &target.base {
+            expected.insert(format!("{} {} 0\t{path}", entry.mode, entry.oid));
+        }
+    }
+    for row in std::str::from_utf8(&after)
+        .map_err(|_| UNSAFE)?
+        .split_terminator('\0')
+    {
+        if !expected.remove(row) {
+            return Err(UNSAFE.into());
+        }
+    }
+    if !expected.is_empty() {
+        return Err(UNSAFE.into());
+    }
+    Ok(())
 }
 
 /// write-tree 和 commit-tree 均应只返回一个完整对象标识。
@@ -702,15 +741,20 @@ pub fn apply(
     token: &str,
 ) -> Result<Option<String>, String> {
     let location = Location::discover(project)?;
-    let _guard = WriteGuard::repository(&location.common)?;
+    let guard = WriteGuard::repository(&location.common)?;
     let dir = &location.git_dir;
-    check_locks(&location, false)?;
-    let mut edit = IndexEdit::lock(dir.clone(), &_guard)?;
-    let read = || Plan::read(project, &location, expected, paths, message, true);
-    let plan = read()?;
+    // 先只读验证归属、索引及令牌，拒绝伪造 gitfile 或过期确认时不创建任何锁和副本。
+    let plan = Plan::read(project, &location, expected, paths, message, false)?;
     if plan.token()? != token {
         return Err(STALE.into());
     }
+    let _root = merge_backup::open_checked(&location.root, true, false).map_err(|_| UNSAFE)?;
+    let _admin = merge_backup::open_checked(dir, true, false).map_err(|_| UNSAFE)?;
+    let mut edit = IndexEdit::lock(dir.clone(), &guard)?;
+    if fingerprint(dir, "index")? != Some(plan.index) {
+        return Err(STALE.into());
+    }
+    let read = || Plan::read(project, &location, expected, paths, message, true);
     let scratch = tempfile::Builder::new()
         .prefix("codenest-stash-")
         .tempdir_in(dir)
@@ -730,6 +774,7 @@ pub fn apply(
             &plan,
             true,
         )?;
+        check_draft(&plan, &edit)?;
     }
     if read()?.token()? != token {
         return Err(STALE.into());
@@ -745,6 +790,7 @@ pub fn apply(
         }
         if staged {
             check_locks(&location, true)?;
+            check_draft(&plan, &edit)?;
             if fingerprint(dir, "index")? != Some(plan.index) || stack(&location)? != current.stack
             {
                 return Err(STALE.into());
