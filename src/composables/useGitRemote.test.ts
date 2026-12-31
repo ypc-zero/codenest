@@ -47,6 +47,22 @@ async function settle() {
 }
 
 describe('工作台上游与远端获取', () => {
+  it('侧栏指定远端时只预览它，外部删除后不改为默认上游', async () => {
+    const { menu, fetchRemote } = mount()
+    await settle()
+    menu.open('backup')
+    await settle()
+    expect(previewGitFetch).toHaveBeenCalledWith('甲', 'backup', snapshot.writeToken)
+    expect(fetchRemote).not.toHaveBeenCalled()
+    menu.close()
+    vi.mocked(loadGitTracking).mockResolvedValue({ ...local, remotes: ['origin'] })
+    menu.open('backup')
+    await settle()
+    expect(menu.problem.value).toContain('不存在')
+    expect(menu.canConfirm.value).toBe(false)
+    expect(previewGitFetch).toHaveBeenCalledTimes(1)
+  })
+
   beforeEach(() => {
     vi.resetAllMocks()
     vi.mocked(loadGitTracking).mockResolvedValue(local)

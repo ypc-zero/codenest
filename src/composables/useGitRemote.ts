@@ -52,6 +52,8 @@ export function useGitRemote(ctx: RemoteContext) {
   const error = ref('')
   /** 面板关闭即作废本轮预览。 */
   const opened = ref(false)
+  /** 只有侧栏入口已明确指定一个获取目标，顶栏仍按当前上游或唯一远端给出默认值。 */
+  let fromResource = false
   /** 待获取的远端，不随用户切换远端而改变当前分支的实际上游。 */
   const selected = ref('')
   /** 多远端时只有用户操作「发布至」才能赋值。获取预检和默认获取目标均不能代选。 */
@@ -132,6 +134,7 @@ export function useGitRemote(ctx: RemoteContext) {
   /** 面板关闭不终止已明确发出的获取，用户可从同一顶栏再次打开并取消。 */
   function close() {
     opened.value = false
+    fromResource = false
     chosenPublishRemote.value = ''
     if (fetching.value) return
     invalidatePreview()
@@ -198,6 +201,12 @@ export function useGitRemote(ctx: RemoteContext) {
       }
       tracking.value = result
       if (opened.value && !problem.value) {
+        // 已显式指定的远端若被外部删除，不得改为预览另一个默认目标。
+        if (fromResource && selected.value && !result.remotes.includes(selected.value)) {
+          selected.value = ''
+          problem.value = '所选远端已不存在，请重新选择。'
+          return
+        }
         const remote = result.remotes.includes(selected.value) ? selected.value : preferredRemote(result)
         // 预检有自己的序号和忙碌状态。改选远端后，旧预检不能继续阻塞当前目标。
         void choose(remote)
@@ -216,8 +225,14 @@ export function useGitRemote(ctx: RemoteContext) {
   }
 
   /** 面板按需核对本地配置，刚好有状态请求时共享该次结果。 */
-  function open() {
+  function open(remote?: string) {
     if (!ctx.active() || !ctx.repository.value || (ctx.updating.value && !fetching.value)) return
+    fromResource = !!remote
+    if (remote && !fetching.value) {
+      invalidatePreview()
+      problem.value = ''
+      selected.value = remote
+    }
     opened.value = true
     if (!fetching.value && !loading.value) void read()
   }
