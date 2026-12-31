@@ -48,6 +48,20 @@ async function setup() {
 }
 
 describe('Git 资源树', () => {
+  it('仅收藏远端且折叠时，重开仍有展开入口，点击前不读取远端', async () => {
+    const first = await setup()
+    first.tree.toggle('refs/remotes/origin/dev')
+    first.tree.toggle('stars', true)
+    await settle()
+    vi.mocked(invoke).mockClear()
+    const reopened = await setup()
+    expect(reopened.group('stars')?.open).toBe(false)
+    expect(invoke).not.toHaveBeenCalledWith('git_remote_branches', expect.anything())
+    reopened.tree.toggle('stars', false)
+    await settle()
+    expect(reopened.group('stars')?.rows[0].key).toBe('refs/remotes/origin/dev')
+  })
+
   it('窄窗单击等待双击，第二击取消浏览，键盘立即浏览', () => {
     vi.useFakeTimers()
     try {

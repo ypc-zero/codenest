@@ -156,9 +156,10 @@ onBeforeUnmount(clearPending)
         </template>
         <p v-else>切换到 <bdi>{{ choice.name }}</bdi> · {{ choice.oid }}</p>
         <p v-if="repo.headState === 'detached'">如需保留分离 HEAD 上的提交，请先从当前提交新建分支。</p>
-        <p v-if="repo.changes.length">将尝试保留本地改动。若切换会覆盖改动，Git 将拒绝操作。</p>
+        <p v-if="repo.changes.length && source">从远程分支切换或新建前，请先处理暂存区、工作区和未跟踪文件的改动。</p>
+        <p v-else-if="repo.changes.length">将尝试保留本地改动。若切换会覆盖改动，Git 将拒绝操作。</p>
         <p v-if="previewGit">演示模式下无法写入仓库。</p>
-        <button type="button" class="btn xs primary" :disabled="!canConfirm" @click="local.confirm">
+        <button type="button" class="btn xs primary" :disabled="!canConfirm || (!!source && !!repo.changes.length)" @click="local.confirm">
           {{ choice === 'create' ? '新建并切换' : '确认切换' }}
         </button>
       </template>

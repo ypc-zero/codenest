@@ -254,7 +254,9 @@ export function useGitResourceTree(props: ResourceProps) {
       { key: 'stars', label: '收藏', items: favorites },
       { key: 'local', label: '本地分支', items: local.loading.value || local.error.value || props.busy ? undefined : locals },
       { key: 'remote', label: '远程分支', items: remotes },
-    ].filter(section => section.key !== 'stars' || favorites.length).map(section => {
+    // 仅收藏远端且折叠时仍保留组标题，否则重启后没有重新展开的入口。
+    ].filter(section => section.key !== 'stars' || favorites.length ||
+      (!keyword.value && !remote.value && [...prefs.value.stars].some(key => key.startsWith('refs/remotes/')))).map(section => {
       const open = expanded(section.key, section.key !== 'remote')
       return { ...section, open, rows: open ? rows(section.items ?? [], section.key === 'stars') : [] }
     })

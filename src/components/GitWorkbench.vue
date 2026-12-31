@@ -11,7 +11,10 @@ import { storageKey } from '@/lib/storage'
 import { copyPath, defaultTool, launch, launching, notify, repairProject } from '@/composables/useWorkspace'
 import GitDiffPreview from './GitDiffPreview.vue'
 import GitConflictPreview from './GitConflictPreview.vue'
-import GitHistory from './GitHistory.vue'
+/** 首次浏览才加载历史图。异步挂载期间最后选中的完整引用由 initialResource 接续。 */
+const GitHistory = defineAsyncComponent(() => import('./GitHistory.vue'))
+import { resourceDock } from '@/composables/useGitResourceDock'
+import type { BranchRequest } from '@/lib/gitBranches'
 import GitIdentityDialog from './GitIdentityDialog.vue'
 import { useGitIdentity } from '@/composables/useGitIdentity'
 import { useGitWorkbench } from '@/composables/useGitWorkbench'
@@ -31,6 +34,8 @@ import type { GitTabStatus } from '@/lib/gitTabs'
 
 /** 仅普通合并现场需要加载冲突列表及其复核逻辑。 */
 const GitMergeFlow = defineAsyncComponent(() => import('./GitMergeFlow.vue'))
+/** 首次打开资源栏才加载分支树。普通项目总览不查询分支。 */
+const GitResourceTree = defineAsyncComponent(() => import('./GitResourceTree.vue'))
 /** 只在本工作台主动发起成功时接续打开冲突列表。 */
 const enterMerge = ref(false)
 /** 仓库读取成功时不需要初始化表单和忽略模板，按目录检查结果加载。 */
@@ -172,7 +177,46 @@ const busy = computed(() => repositoryLoading.value || (currentView.value === 'h
 /** 隐藏时仅登记引用可能改变，等用户查看历史再核对。 */
 let historyDirty = false
 
-/** 历史页只改变可见范围，实际检出统一从顶栏的本地分支菜单进入。 */
+/** 导航仅由前台标签发布，后台工作树的刷新不能改变当前资源入口。 */
+watch([() => props.visible, repository], ([visible, repo]) => {
+  if (visible) resourceDock.available = !!repo
+}, { immediate: true })
+/** 浏览目标只随标签保存。空值表示当前 HEAD，与实际检出分支分开维护。 */
+const browsing = ref('')
+/** 延迟加载完成且面板仍在前台时才转交搜索焦点。 */
+const tree = ref<{ focusSearch: () => void }>()
+watch(tree, instance => {
+  if (instance && props.active && resourceDock.shown &&
+    (resourceDock.overlay || document.activeElement?.matches('[aria-controls="git-resource-host"]'))) instance.focusSearch()
+}, { flush: 'post' })
+
+/** 单击只读历史。保留原改动页实例和提交草稿，首次挂载时直接从完整引用起步。 */
+function browseResource(name: string) {
+  if (!props.active || !repository.value || updating.value) return
+  browsing.value = name
+  historyDirty = false
+  currentView.value = 'history'
+  historyVisited.value = true
+  void historyView.value?.browse(name)
+}
+
+/** 两个入口共用工作树写锁及读回，只有真实检出成功后才恢复历史到当前分支。 */
+async function checkout(request: BranchRequest) {
+  if (!props.active || updating.value || !request.expected || request.expected !== repository.value?.writeToken) return false
+  const ok = await switchBranch(request)
+  if (ok && repository.value?.branch === request.name) {
+    browsing.value = ''
+    if (historyVisited.value) void historyView.value?.browse('')
+  }
+  return ok
+}
+
+/** 资源树的确认只提交一次请求，工作台统一展示命令反馈。 */
+async function checkoutResource(request: BranchRequest) {
+  if (!await checkout(request)) throw new Error(feedback.value?.text || '仓库已变化，请刷新后重新确认。')
+}
+
+/** 历史页只改变可见范围，实际检出必须从明确确认的分支操作进入。 */
 function showHistory() {
   historyVisited.value = true
   currentView.value = 'history'
@@ -379,6 +423,7 @@ watch(directory, value => {
 watch(() => !!message.value.trim(), changed => emit('draft', changed), { immediate: true })
 /** 修正路径或切换项目时重新识别仓库；文件内容仍只在用户选中后按需读取。 */
 watch([() => props.project.id, () => props.project.path], () => {
+  browsing.value = ''
   currentView.value = 'changes'
   historyVisited.value = false
   historyDirty = false
@@ -399,12 +444,17 @@ onUnmounted(() => {
 
 <template>
   <section class="island git-workbench" :aria-label="projectName(project) + ' Git 工作台'">
+    <Teleport v-if="visible && active && resourceDock.shown && repository" to="#git-resource-host">
+      <GitResourceTree ref="tree" :key="repository.root" :repo="repository" :project-id="project.id"
+        :revision="revision" :busy="updating" :browsing="browsing" :overlay="resourceDock.overlay"
+        :switch-branch="checkoutResource" @browse="browseResource" @close="resourceDock.close()" />
+    </Teleport>
     <header class="git-bar">
       <div class="git-bar-l">
         <button type="button" class="btn ghost xs" @click="emit('back')"><ArrowLeft class="ic ic-sm" />返回</button>
         <strong :title="repository?.root || project.path">{{ projectName(project) }}</strong>
         <GitBranchMenu v-if="repository" :project-id="project.id" :repository="repository"
-          :active="active" :disabled="updating" :switch-branch="switchBranch" @refresh="refresh" />
+          :active="active" :disabled="updating" :switch-branch="checkout" @refresh="refresh" />
         <GitRemoteMenu v-if="repository" ref="remoteMenu" :repository="repository" :active="active" :busy="updating"
           :can-link="linkState.canOpen.value"
           :state="remoteState" @refresh="refresh" @advance="advanceState.inspect()" @push="advanceState.inspect(false, 'push')"
@@ -568,7 +618,8 @@ onUnmounted(() => {
         </button>
       </form>
     </div>
-    <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id" />
+    <GitHistory v-if="historyVisited" v-show="currentView === 'history'" ref="historyView" :project-id="project.id"
+      :initial-resource="browsing" @scope="browsing = $event === 'current' ? '' : $event" />
     <GitIdentityDialog :state="identityState" />
     <GitConflictWriteDialog v-if="conflictActive && conflictReview" :review="conflictReview"
       @cancel="cancelConflictReview" @confirm="conflictActive && confirmConflict($event)"

@@ -486,17 +486,22 @@ fn switch_checked(
         protect_project(project, &root, head, target)?;
     }
     verify_resolution(&root, name, target_oid)?;
+    // 上游匹配需要多次查询引用和配置。放在最后一轮工作树检查之前，避免查询期间新增的
+    // 未暂存删除被检出覆盖。重新确认目标分支仍在原提交且没有被其他工作树占用。
+    if let Some(selection) = remote {
+        selection.verify(&root, name, target_oid)?;
+        verify_target(&root, name, target_oid)?;
+    }
     // 枚举分支、解析占用和检查项目目录期间，外部 Git 客户端仍然可以写入。
     // 重新从原项目定位工作树。未暂存删除不在令牌内，必须用最后一份状态做覆盖保护。
     let latest = checked_snapshot(project, expected)?;
     if let Some(reason) = blocked_reason(&git_dir, &latest)? {
         return Err(reason);
     }
-    if let Some(selection) = remote {
+    if remote.is_some() {
         if !latest.changes.is_empty() {
             return Err("请先处理暂存区、工作区和未跟踪文件的改动。".into());
         }
-        selection.verify(&root, name, target_oid)?;
     } else if let Some(target) = target_oid {
         protect_deletions(&root, &latest, target)?;
     }
