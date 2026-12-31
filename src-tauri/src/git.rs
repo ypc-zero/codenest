@@ -94,6 +94,8 @@ mod upstream_setup;
 
 #[path = "git_stash_save.rs"]
 pub mod stash_save;
+#[path = "git_worktree_remove.rs"]
+pub mod worktree_remove;
 #[path = "git_write.rs"]
 pub mod write;
 
